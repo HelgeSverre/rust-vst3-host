@@ -3186,7 +3186,18 @@ impl PluginInternal for PluginImpl {
                 let view = ComPtr::<IPlugView>::from_raw(view_ptr)
                     .ok_or_else(|| Error::Other("Failed to wrap view".to_string()))?;
 
-                // Get view size
+                // Ask the view for its size. This is a diagnostic, not a gate.
+                //
+                // The rect is not used to place anything — the host reads the size back with
+                // `get_editor_size` once the view is attached — and a view that cannot answer
+                // yet is behaving normally. Plugins that build their UI in `attached()` have
+                // no size before that point: the newer Native Instruments framework (Kontakt
+                // 7, Massive X, Raum, Guitar Rig 6) fails the call outright, and Battery 4
+                // succeeds with an empty rect. Both then report their real size through
+                // `IPlugFrame::resizeView` right after attaching.
+                //
+                // Treating either answer as fatal took the editor away from half the plugins
+                // on a stock Windows install, so it no longer does.
                 let mut view_rect = ViewRect {
                     left: 0,
                     top: 0,
@@ -3194,21 +3205,34 @@ impl PluginInternal for PluginImpl {
                     bottom: 300,
                 };
 
-                if view.getSize(&mut view_rect) != kResultOk {
-                    return Err(Error::Other("Failed to get view size".to_string()));
+                let size_result = view.getSize(&mut view_rect);
+                if size_result != kResultOk {
+                    log::debug!(
+                        "IPlugView::getSize failed before attach ({size_result:#x}); opening \
+                         anyway and waiting for the view to report its size"
+                    );
+                } else if let Err(error) = view_rect_size(&view_rect) {
+                    log::debug!(
+                        "IPlugView::getSize returned an unusable rect before attach: {error}"
+                    );
                 }
-                view_rect_size(&view_rect)?;
 
                 // Hand the plugin an IPlugFrame (before attach, per the SDK) so it can
                 // request host-side resizes; requests land in `editor_resize`.
+                //
+                // A view is allowed to decline: `setFrame` is optional, and one that answers
+                // `kNotImplemented` (IK Multimedia's Philharmonik 2) simply never asks the
+                // host to resize it. Losing resize requests is a much smaller loss than
+                // losing the editor, so this is reported and not raised.
                 let frame = self.plug_frame.to_com_ptr::<IPlugFrame>().ok_or_else(|| {
                     Error::Other("Failed to create editor plug frame".to_string())
                 })?;
                 let frame_result = view.setFrame(frame.as_ptr());
                 if frame_result != kResultOk && frame_result != kResultTrue {
-                    return Err(Error::Other(format!(
-                        "Plugin rejected editor plug frame: {frame_result:#x}"
-                    )));
+                    log::debug!(
+                        "plugin declined the editor plug frame ({frame_result:#x}); \
+                         host-side resize requests will not arrive"
+                    );
                 }
 
                 // Offer the current scale factor, but never let the answer decide whether the
@@ -3273,9 +3297,11 @@ impl PluginInternal for PluginImpl {
                         "Failed to detach editor view: {removed_result:#x}"
                     )));
                 } else if frame_result != kResultOk && frame_result != kResultTrue {
-                    close_error = Some(Error::Other(format!(
-                        "Failed to clear editor plug frame: {frame_result:#x}"
-                    )));
+                    // Same reasoning as `open_editor`: a view that never accepted a frame
+                    // cannot clear one, and a plugin that opened must be able to close.
+                    log::debug!(
+                        "plugin declined clearing the editor plug frame: {frame_result:#x}"
+                    );
                 }
             }
         }
