@@ -87,9 +87,9 @@ pub use audio::{
     ChannelLevel, InputSource, MediaType, PeakMeter, RmsWindow, SignalSource, SpeakerArrangement,
 };
 pub use discovery::{
-    discover_plugins_safe, get_detailed_plugin_info, probe_plugin_info_isolated, BusInfo,
-    BusLayout, ClassInfo, DetailedPluginInfo, FactoryInfo, PluginReport, SafeDiscoveryReport,
-    SafeDiscoverySkip, DEFAULT_PROBE_TIMEOUT,
+    discover_plugins_safe, get_detailed_plugin_info, list_plugin_classes,
+    probe_plugin_info_isolated, BusInfo, BusLayout, ClassInfo, DetailedPluginInfo, FactoryClasses,
+    FactoryInfo, PluginReport, SafeDiscoveryReport, SafeDiscoverySkip, DEFAULT_PROBE_TIMEOUT,
 };
 #[cfg(feature = "egui-widgets")]
 pub use embed::{EditorRect, EmbeddedEditor};

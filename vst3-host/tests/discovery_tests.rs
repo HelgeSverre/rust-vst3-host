@@ -226,6 +226,66 @@ fn test_detailed_plugin_info_dexed() {
     );
 }
 
+/// `list_plugin_classes` must agree with the heavy path on what the factory exports.
+///
+/// It reads the same interfaces; the only difference is that it never calls
+/// `createInstance`. If the two ever disagree on class ids, one of them is reading the
+/// factory wrong.
+#[test]
+#[ignore = "requires the bundled Dexed test plugin"]
+fn test_list_plugin_classes_matches_detailed_dexed() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_plugins/Dexed.vst3");
+    if !std::path::Path::new(path).exists() {
+        println!("Dexed not present, skipping");
+        return;
+    }
+    let path = std::path::Path::new(path);
+
+    let listed = vst3_host::list_plugin_classes(path).expect("list classes");
+    let detailed = vst3_host::get_detailed_plugin_info(path).expect("detailed info");
+
+    assert_eq!(
+        listed.factory.vendor, detailed.factory.vendor,
+        "both paths read the same factory"
+    );
+
+    let ids = |classes: &[vst3_host::ClassInfo]| -> Vec<String> {
+        classes.iter().map(|c| c.class_id.clone()).collect()
+    };
+    assert_eq!(ids(&listed.classes), ids(&detailed.classes));
+    assert!(!listed.classes.is_empty(), "Dexed exports classes");
+
+    // The point of the exercise: the audio class says what it is without being built.
+    let audio = listed
+        .classes
+        .iter()
+        .find(|c| c.category.contains("Audio Module Class"))
+        .expect("Dexed has an audio class");
+    assert!(
+        audio
+            .sub_categories
+            .iter()
+            .any(|part| part.eq_ignore_ascii_case("Instrument")),
+        "Dexed is a synth, so its class should declare Instrument: {:?}",
+        audio.sub_categories
+    );
+}
+
+/// A path that is not a plugin fails rather than returning an empty list, so a scanner
+/// can tell "nothing in it" apart from "could not read it".
+#[test]
+fn test_list_plugin_classes_rejects_a_non_plugin() {
+    let dir = std::env::temp_dir().join("vst3-host-list-classes-not-a-plugin");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mk dir");
+    let path = dir.join("Bogus.vst3");
+    std::fs::write(&path, b"not a module").expect("write");
+
+    assert!(vst3_host::list_plugin_classes(&path).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // Crash-resistant ("safe") discovery via the vst3-host-probe subprocess.
 // ---------------------------------------------------------------------------

@@ -923,6 +923,8 @@ mod tests {
         assert!(normalize_uid("CID", "00112233445566778899AABBCCDDEEFG").is_err());
     }
 
+    /// `test_plugins/` is not tracked, so a fresh clone has no Dexed to read. Skip rather
+    /// than fail — the same guard the integration tests in `tests/discovery_tests.rs` use.
     #[test]
     fn reads_sdk_generated_bundle_metadata() {
         let bundle = TempBundle::new();

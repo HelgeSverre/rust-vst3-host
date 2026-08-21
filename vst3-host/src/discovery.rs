@@ -214,6 +214,22 @@ pub struct ClassInfo {
     pub cardinality: i32,
     /// Version string (if available).
     pub version: String,
+    /// Declared sub-categories, split on `|` (e.g. `["Instrument", "Synth"]`).
+    ///
+    /// Requires `IPluginFactory2` or newer; empty for a bare `IPluginFactory`. This is
+    /// the per-class answer to "is it an instrument or an effect" — `category` only ever
+    /// says `Audio Module Class`.
+    #[serde(default)]
+    pub sub_categories: Vec<String>,
+    /// Class vendor, when the class declares one of its own.
+    ///
+    /// Often empty even for plugins that do have a vendor: the factory-wide
+    /// [`FactoryInfo::vendor`] is the fallback.
+    #[serde(default)]
+    pub vendor: String,
+    /// VST3 SDK version the class was built against, when declared.
+    #[serde(default)]
+    pub sdk_version: String,
 }
 
 /// One audio or event bus.
@@ -566,11 +582,193 @@ pub fn get_plugin_info(path: &Path) -> Result<PluginInfo> {
     }
 }
 
+/// What a module's factory declares, without instantiating anything.
+///
+/// The result of [`list_plugin_classes`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FactoryClasses {
+    /// Factory / vendor identity.
+    pub factory: FactoryInfo,
+    /// Every class the factory exports, in factory order.
+    pub classes: Vec<ClassInfo>,
+}
+
+/// List the classes a module's factory exports — **without creating any of them**.
+///
+/// This is the cheap way to answer "what is in this file, and is each entry an instrument
+/// or an effect". It loads the module and reads the factory; it never calls
+/// `createInstance` or `IComponent::initialize`. That matters for a plugin scanner: a
+/// synth typically loads wavetables, scans preset folders, and runs its licence check
+/// during construction, which can take seconds per plugin.
+///
+/// Cheaper still is [`read_module_info`], which reads `moduleinfo.json` and does not load
+/// the module at all. It only works for bundles built with SDK 3.7.5 or newer, so the
+/// usual scanning order is:
+///
+/// ```no_run
+/// # use std::path::Path;
+/// # fn scan(path: &Path) -> vst3_host::Result<()> {
+/// let classes = match vst3_host::discovery::read_module_info(path)? {
+///     // Declared statically — nothing to load.
+///     Some(module_info) => module_info.classes.len(),
+///     // No moduleinfo.json: ask the factory, still without instantiating.
+///     None => vst3_host::discovery::list_plugin_classes(path)?.classes.len(),
+/// };
+/// # let _ = classes;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Use [`get_plugin_info`] or [`get_detailed_plugin_info`] when you need bus counts,
+/// channel layouts, or editor presence — those genuinely require an instance.
+///
+/// # Errors
+///
+/// Returns an error if the module cannot be loaded or does not expose a factory. An empty
+/// class list is not an error: a factory is allowed to export nothing.
+pub fn list_plugin_classes(path: &Path) -> Result<FactoryClasses> {
+    use vst3::{ComPtr, Steinberg::Vst::IHostApplication, Steinberg::*};
+
+    unsafe {
+        // Declared first so it outlives the module and factory — see `get_plugin_info` for
+        // why `setHostContext` makes this ordering load-bearing.
+        let host_app = crate::internal::com_implementations::create_host_application();
+        let host_ctx = host_app.to_com_ptr::<IHostApplication>();
+        let context = host_ctx
+            .as_ref()
+            .map(|pointer| pointer.as_ptr() as *mut FUnknown)
+            .unwrap_or(ptr::null_mut());
+
+        let module = crate::internal::module_loader::load_module(path)?;
+        let factory_ptr = module.get_factory()?;
+        let factory = ComPtr::<IPluginFactory>::from_raw(factory_ptr).ok_or_else(|| {
+            crate::Error::PluginLoadFailed("Failed to create factory ComPtr".to_string())
+        })?;
+        if let Some(factory3) = factory.cast::<IPluginFactory3>() {
+            let result = factory3.setHostContext(context);
+            if result != kResultOk && result != kResultTrue {
+                log::warn!(
+                    "IPluginFactory3::setHostContext failed while listing classes: {result:#x}"
+                );
+            }
+        }
+
+        let mut fi: PFactoryInfo = std::mem::zeroed();
+        factory.getFactoryInfo(&mut fi);
+
+        Ok(FactoryClasses {
+            factory: FactoryInfo {
+                vendor: crate::internal::utils::c_str_to_string(&fi.vendor),
+                url: crate::internal::utils::c_str_to_string(&fi.url),
+                email: crate::internal::utils::c_str_to_string(&fi.email),
+                flags: fi.flags,
+            },
+            classes: collect_classes(&factory),
+        })
+    }
+}
+
+/// Split a `PClassInfo2::subCategories` string into its parts.
+///
+/// The field is one `|`-joined run — `Instrument|Synth`, `Fx|Reverb` — and is 8-bit even
+/// on the UTF-16 interface (`PClassInfoW::subCategories`). Blank parts are dropped, so a
+/// trailing separator or an all-blank field yields an empty list rather than empty names.
+fn split_sub_categories(joined: &str) -> Vec<String> {
+    joined
+        .split('|')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Read every class a factory exports.
+///
+/// `IPluginFactory` alone carries the name, category, class id, and cardinality.
+/// `IPluginFactory2` adds sub-categories, vendor, version, and SDK version, and
+/// `IPluginFactory3` repeats them as UTF-16. Newer interfaces win where both answer.
+///
+/// # Safety
+///
+/// `factory` must be a live factory from a loaded module, and the module must outlive
+/// this call.
+unsafe fn collect_classes(
+    factory: &vst3::ComPtr<vst3::Steinberg::IPluginFactory>,
+) -> Vec<ClassInfo> {
+    use vst3::Steinberg::*;
+
+    let utf16 = |value: &[u16]| {
+        let end = value.iter().position(|&ch| ch == 0).unwrap_or(value.len());
+        String::from_utf16_lossy(&value[..end])
+    };
+    let split = split_sub_categories;
+
+    let count = factory.countClasses();
+    let mut classes = Vec::new();
+    for index in 0..count {
+        let mut ci: PClassInfo = std::mem::zeroed();
+        if factory.getClassInfo(index, &mut ci) != kResultOk {
+            continue;
+        }
+
+        let mut class = ClassInfo {
+            name: crate::internal::utils::c_str_to_string(&ci.name),
+            category: crate::internal::utils::c_str_to_string(&ci.category),
+            class_id: crate::internal::utils::format_class_uid(&ci.cid),
+            cardinality: ci.cardinality,
+            ..Default::default()
+        };
+
+        if let Some(factory2) = factory.cast::<IPluginFactory2>() {
+            let mut info2: PClassInfo2 = std::mem::zeroed();
+            if factory2.getClassInfo2(index, &mut info2) == kResultOk {
+                class.version = crate::internal::utils::c_str_to_string(&info2.version);
+                class.vendor = crate::internal::utils::c_str_to_string(&info2.vendor);
+                class.sdk_version = crate::internal::utils::c_str_to_string(&info2.sdkVersion);
+                class.sub_categories = split(&crate::internal::utils::c_str_to_string(
+                    &info2.subCategories,
+                ));
+            }
+        }
+
+        // The UTF-16 variant is the authority when present: it is the only one that can
+        // carry a non-ASCII name or vendor. Empty fields do not overwrite what we have.
+        if let Some(factory3) = factory.cast::<IPluginFactory3>() {
+            let mut info3: PClassInfoW = std::mem::zeroed();
+            if factory3.getClassInfoUnicode(index, &mut info3) == kResultOk {
+                for (slot, value) in [
+                    (&mut class.name, utf16(&info3.name)),
+                    (&mut class.vendor, utf16(&info3.vendor)),
+                    (&mut class.version, utf16(&info3.version)),
+                    (&mut class.sdk_version, utf16(&info3.sdkVersion)),
+                ] {
+                    if !value.is_empty() {
+                        *slot = value;
+                    }
+                }
+                let sub_categories = split(&crate::internal::utils::c_str_to_string(
+                    &info3.subCategories,
+                ));
+                if !sub_categories.is_empty() {
+                    class.sub_categories = sub_categories;
+                }
+            }
+        }
+
+        classes.push(class);
+    }
+    classes
+}
+
 /// Deep-introspect a VST3 plugin: factory identity, exported classes, and bus layout.
 ///
 /// Heavier than [`get_plugin_info`] (it enumerates every class and bus) but still does
 /// not require driving audio. For the parameter list, load the plugin and call
 /// [`crate::Plugin::get_parameters`].
+///
+/// **This instantiates the plugin** to read its buses. When you only need the class list
+/// and their sub-categories, use [`list_plugin_classes`] instead — same class data,
+/// without construction.
 pub fn get_detailed_plugin_info(path: &Path) -> Result<DetailedPluginInfo> {
     use vst3::Steinberg::Vst::BusDirections_::*;
     use vst3::Steinberg::Vst::BusInfo as VstBusInfo;
@@ -624,45 +822,16 @@ pub fn get_detailed_plugin_info(path: &Path) -> Result<DetailedPluginInfo> {
         };
 
         // Exported classes + locate the audio component class id.
-        let num_classes = factory.countClasses();
-        let mut classes = Vec::new();
+        let classes = collect_classes(&factory);
         let mut audio_cid: Option<[std::os::raw::c_char; 16]> = None;
-        for i in 0..num_classes {
+        for index in 0..factory.countClasses() {
             let mut ci: PClassInfo = std::mem::zeroed();
-            if factory.getClassInfo(i, &mut ci) == kResultOk {
-                let category = crate::internal::utils::c_str_to_string(&ci.category);
-                let class_id = crate::internal::utils::format_class_uid(&ci.cid);
-                if category.contains("Audio Module Class") && audio_cid.is_none() {
-                    audio_cid = Some(ci.cid);
-                }
-                let mut name = crate::internal::utils::c_str_to_string(&ci.name);
-                let mut version = String::new();
-                if let Some(factory3) = factory.cast::<IPluginFactory3>() {
-                    let mut info3: PClassInfoW = std::mem::zeroed();
-                    if factory3.getClassInfoUnicode(i, &mut info3) == kResultOk {
-                        let utf16 = |value: &[u16]| {
-                            let end = value.iter().position(|&ch| ch == 0).unwrap_or(value.len());
-                            String::from_utf16_lossy(&value[..end])
-                        };
-                        let unicode_name = utf16(&info3.name);
-                        if !unicode_name.is_empty() {
-                            name = unicode_name;
-                        }
-                        version = utf16(&info3.version);
-                    }
-                } else if let Some(factory2) = factory.cast::<IPluginFactory2>() {
-                    let mut info2: PClassInfo2 = std::mem::zeroed();
-                    if factory2.getClassInfo2(i, &mut info2) == kResultOk {
-                        version = crate::internal::utils::c_str_to_string(&info2.version);
-                    }
-                }
-                classes.push(ClassInfo {
-                    name,
-                    category,
-                    class_id,
-                    cardinality: ci.cardinality,
-                    version,
-                });
+            if factory.getClassInfo(index, &mut ci) == kResultOk
+                && crate::internal::utils::c_str_to_string(&ci.category)
+                    .contains("Audio Module Class")
+            {
+                audio_cid = Some(ci.cid);
+                break;
             }
         }
 
@@ -1393,6 +1562,63 @@ mod bundle_binary_tests {
             error.to_string().contains(&format!("this {arch} process")),
             "{error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod class_listing_tests {
+    use super::*;
+
+    #[test]
+    fn sub_categories_split_on_the_separator() {
+        assert_eq!(
+            split_sub_categories("Instrument|Synth"),
+            vec!["Instrument", "Synth"]
+        );
+        assert_eq!(split_sub_categories("Fx"), vec!["Fx"]);
+    }
+
+    /// Blank parts are dropped rather than turned into empty names. Plugins do ship
+    /// trailing separators, and an empty sub-category would read as a real one.
+    #[test]
+    fn blank_parts_are_dropped() {
+        assert_eq!(split_sub_categories("Fx|"), vec!["Fx"]);
+        assert_eq!(split_sub_categories("|Fx||Delay|"), vec!["Fx", "Delay"]);
+        assert!(split_sub_categories("").is_empty());
+        assert!(split_sub_categories("||").is_empty());
+        assert!(split_sub_categories("   ").is_empty());
+    }
+
+    /// Surrounding whitespace is trimmed, but an inner space is part of the name
+    /// (`Spatial` and `Up-Downmix` are separate, `Sample Player` is one).
+    #[test]
+    fn only_the_edges_are_trimmed() {
+        assert_eq!(
+            split_sub_categories(" Instrument | Sample Player "),
+            vec!["Instrument", "Sample Player"]
+        );
+    }
+
+    /// A class with no declared sub-categories serializes and reads back as an empty
+    /// list — older reports simply lack the field.
+    #[test]
+    fn a_class_without_sub_categories_round_trips() {
+        let json = r#"{
+            "name": "Old",
+            "category": "Audio Module Class",
+            "class_id": "AABB",
+            "cardinality": 2147483647,
+            "version": "1.0"
+        }"#;
+        let class: ClassInfo = serde_json::from_str(json).expect("older reports still read");
+        assert!(class.sub_categories.is_empty());
+        assert!(class.vendor.is_empty());
+        assert!(class.sdk_version.is_empty());
+
+        let back: ClassInfo =
+            serde_json::from_str(&serde_json::to_string(&class).unwrap()).expect("round-trip");
+        assert_eq!(back.name, "Old");
+        assert!(back.sub_categories.is_empty());
     }
 }
 
