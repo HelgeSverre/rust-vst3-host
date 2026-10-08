@@ -31,7 +31,7 @@ use super::{
         create_memory_stream_from_with_metadata, create_memory_stream_with_metadata,
         create_state_restore_stream, ComponentHandler, ConnectionPair, HostApplication,
         HostEventList, HostPlugFrame, ParameterChanges, StreamStateType,
-        MAX_EDITOR_FEEDBACK, MAX_QUEUED_EVENTS,
+        MAX_EDITOR_FEEDBACK, MAX_HOST_NOTIFICATIONS, MAX_QUEUED_EVENTS,
     },
     module_loader::{load_module, VstModule},
 };
@@ -1569,6 +1569,7 @@ impl PluginImpl {
                 deferred: Arc::clone(&deferred_controller_sync),
                 dirty: component_handler.dirty_flag(),
                 notifications: component_handler.notification_queue(),
+                spare: Mutex::new(Vec::with_capacity(MAX_HOST_NOTIFICATIONS)),
                 units_stale: AtomicBool::new(false),
                 control_thread: thread::current().id(),
             });
@@ -4972,6 +4973,9 @@ pub(crate) struct ControlShared {
     // menus), behind its own lock, which the plugin takes to push and the audio thread never
     // takes.
     notifications: Arc<Mutex<Vec<crate::plugin::HostNotification>>>,
+    // What a drain swaps into the queue, empty between drains and as large as the queue's cap,
+    // so the plugin's next push into the queue it swapped in never reallocates.
+    spare: Mutex<Vec<crate::plugin::HostNotification>>,
     // Raised by a drain that passed a request invalidating the unit cache; the `Plugin` takes
     // it at its next control-thread entry, since only it holds the caches.
     units_stale: AtomicBool,
@@ -5007,17 +5011,32 @@ impl ControlShared {
     }
 
     /// Drain the handler's requests on any thread, and mark the unit cache stale when one of
-    /// them invalidates it. Takes neither the `Plugin` nor a lock the audio thread takes.
+    /// them invalidates it. Takes neither the `Plugin` nor a lock the audio thread takes, and
+    /// holds the one a plugin pushes under only to swap the queue for the spare.
     pub(crate) fn take_host_notifications(&self) -> Vec<crate::plugin::HostNotification> {
-        // Drained in place rather than `mem::take`, which would leave the plugin's next push to
-        // reallocate on its callback path.
-        #[allow(clippy::drain_collect)]
-        let taken: Vec<_> = self
-            .notifications
+        self.take_host_notifications_probed(|| {})
+    }
+
+    // `collecting` runs after the swap, just before the queue is collected: a test seam.
+    fn take_host_notifications_probed(
+        &self,
+        collecting: impl FnOnce(),
+    ) -> Vec<crate::plugin::HostNotification> {
+        // Only drains take the spare's lock, so a plugin never waits on it.
+        let mut spare = self
+            .spare
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .drain(..)
-            .collect();
+            .unwrap_or_else(|poison| poison.into_inner());
+        std::mem::swap(
+            &mut *self
+                .notifications
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+            &mut *spare,
+        );
+        collecting();
+        #[allow(clippy::drain_collect)]
+        let taken: Vec<_> = spare.drain(..).collect();
         if taken
             .iter()
             .any(crate::plugin::HostNotification::invalidates_unit_cache)
@@ -6291,6 +6310,7 @@ mod editor_edit_drain_tests {
             deferred: Arc::new(ArrayQueue::new(4)),
             dirty: Arc::new(AtomicBool::new(false)),
             notifications: Arc::new(Mutex::new(Vec::new())),
+            spare: Mutex::new(Vec::with_capacity(MAX_HOST_NOTIFICATIONS)),
             units_stale: AtomicBool::new(false),
             control_thread: thread::current().id(),
         }
@@ -6369,6 +6389,41 @@ mod editor_edit_drain_tests {
         assert!(shared.units_stale());
         assert!(shared.take_units_stale());
         assert!(!shared.take_units_stale(), "the mark is taken once");
+    }
+
+    /// A link's drain holds the queue's lock only to swap the queue for its spare, so a plugin
+    /// pushing from `process` while the drain collects finds the lock free, and its push lands
+    /// in a queue as large as the cap and is drained next time. Breaks by a drain that collects
+    /// the queue under its lock, that never swaps, or whose spare is not preallocated (the
+    /// plugin's next push would reallocate).
+    #[test]
+    fn a_links_drain_collects_with_the_queue_unlocked() {
+        use crate::plugin::HostNotification;
+
+        let handler = ComWrapper::new(ComponentHandler::new(Arc::new(Mutex::new(Vec::new()))));
+        let shared = ControlShared {
+            notifications: handler.notification_queue(),
+            ..control(None)
+        };
+        unsafe { assert_eq!(handler.setDirty(1), kResultOk) };
+        let mut waited = None;
+        let taken = shared.take_host_notifications_probed(|| {
+            waited = Some(shared.notifications.try_lock().is_err());
+            if waited == Some(false) {
+                // The push a plugin's `process` makes while the drain collects.
+                unsafe { assert_eq!(handler.setDirty(0), kResultOk) };
+            }
+        });
+        assert_eq!(waited, Some(false), "a push met a held queue lock");
+        assert!(matches!(
+            taken.as_slice(),
+            [HostNotification::DirtyChanged(true)]
+        ));
+        assert!(shared.notifications.lock().unwrap().capacity() >= MAX_HOST_NOTIFICATIONS);
+        assert!(matches!(
+            shared.take_host_notifications().as_slice(),
+            [HostNotification::DirtyChanged(false)]
+        ));
     }
 
     type Heard = Vec<(i32, ParameterEdit)>;
