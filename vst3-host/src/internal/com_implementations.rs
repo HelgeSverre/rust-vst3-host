@@ -1876,7 +1876,7 @@ impl ComponentHandler {
     /// Drain the ordered parameter-edit gesture log accumulated since the last call.
     ///
     /// Ordered relative to other parameter edits only. The `startGroupEdit`/`finishGroupEdit`
-    /// brackets live in the separate [`Self::take_host_notifications`] stream with no recorded
+    /// brackets live in the separate `take_host_notifications` stream with no recorded
     /// interleaving, so the edits that a group covered cannot be identified — see the type
     /// comment on [`ComponentHandler`].
     ///
@@ -1903,6 +1903,8 @@ impl ComponentHandler {
     /// past the cap returns `kResultFalse` to the plugin, so a host that never drains starts
     /// making the plugin's own `setDirty` / `requestOpenEditor` / group-edit /
     /// progress-reporting calls fail.
+    // The plugin drains through the control link's copy of the queue; tests drain here.
+    #[cfg(test)]
     pub fn take_host_notifications(&self) -> Vec<crate::plugin::HostNotification> {
         let mut notifications = self
             .notifications
@@ -1948,6 +1950,11 @@ impl ComponentHandler {
     /// The flag every `setDirty(true)` raises, shared.
     pub(crate) fn dirty_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.dirty_raised)
+    }
+
+    /// The request queue, shared with the control link, which drains it for the `Plugin`.
+    pub(crate) fn notification_queue(&self) -> Arc<Mutex<Vec<crate::plugin::HostNotification>>> {
+        Arc::clone(&self.notifications)
     }
 
     fn push_notification(&self, notification: crate::plugin::HostNotification) -> bool {
