@@ -137,6 +137,18 @@ struct BusActivationState {
     event_outputs: Vec<bool>,
 }
 
+/// Whether a bus starts active at load (see `PluginImpl::activate_default_buses`): flagged
+/// `kDefaultActive`, or the first `kMain` bus in its media type and direction. `main_seen`
+/// tracks that "first" across one direction's buses, in index order.
+#[allow(clippy::unnecessary_cast)]
+fn activates_at_load(bus_type: BusType, flags: u32, main_seen: &mut bool) -> bool {
+    let first_main = bus_type == BusTypes_::kMain as BusType && !*main_seen;
+    if bus_type == BusTypes_::kMain as BusType {
+        *main_seen = true;
+    }
+    first_main || (flags & BusInfo_::BusFlags_::kDefaultActive as u32) != 0
+}
+
 /// Internal plugin implementation that handles all VST3 COM interactions
 pub struct PluginImpl {
     // Core VST3 interfaces
@@ -4706,15 +4718,25 @@ impl PluginImpl {
         Ok(())
     }
 
+    /// Activate the buses a plugin should start with: every bus flagged `kDefaultActive`,
+    /// plus the first `kMain` bus of each media type and direction even when unflagged.
+    ///
+    /// The main-bus rule exists because `kDefaultActive` is not universal. IK Multimedia's
+    /// TR5 effects, for one, report their stereo main input and output with `flags == 0`;
+    /// honouring the flag alone left both inactive, so `output_channel_count()` read 0 and
+    /// the plugin was handed null channel pointers — an effect that silenced its track.
+    /// Mainstream hosts always run the main buses, and plugins are written against that.
+    /// Aux buses (sidechains, extra outputs) are still left to `Plugin::set_bus_active`.
     #[allow(clippy::unnecessary_cast)]
     unsafe fn activate_default_buses(component: &ComPtr<IComponent>) -> Result<BusActivationState> {
         let read_and_activate = |media: i32, direction: i32| -> Result<Vec<bool>> {
             let count = component.getBusCount(media, direction);
             let mut states = Vec::with_capacity(count.max(0) as usize);
+            let mut main_seen = false;
             for index in 0..count {
                 let mut info: BusInfo = std::mem::zeroed();
                 let active = component.getBusInfo(media, direction, index, &mut info) == kResultOk
-                    && (info.flags & BusInfo_::BusFlags_::kDefaultActive as u32) != 0;
+                    && activates_at_load(info.busType, info.flags, &mut main_seen);
                 if active {
                     let result = component.activateBus(media, direction, index, 1);
                     if result != kResultOk {
@@ -6005,5 +6027,66 @@ mod editor_edit_drain_tests {
         assert!(drain_editor_edits(&edits, &input, &stash));
         assert_eq!(unsafe { input.getParameterCount() }, 1);
         assert_eq!(*stash.lock().unwrap(), vec![(3, 1.0)]);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unnecessary_cast)]
+mod bus_activation_tests {
+    use super::*;
+
+    const MAIN: BusType = BusTypes_::kMain as BusType;
+    const AUX: BusType = BusTypes_::kAux as BusType;
+    const DEFAULT_ACTIVE: u32 = BusInfo_::BusFlags_::kDefaultActive as u32;
+
+    /// Run the rule over one direction's buses, in index order.
+    fn activation(buses: &[(BusType, u32)]) -> Vec<bool> {
+        let mut main_seen = false;
+        buses
+            .iter()
+            .map(|&(bus_type, flags)| activates_at_load(bus_type, flags, &mut main_seen))
+            .collect()
+    }
+
+    /// TR5's layout: one stereo main bus with no flags. It must still start active.
+    #[test]
+    fn an_unflagged_main_bus_is_activated() {
+        assert_eq!(activation(&[(MAIN, 0)]), [true]);
+    }
+
+    #[test]
+    fn a_flagged_main_bus_is_activated() {
+        assert_eq!(activation(&[(MAIN, DEFAULT_ACTIVE)]), [true]);
+    }
+
+    /// The `kDefaultActive` rule is kept for everything past the main bus: an unflagged
+    /// sidechain stays off until the host asks for it.
+    #[test]
+    fn an_unflagged_aux_bus_stays_inactive() {
+        assert_eq!(activation(&[(MAIN, 0), (AUX, 0)]), [true, false]);
+    }
+
+    #[test]
+    fn a_flagged_aux_bus_is_activated() {
+        assert_eq!(
+            activation(&[(MAIN, 0), (AUX, DEFAULT_ACTIVE)]),
+            [true, true]
+        );
+    }
+
+    /// Only the first main bus is forced on; a further unflagged one is left to its flag.
+    #[test]
+    fn only_the_first_main_bus_is_forced() {
+        assert_eq!(activation(&[(MAIN, 0), (MAIN, 0)]), [true, false]);
+        assert_eq!(
+            activation(&[(MAIN, 0), (MAIN, DEFAULT_ACTIVE)]),
+            [true, true]
+        );
+    }
+
+    /// The main bus need not sit at index 0.
+    #[test]
+    fn a_main_bus_after_an_aux_bus_is_still_forced() {
+        assert_eq!(activation(&[(AUX, 0), (MAIN, 0)]), [false, true]);
     }
 }
