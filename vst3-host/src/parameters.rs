@@ -34,6 +34,11 @@ pub struct Parameter {
     pub is_bypass: bool,
     /// Parameter flags
     pub flags: u32,
+    /// The unit (`IUnitInfo`) the parameter belongs to: the plugin's own grouping, like a
+    /// synth's "ENV2" or "VCF1". `0` is the root unit; see [`crate::Plugin::get_units`] for
+    /// the units' names and hierarchy.
+    #[serde(default)]
+    pub unit_id: i32,
 }
 
 impl Parameter {
@@ -440,6 +445,7 @@ mod tests {
             is_read_only: false,
             is_bypass: false,
             flags: 0,
+            unit_id: 0,
         }
     }
 

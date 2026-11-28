@@ -15,6 +15,7 @@ fn test_parameter_creation() {
         is_read_only: false,
         is_bypass: false,
         flags: 0,
+        unit_id: 0,
     };
 
     assert_eq!(param.id, 100);
@@ -45,6 +46,7 @@ fn test_parameter_value_validation() {
         is_read_only: false,
         is_bypass: false,
         flags: 0,
+        unit_id: 0,
     };
 
     // Values should be clamped to min/max range
@@ -69,6 +71,7 @@ fn test_parameter_normalization() {
         is_read_only: false,
         is_bypass: false,
         flags: 0,
+        unit_id: 0,
     };
 
     // Test normalized to plain
@@ -98,6 +101,7 @@ fn test_parameter_formatting() {
         is_read_only: false,
         is_bypass: false,
         flags: 0,
+        unit_id: 0,
     };
 
     assert_eq!(gain.format_value(0.5), "0.000 dB");
@@ -117,6 +121,7 @@ fn test_parameter_formatting() {
         is_read_only: false,
         is_bypass: true,
         flags: 0,
+        unit_id: 0,
     };
 
     assert_eq!(bypass.format_value(0.0), "Off");
@@ -139,6 +144,7 @@ fn test_parameter_types() {
         is_read_only: false,
         is_bypass: false,
         flags: 0,
+        unit_id: 0,
     };
 
     assert!(!continuous.is_discrete());
@@ -158,6 +164,7 @@ fn test_parameter_types() {
         is_read_only: false,
         is_bypass: false,
         flags: 0,
+        unit_id: 0,
     };
 
     assert!(discrete.is_discrete());
@@ -179,6 +186,7 @@ fn test_parameter_types() {
         is_read_only: false,
         is_bypass: false,
         flags: 0,
+        unit_id: 0,
     };
 
     assert!(boolean.is_discrete());
@@ -213,6 +221,7 @@ fn discrete_parameters_use_vst3_list_boundaries() {
         is_read_only: false,
         is_bypass: false,
         flags: 0,
+        unit_id: 0,
     };
 
     assert_eq!(parameter.step_index(0.0), Some(0));
@@ -320,6 +329,7 @@ fn test_bypass_parameter() {
         is_read_only: false,
         is_bypass: true,
         flags: 0,
+        unit_id: 0,
     };
 
     assert!(bypass.is_bypass);
