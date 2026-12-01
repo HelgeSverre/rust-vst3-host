@@ -4,6 +4,14 @@ All notable changes to `vst3-host` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project aims to follow
 [Semantic Versioning](https://semver.org/) (pre-1.0: new features bump the minor version).
 
+## [Unreleased]
+
+### Fixed
+
+- Spawning the isolation helper or the discovery probe waits out a transient "text file busy"
+  (`ETXTBSY`) on Linux instead of failing. A binary that was only just written could not be
+  executed while a concurrently forked process still held its write descriptor.
+
 ## [0.11.2] - 2026-12-01
 
 ### Fixed
