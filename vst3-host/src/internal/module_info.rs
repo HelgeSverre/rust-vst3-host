@@ -624,9 +624,11 @@ fn validate_compatibility(
             }
             if let Some(previous) = old_to_new.insert(old_class_id.clone(), new_class_id.clone()) {
                 if previous != new_class_id {
-                    return invalid(format!(
-                        "old class {old_class_id} maps to both {previous} and {new_class_id}"
-                    ));
+                    log::warn!(
+                        "old class {old_class_id} maps to both {previous} and {new_class_id}; \
+                         skipping this mapping"
+                    );
+                    continue;
                 }
                 return invalid(format!("old class {old_class_id} is listed more than once"));
             }
