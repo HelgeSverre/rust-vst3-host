@@ -815,12 +815,51 @@ pub(crate) fn running_from_cargo_target(exe_dir: &Path) -> bool {
     })
 }
 
+/// Find a companion executable (the isolation helper or the discovery probe) for the executable
+/// in `exe_dir`, trying each of `names` at each location in turn:
+///
+/// 1. beside the executable;
+/// 2. one level up when the executable is a cargo example (`…/examples/`), where bins land;
+/// 3. in an ancestor's `target/{debug,release}`, up to the workspace root, and only when
+///    [`running_from_cargo_target`] holds.
+///
+/// Step 3 exists for `cargo test`, whose binaries sit in `target/<profile>/deps` or deeper, out
+/// of reach of the first two. For a deployed application it would be a liability: the walk
+/// reaches into directories an unprivileged process can write, and the binary it finds is
+/// executed and then trusted for everything the host learns about a plugin. Deployed builds
+/// place the binary beside the executable or name it explicitly.
+pub(crate) fn find_sibling_binary(exe_dir: &Path, names: &[String]) -> Option<PathBuf> {
+    let in_dir = |dir: &Path| names.iter().map(|name| dir.join(name)).find(|p| p.exists());
+
+    if let Some(found) = in_dir(exe_dir) {
+        return Some(found);
+    }
+    if exe_dir.file_name() == Some(std::ffi::OsStr::new("examples")) {
+        if let Some(found) = exe_dir.parent().and_then(in_dir) {
+            return Some(found);
+        }
+    }
+    if running_from_cargo_target(exe_dir) {
+        let mut current = exe_dir;
+        while let Some(parent) = current.parent() {
+            for profile in ["debug", "release"] {
+                if let Some(found) = in_dir(&parent.join("target").join(profile)) {
+                    return Some(found);
+                }
+            }
+            if parent.join("Cargo.toml").exists() {
+                break;
+            }
+            current = parent;
+        }
+    }
+    None
+}
+
 /// Locate the `vst3-host-probe` binary that does the risky introspection out-of-process.
 ///
-/// Mirrors the heuristic the isolation layer uses to find `vst3-host-helper` (same exe
-/// directory → examples parent → cargo `target/{debug,release}`), and honours an explicit
-/// override via the `VST3_HOST_PROBE_PATH` environment variable. Kept self-contained here
-/// rather than reusing the isolation module's resolver so the two stay decoupled.
+/// An explicit `VST3_HOST_PROBE_PATH` wins; otherwise the probe is looked up with
+/// [`find_sibling_binary`], as the isolation layer looks up `vst3-host-helper`.
 fn find_probe_binary() -> std::result::Result<PathBuf, String> {
     let probe_name = format!("vst3-host-probe{}", std::env::consts::EXE_SUFFIX);
 
@@ -838,45 +877,8 @@ fn find_probe_binary() -> std::result::Result<PathBuf, String> {
         std::env::current_exe().map_err(|e| format!("Failed to get current exe: {}", e))?;
     let exe_dir = exe_path.parent().ok_or("Failed to get exe directory")?;
 
-    // Same directory as the current executable.
-    let direct = exe_dir.join(&probe_name);
-    if direct.exists() {
-        return Ok(direct);
-    }
-
-    // If we're in an examples/ directory, try the parent (where bins land).
-    if exe_dir.file_name() == Some(std::ffi::OsStr::new("examples")) {
-        if let Some(parent) = exe_dir.parent() {
-            let p = parent.join(&probe_name);
-            if p.exists() {
-                return Ok(p);
-            }
-        }
-    }
-
-    // Walk up looking for a cargo target/{debug,release} that holds the probe.
-    //
-    // Only when *we* are running from inside a cargo target directory — i.e. a `cargo run`/`cargo
-    // test` binary, which is the case this fallback exists for (test and example binaries live in
-    // `target/<profile>/deps` and `…/examples`, so neither check above finds the sibling helper).
-    // A shipped application's executable is not under `target/<profile>/`, and for it this walk
-    // would be a liability: it reaches into directories an unprivileged process can write, and
-    // whatever it finds is executed and then trusted for everything the host believes about a
-    // plugin. Deployed builds use `VST3_HOST_PROBE_PATH` or a binary beside the executable.
-    if running_from_cargo_target(exe_dir) {
-        let mut current = exe_dir;
-        while let Some(parent) = current.parent() {
-            for profile in ["debug", "release"] {
-                let candidate = parent.join("target").join(profile).join(&probe_name);
-                if candidate.exists() {
-                    return Ok(candidate);
-                }
-            }
-            if parent.join("Cargo.toml").exists() {
-                break;
-            }
-            current = parent;
-        }
+    if let Some(probe) = find_sibling_binary(exe_dir, std::slice::from_ref(&probe_name)) {
+        return Ok(probe);
     }
 
     Err(format!(
