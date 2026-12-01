@@ -48,27 +48,30 @@ fn bundled_plugin(name: &str) -> Option<PathBuf> {
     }
 }
 
-/// The `editor_smoke` example cargo built alongside this test: `target/<profile>/deps/<test>`
-/// sits one directory below `target/<profile>/examples/`.
+/// The `editor_smoke` example cargo built alongside this test. Cargo exposes no path for an
+/// example, so search upward from the test executable for the profile directory holding
+/// `examples/`: the executable sits one level below it (`deps/`) or several
+/// (`build/<package>/<hash>/out/`), depending on the cargo version.
 fn editor_smoke_binary() -> PathBuf {
+    let name = format!("editor_smoke{}", std::env::consts::EXE_SUFFIX);
     let test_exe = std::env::current_exe().expect("locate the test executable");
-    let profile_dir = test_exe
-        .parent()
-        .and_then(|deps| deps.parent())
-        .expect("test executable lives in target/<profile>/deps");
-    profile_dir
-        .join("examples")
-        .join(format!("editor_smoke{}", std::env::consts::EXE_SUFFIX))
+    test_exe
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join("examples").join(&name))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "no examples/{name} above {} — build it with \
+                 `cargo build -p vst3-host --example editor_smoke`",
+                test_exe.display()
+            )
+        })
 }
 
 /// Run the smoke binary against one plugin and assert it reported success.
 fn run_editor_smoke(plugin: &PathBuf) -> String {
     let binary = editor_smoke_binary();
-    assert!(
-        binary.exists(),
-        "{} is missing — build it with `cargo build -p vst3-host --example editor_smoke`",
-        binary.display()
-    );
 
     let Output {
         status,

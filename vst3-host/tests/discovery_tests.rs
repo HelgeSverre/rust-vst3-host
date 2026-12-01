@@ -230,17 +230,10 @@ fn test_detailed_plugin_info_dexed() {
 // Crash-resistant ("safe") discovery via the vst3-host-probe subprocess.
 // ---------------------------------------------------------------------------
 
-/// Locate the `vst3-host-probe` binary that the safe-discovery path needs. `cargo test`
-/// builds workspace bins, so it sits in the same profile dir as the test binary.
-fn ensure_probe_on_path() -> std::path::PathBuf {
-    // `cargo test` builds workspace bins, so the probe is next to the test deps dir.
-    // current_exe() => target/<profile>/deps/<test-bin>; the probe is two levels up.
-    let exe = std::env::current_exe().expect("current_exe");
-    let mut dir = exe.parent().expect("deps dir"); // .../deps
-    if dir.file_name() == Some(std::ffi::OsStr::new("deps")) {
-        dir = dir.parent().expect("profile dir"); // .../<profile>
-    }
-    dir.join("vst3-host-probe")
+/// The `vst3-host-probe` binary cargo builds for this test target. Cargo supplies the path, so it
+/// holds for any target-directory layout.
+fn probe_binary() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_vst3-host-probe"))
 }
 
 #[test]
@@ -248,11 +241,7 @@ fn safe_discovery_skips_garbage_and_does_not_panic() {
     // A folder containing a bogus ".vst3" entry must NOT take down the scan: the probe
     // fails to introspect it, and the safe path skips it and returns normally.
     let _env = probe_env_guard();
-    let probe = ensure_probe_on_path();
-    if !probe.exists() {
-        eprintln!("vst3-host-probe not built at {probe:?}; skipping");
-        return;
-    }
+    let probe = probe_binary();
     std::env::set_var("VST3_HOST_PROBE_PATH", &probe);
 
     let tmp = std::env::temp_dir().join(format!("vst3-safe-disc-{}", std::process::id()));
@@ -299,11 +288,7 @@ fn probe_plugin_info_isolated_returns_err_for_garbage_not_panic() {
     // The single-plugin entry point returns a descriptive Err (never panics / aborts) for
     // a path that cannot be introspected.
     let _env = probe_env_guard();
-    let probe = ensure_probe_on_path();
-    if !probe.exists() {
-        eprintln!("vst3-host-probe not built at {probe:?}; skipping");
-        return;
-    }
+    let probe = probe_binary();
     std::env::set_var("VST3_HOST_PROBE_PATH", &probe);
 
     let bogus = std::path::Path::new("/nonexistent/does-not-exist.vst3");
@@ -381,11 +366,7 @@ fn safe_discovery_survives_a_probe_that_aborts() {
 #[ignore = "requires the bundled Dexed test plugin"]
 fn safe_discovery_finds_dexed_out_of_process() {
     let _env = probe_env_guard();
-    let probe = ensure_probe_on_path();
-    if !probe.exists() {
-        eprintln!("vst3-host-probe not built at {probe:?}; skipping");
-        return;
-    }
+    let probe = probe_binary();
     std::env::set_var("VST3_HOST_PROBE_PATH", &probe);
 
     let test_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_plugins");
