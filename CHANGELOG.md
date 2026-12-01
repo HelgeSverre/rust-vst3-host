@@ -12,7 +12,8 @@ All notable changes to `vst3-host` are documented here. The format is based on
   ambiguous old id is removed from every entry with a warning, so it resolves to no class;
   the bundle's other mappings and its own classes are unaffected. An old id listed twice for
   the same class is kept once. Before, either case failed the whole module, which made every
-  plugin in the LSP Plugins bundle unloadable. ([#18], reported by AriGr-GIT)
+  plugin in the LSP Plugins bundle unloadable. ([#18], reported by AriGr-GIT; first
+  non-fatal handling contributed by mikerodd in [#21])
 - Component↔controller messages a plugin sends from another thread are delivered instead of
   dropped. The proxy copies each one (id and attributes) into a queue of up to 256 per
   direction, and `Plugin::service_host_requests` delivers the queue on the control thread
@@ -890,3 +891,4 @@ offline audio I/O, richer process isolation, metering, and a much more capable i
 [#17]: https://github.com/HelgeSverre/rust-vst3-host/issues/17
 [#18]: https://github.com/HelgeSverre/rust-vst3-host/issues/18
 [#19]: https://github.com/HelgeSverre/rust-vst3-host/issues/19
+[#21]: https://github.com/HelgeSverre/rust-vst3-host/pull/21

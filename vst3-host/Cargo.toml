@@ -9,7 +9,6 @@ rust-version = "1.85"
 description = "Safe, simple VST3 plugin hosting with audio playback, MIDI, and crash protection"
 documentation = "https://docs.rs/vst3-host"
 readme = "README.md"
-homepage = "https://github.com/HelgeSverre/rust-vst3-host/"
 repository = "https://github.com/HelgeSverre/rust-vst3-host/"
 license = "MIT"
 keywords = ["vst3", "audio", "plugin", "host", "realtime"]
@@ -24,7 +23,6 @@ exclude = [
 
 [dependencies]
 vst3 = { workspace = true }
-libloading = "0.8"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -45,6 +43,11 @@ raw-window-handle = { version = "0.6", optional = true }
 midir = { version = "0.11", optional = true }
 
 # Platform-specific dependencies
+# The macOS loader goes through CFBundle; every other platform opens the module with dlopen /
+# LoadLibrary.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+libloading = "0.8"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
