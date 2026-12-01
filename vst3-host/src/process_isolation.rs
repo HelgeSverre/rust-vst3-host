@@ -1279,12 +1279,13 @@ impl PluginHostProcess {
 
     /// Spawn the helper at `helper_path` and wire up the response reader thread.
     fn spawn(helper_path: std::path::PathBuf, timeout: Duration) -> Result<Self, String> {
-        let mut child = Command::new(&helper_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| format!("Failed to spawn helper process: {}", e))?;
+        let mut child = crate::discovery::spawn_retrying_busy(
+            Command::new(&helper_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit()),
+        )
+        .map_err(|e| format!("Failed to spawn helper process: {}", e))?;
 
         let stdin = child.stdin.take().ok_or("Failed to get stdin")?;
         let stdout = child.stdout.take().ok_or("Failed to get stdout")?;

@@ -856,6 +856,32 @@ pub(crate) fn find_sibling_binary(exe_dir: &Path, names: &[String]) -> Option<Pa
     None
 }
 
+/// Spawn `command`, waiting out a transient "text file busy".
+///
+/// On Linux, `exec` fails with `ETXTBSY` while any process holds the executable open for
+/// writing. A helper that was only just written or installed hits this when another thread
+/// forks at the wrong moment: the forked child inherits the writer's descriptor and keeps it
+/// until its own `exec`. The window is a few milliseconds, so retry briefly instead of failing.
+pub(crate) fn spawn_retrying_busy(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    const ATTEMPTS: u32 = 50;
+    const PAUSE: Duration = Duration::from_millis(10);
+
+    let mut attempt = 1;
+    loop {
+        match command.spawn() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < ATTEMPTS =>
+            {
+                attempt += 1;
+                std::thread::sleep(PAUSE);
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Locate the `vst3-host-probe` binary that does the risky introspection out-of-process.
 ///
 /// An explicit `VST3_HOST_PROBE_PATH` wins; otherwise the probe is looked up with
@@ -918,13 +944,13 @@ const PROBE_OUTPUT_GRACE: Duration = Duration::from_millis(250);
 fn run_probe(probe: &Path, plugin: &Path, timeout: Duration) -> ProbeOutcome {
     use std::process::{Command, Stdio};
 
-    let mut child = match Command::new(probe)
-        .arg(plugin)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+    let mut child = match spawn_retrying_busy(
+        Command::new(probe)
+            .arg(plugin)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    ) {
         Ok(c) => c,
         Err(e) => return ProbeOutcome::Failed(format!("failed to spawn probe: {e}")),
     };
