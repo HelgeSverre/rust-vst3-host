@@ -1238,67 +1238,11 @@ fn read_bounded_line(reader: &mut impl BufRead, max: usize) -> ReadLine {
     }
 }
 
-/// Search the existing deployment/build locations using native executable filenames.
+/// Find the helper for the executable in `exe_dir`, under either of its native filenames.
 fn find_helper_binary(exe_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    // Try different possible helper names and locations
     let helper_names = ["vst3-host-helper", "vst3-inspector-helper"]
         .map(|name| format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    let mut helper_path = None;
-
-    // First try in the same directory as the executable
-    for name in &helper_names {
-        let path = exe_dir.join(name);
-        if path.exists() {
-            helper_path = Some(path);
-            break;
-        }
-    }
-
-    // If not found and we're in an examples directory, try parent
-    if helper_path.is_none() && exe_dir.file_name() == Some(std::ffi::OsStr::new("examples")) {
-        if let Some(parent_dir) = exe_dir.parent() {
-            for name in &helper_names {
-                let path = parent_dir.join(name);
-                if path.exists() {
-                    helper_path = Some(path);
-                    break;
-                }
-            }
-        }
-    }
-
-    // Also check common cargo target directories.
-    //
-    // Only when *we* are running from inside a cargo target tree — that is the case this
-    // fallback exists for (test binaries live in `target/<profile>/deps`, so the checks above
-    // don't find the sibling helper). For a deployed application it would be a liability: the
-    // walk reaches into directories an unprivileged process can write, and the binary it finds
-    // is spawned and then trusted for every answer the host gets about the plugin. Deployed
-    // builds use the explicit `helper_path`/env override or a helper beside the executable.
-    if helper_path.is_none() && crate::discovery::running_from_cargo_target(exe_dir) {
-        // Try to find the workspace root and look in target/debug or target/release
-        let mut current_dir = exe_dir;
-        while let Some(parent) = current_dir.parent() {
-            let debug_path = parent.join("target").join("debug").join(&helper_names[0]);
-            let release_path = parent.join("target").join("release").join(&helper_names[0]);
-
-            if debug_path.exists() {
-                helper_path = Some(debug_path);
-                break;
-            } else if release_path.exists() {
-                helper_path = Some(release_path);
-                break;
-            }
-
-            // Check if we've reached a Cargo.toml (workspace root)
-            if parent.join("Cargo.toml").exists() {
-                break;
-            }
-            current_dir = parent;
-        }
-    }
-
-    helper_path
+    crate::discovery::find_sibling_binary(exe_dir, &helper_names)
 }
 
 impl PluginHostProcess {
