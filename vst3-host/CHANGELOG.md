@@ -4,6 +4,29 @@ All notable changes to `vst3-host` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project aims to follow
 [Semantic Versioning](https://semver.org/) (pre-1.0: new features bump the minor version).
 
+## [0.11.2] - 2026-12-01
+
+### Fixed
+
+- A bundle whose `moduleinfo.json` lists one old class id under two classes loads. Such an
+  ambiguous old id is removed from every entry with a warning, so it resolves to no class;
+  the bundle's other mappings and its own classes are unaffected. An old id listed twice for
+  the same class is kept once. Before, either case failed the whole module, which made every
+  plugin in the LSP Plugins bundle unloadable. ([#18], reported by AriGr-GIT; first
+  non-fatal handling contributed by mikerodd in [#21])
+- Component↔controller messages a plugin sends from another thread are delivered instead of
+  dropped. The proxy copies each one (id and attributes) into a queue of up to 256 per
+  direction, and `Plugin::service_host_requests` delivers the queue on the control thread
+  before it reads restart flags. LSP Plugins reports its latency this way, so
+  `latency_samples()` now changes from 0 to the plugin's real latency. A message the plugin
+  implemented itself cannot be copied and is still dropped and counted. ([#19], reported by
+  AriGr-GIT)
+
+### Changed
+
+- `libloading` is a dependency only off macOS; the macOS loader goes through CFBundle and
+  never used it.
+
 ## [0.11.1] - 2026-11-08
 
 ### Fixed
@@ -844,7 +867,8 @@ offline audio I/O, richer process isolation, metering, and a much more capable i
 - Initial release: safe VST3 hosting — discover, load, parameters, MIDI, audio playback, state
   save/restore, and process isolation.
 
-[Unreleased]: https://github.com/HelgeSverre/rust-vst3-host/compare/v0.11.1...HEAD
+[Unreleased]: https://github.com/HelgeSverre/rust-vst3-host/compare/v0.11.2...HEAD
+[0.11.2]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.2
 [0.11.1]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.1
 [0.11.0]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.0
 [0.10.0]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.10.0
@@ -871,3 +895,6 @@ offline audio I/O, richer process isolation, metering, and a much more capable i
 [#14]: https://github.com/HelgeSverre/rust-vst3-host/pull/14
 [#16]: https://github.com/HelgeSverre/rust-vst3-host/pull/16
 [#17]: https://github.com/HelgeSverre/rust-vst3-host/issues/17
+[#18]: https://github.com/HelgeSverre/rust-vst3-host/issues/18
+[#19]: https://github.com/HelgeSverre/rust-vst3-host/issues/19
+[#21]: https://github.com/HelgeSverre/rust-vst3-host/pull/21

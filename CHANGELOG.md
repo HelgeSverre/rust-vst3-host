@@ -4,7 +4,7 @@ All notable changes to `vst3-host` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project aims to follow
 [Semantic Versioning](https://semver.org/) (pre-1.0: new features bump the minor version).
 
-## [Unreleased]
+## [0.11.2] - 2026-12-01
 
 ### Fixed
 
@@ -21,6 +21,11 @@ All notable changes to `vst3-host` are documented here. The format is based on
   `latency_samples()` now changes from 0 to the plugin's real latency. A message the plugin
   implemented itself cannot be copied and is still dropped and counted. ([#19], reported by
   AriGr-GIT)
+
+### Changed
+
+- `libloading` is a dependency only off macOS; the macOS loader goes through CFBundle and
+  never used it.
 
 ## [0.11.1] - 2026-11-08
 
@@ -862,7 +867,8 @@ offline audio I/O, richer process isolation, metering, and a much more capable i
 - Initial release: safe VST3 hosting — discover, load, parameters, MIDI, audio playback, state
   save/restore, and process isolation.
 
-[Unreleased]: https://github.com/HelgeSverre/rust-vst3-host/compare/v0.11.1...HEAD
+[Unreleased]: https://github.com/HelgeSverre/rust-vst3-host/compare/v0.11.2...HEAD
+[0.11.2]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.2
 [0.11.1]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.1
 [0.11.0]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.0
 [0.10.0]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.10.0
