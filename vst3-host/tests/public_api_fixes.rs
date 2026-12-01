@@ -150,19 +150,10 @@ fn safe_discovery_reports_that_it_could_not_run() {
 #[test]
 fn safe_discovery_that_runs_reports_no_error() {
     let _env = probe_env_guard();
-    let exe = std::env::current_exe().expect("current_exe");
-    let mut probe_dir = exe.parent().expect("deps dir");
-    if probe_dir.file_name() == Some(std::ffi::OsStr::new("deps")) {
-        probe_dir = probe_dir.parent().expect("profile dir");
-    }
-    let probe = probe_dir.join(format!("vst3-host-probe{}", std::env::consts::EXE_SUFFIX));
-    if !probe.exists() {
-        eprintln!("vst3-host-probe not built at {probe:?}; skipping");
-        return;
-    }
+    let probe = env!("CARGO_BIN_EXE_vst3-host-probe");
 
     let dir = scratch_dir("probe-empty-scan");
-    std::env::set_var("VST3_HOST_PROBE_PATH", &probe);
+    std::env::set_var("VST3_HOST_PROBE_PATH", probe);
     let report =
         vst3_host::discover_plugins_safe(std::slice::from_ref(&dir), Duration::from_secs(5));
     std::env::remove_var("VST3_HOST_PROBE_PATH");
