@@ -1355,15 +1355,19 @@ impl PluginImpl {
 
             // VST3 3.7 requires hosts to query this after initialize and before activation.
             // Older processors do not expose it; `None` selects the safe legacy context.
+            // A zero mask (`kNeedNothing`) is also treated as unspecified: Steinberg's
+            // `AudioEffect` / `SingleComponentEffect` base classes implement
+            // `IProcessContextRequirements` with `flags == 0` by default, so frameworks like
+            // iPlug2 expose the interface without opting into any flags while still reading
+            // `ProcessContext::tempo` (and dividing by 0 if left zeroed).
             let process_context_requirements = component
                 .cast::<IProcessContextRequirements>()
-                .map(|requirements| requirements.getProcessContextRequirements());
+                .and_then(|requirements| {
+                    normalize_process_context_requirements(
+                        requirements.getProcessContextRequirements(),
+                    )
+                });
             let prefetchable_support = Self::query_prefetchable_support(&component);
-
-            // Establish the component's declared default bus state while it is inactive.
-            log::debug!("Step 6: Activating default buses...");
-            let bus_activation = Self::activate_default_buses(&component)?;
-            log::debug!("Default buses activated");
 
             // Get processor interface
             log::debug!("Step 7: Getting IAudioProcessor interface...");
@@ -1537,7 +1541,7 @@ impl PluginImpl {
                 process_context_requirements,
                 prefetchable_support,
                 sample_size,
-                bus_activation,
+                bus_activation: BusActivationState::default(),
                 next_note_id: 1,
                 active_notes: Vec::with_capacity(MAX_TRACKED_NOTES),
                 ordinary_note_counts: [0; MIDI_CHANNEL_COUNT * 128],
@@ -1583,10 +1587,17 @@ impl PluginImpl {
             plugin.refresh_midi_mapping_cache();
             plugin.refresh_program_change_cache();
 
-            // Give the processor its own currently-advertised arrangements before the first
-            // setup. A refusal is legitimate (the plugin keeps its layout); other failures are
-            // surfaced instead of being silently discarded.
+            // Give the processor its own currently-advertised arrangements before activating
+            // buses and running the first setup. A refusal is legitimate (the plugin keeps its
+            // layout); other failures are surfaced instead of being silently discarded.
+            //
+            // Bus activation MUST happen *after* `setBusArrangements`: plugins built on
+            // frameworks like iPlug2 rebuild their audio `BusList` inside `setBusArrangements`,
+            // which resets `bus->isActive()` to false on any bus activated beforehand.
             plugin.negotiate_default_bus_arrangements()?;
+            log::debug!("Activating default buses...");
+            plugin.bus_activation = Self::activate_default_buses(&plugin.component)?;
+            log::debug!("Default buses activated");
 
             // VST3 lifecycle: `setupProcessing` and bus activation require an INACTIVE
             // component, and a plugin sizes its DSP buffers when it goes active, from the
@@ -2817,6 +2828,11 @@ impl PluginInternal for PluginImpl {
                 )));
             }
 
+            // Plugins such as iPlug2 recreate their audio bus list inside `setBusArrangements`,
+            // clearing `isActive` on every bus. Re-apply our active audio bus state while the
+            // component is still inactive, before `setupProcessing`.
+            self.reapply_audio_bus_activation()?;
+
             self.setup_processing()?;
 
             if was_active {
@@ -3645,14 +3661,12 @@ impl PluginInternal for PluginImpl {
             }
 
             let apply_result = if flags.io_changed() {
-                match Self::activate_default_buses(&self.component) {
-                    Ok(activation) => {
+                self.negotiate_default_bus_arrangements()
+                    .and_then(|()| Self::activate_default_buses(&self.component))
+                    .and_then(|activation| {
                         self.bus_activation = activation;
-                        self.negotiate_default_bus_arrangements()
-                            .and_then(|()| self.setup_processing())
-                    }
-                    Err(error) => Err(error),
-                }
+                        self.setup_processing()
+                    })
             } else {
                 Ok(())
             };
@@ -4628,6 +4642,31 @@ impl PluginImpl {
     }
 
     #[allow(clippy::unnecessary_cast)]
+    unsafe fn reapply_audio_bus_activation(&self) -> Result<()> {
+        let reapply = |direction: i32, states: &[bool]| -> Result<()> {
+            let count = self.component.getBusCount(kAudio as i32, direction).max(0) as usize;
+            for (index, &active) in states.iter().take(count).enumerate() {
+                if active {
+                    let result =
+                        self.component
+                            .activateBus(kAudio as i32, direction, index as i32, 1);
+                    if result != kResultOk {
+                        return Err(Error::InterfaceError(format!(
+                            "activateBus failed while re-applying audio bus \
+                             ({direction}, {index}) after setBusArrangements: {result:#x}"
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        reapply(kInput as i32, &self.bus_activation.audio_inputs)?;
+        reapply(kOutput as i32, &self.bus_activation.audio_outputs)?;
+        Ok(())
+    }
+
+    #[allow(clippy::unnecessary_cast)]
     unsafe fn activate_default_buses(component: &ComPtr<IComponent>) -> Result<BusActivationState> {
         let read_and_activate = |media: i32, direction: i32| -> Result<Vec<bool>> {
             let count = component.getBusCount(media, direction);
@@ -4993,6 +5032,16 @@ const PROCESS_CONTEXT_PLAYING: u32 = ProcessContext_::StatesAndFlags_::kPlaying 
 const PROCESS_CONTEXT_SYSTEM_TIME_VALID: u32 =
     ProcessContext_::StatesAndFlags_::kSystemTimeValid as u32;
 
+/// Normalize raw `IProcessContextRequirements::getProcessContextRequirements()` flags.
+///
+/// A zero mask (`kNeedNothing`) is treated the same as an absent interface (`None`), because
+/// Steinberg's `AudioEffect` / `SingleComponentEffect` base classes expose
+/// `IProcessContextRequirements` with `flags == 0` by default. Frameworks such as iPlug2 inherit
+/// that default without setting any flags yet still read `ProcessContext::tempo` in `process()`.
+fn normalize_process_context_requirements(flags: u32) -> Option<u32> {
+    (flags != 0).then_some(flags)
+}
+
 #[allow(clippy::unnecessary_cast)]
 fn process_context_needs(requirements: Option<u32>, flag: u32) -> bool {
     match requirements {
@@ -5337,6 +5386,28 @@ mod transport_tests {
         assert_ne!(state & S::kPlaying as u32, 0);
         assert_eq!(state & S::kTimeSigValid as u32, 0);
         assert_eq!(state & S::kProjectTimeMusicValid as u32, 0);
+    }
+
+    #[test]
+    #[allow(clippy::unnecessary_cast)]
+    fn zero_requirements_fall_back_to_legacy_context() {
+        use IProcessContextRequirements_::Flags_ as R;
+        use ProcessContext_::StatesAndFlags_ as S;
+        // Steinberg's `SingleComponentEffect` / `AudioEffect` base classes return 0 by default.
+        let reqs = normalize_process_context_requirements(0);
+        assert_eq!(reqs, None);
+        assert!(process_context_needs(reqs, R::kNeedTempo as u32));
+        let state = process_context_state(reqs, true);
+        assert_ne!(state & S::kTempoValid as u32, 0);
+        assert_ne!(state & S::kTimeSigValid as u32, 0);
+        assert_ne!(state & S::kPlaying as u32, 0);
+
+        // Explicit non-zero flags remain preserved.
+        let explicit = R::kNeedTempo as u32;
+        assert_eq!(
+            normalize_process_context_requirements(explicit),
+            Some(explicit)
+        );
     }
 }
 
