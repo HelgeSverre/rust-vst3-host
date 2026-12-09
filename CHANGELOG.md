@@ -4,10 +4,21 @@ All notable changes to `vst3-host` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project aims to follow
 [Semantic Versioning](https://semver.org/) (pre-1.0: new features bump the minor version).
 
-## [Unreleased]
+## [0.11.3] - 2026-12-09
 
 ### Fixed
 
+- Plugins built on iPlug2 produce audio instead of silence. The host activates the
+  default-active buses after it negotiates the default bus arrangements, at load and on
+  `restartComponent(kIoChanged)`, and `Plugin::set_bus_arrangements` re-activates the active
+  audio buses once the plugin accepts. iPlug2 rebuilds its bus list in `setBusArrangements`,
+  which clears the activation done before it. ([#24], contributed by gyopiazza)
+- A plugin that reports no `IProcessContextRequirements` flags gets the full transport context
+  (tempo, time signature, musical and continuous position), the same as a plugin without the
+  interface. The SDK base classes report no flags by default, and plugins that keep that
+  default may still read `ProcessContext::tempo`: FBDelay looped forever in `process` on a
+  tempo of 0 with "Delay Sync to Host" on. A non-zero mask is honored as before. ([#24],
+  contributed by gyopiazza)
 - Spawning the isolation helper or the discovery probe waits out a transient "text file busy"
   (`ETXTBSY`) on Linux instead of failing. A binary that was only just written could not be
   executed while a concurrently forked process still held its write descriptor.
@@ -875,7 +886,8 @@ offline audio I/O, richer process isolation, metering, and a much more capable i
 - Initial release: safe VST3 hosting — discover, load, parameters, MIDI, audio playback, state
   save/restore, and process isolation.
 
-[Unreleased]: https://github.com/HelgeSverre/rust-vst3-host/compare/v0.11.2...HEAD
+[Unreleased]: https://github.com/HelgeSverre/rust-vst3-host/compare/v0.11.3...HEAD
+[0.11.3]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.3
 [0.11.2]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.2
 [0.11.1]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.1
 [0.11.0]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.0
@@ -906,3 +918,4 @@ offline audio I/O, richer process isolation, metering, and a much more capable i
 [#18]: https://github.com/HelgeSverre/rust-vst3-host/issues/18
 [#19]: https://github.com/HelgeSverre/rust-vst3-host/issues/19
 [#21]: https://github.com/HelgeSverre/rust-vst3-host/pull/21
+[#24]: https://github.com/HelgeSverre/rust-vst3-host/pull/24
