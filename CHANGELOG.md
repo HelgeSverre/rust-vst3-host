@@ -61,8 +61,8 @@ history.
     mapping and program-change tables without the lock.
   - `has_editor`, `open_editor`, `close_editor`, `editor_size`, `take_editor_resize_request`
     and `set_editor_scale_factor`; `PluginWindow::with_link` runs an editor window through the
-    link (Windows still takes the `Plugin` lock). `save_vstpreset` writes a preset without the
-    lock. (contributed by [jasonstaczek])
+    link (on Windows, `open` still takes the `Plugin` lock while it opens the editor).
+    `save_vstpreset` writes a preset without the lock. (contributed by [jasonstaczek])
 - `Plugin::program_change_parameter` resolves a unit to its program-change parameter and program
   count. (contributed by [jasonstaczek])
 - `list_plugin_classes` lists a module's factory classes without instantiating any. `ClassInfo`

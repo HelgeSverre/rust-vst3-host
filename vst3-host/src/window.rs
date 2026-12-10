@@ -151,7 +151,8 @@ fn is_wm_delete_window_event(
 pub struct PluginWindow {
     plugin: Arc<Mutex<Plugin>>,
     /// The plugin's control link and name, through which the editor opens, is serviced and
-    /// closes without the `Plugin`'s lock; `None` takes the lock instead.
+    /// closes without the `Plugin`'s lock, except that Windows opens it under the lock; `None`
+    /// takes the lock instead.
     link: Option<(ControlLink, String)>,
     #[cfg(target_os = "macos")]
     native_window: Option<Retained<NSWindow>>,
@@ -174,9 +175,10 @@ impl PluginWindow {
     }
 
     /// A window for `plugin` whose editor goes through `link`, its [`ControlLink`], and is
-    /// titled with the plugin's `name`, so no call the window makes takes the `Plugin`'s lock
-    /// and an audio thread holding that lock never waits on the editor, nor the editor on it.
-    /// `None` is [`Self::new`].
+    /// titled with the plugin's `name`, so on macOS and Linux no call the window makes takes
+    /// the `Plugin`'s lock, and an audio thread holding that lock never waits on the editor, nor
+    /// the editor on it. On Windows, [`Self::open`] still takes the lock while it opens the
+    /// editor; servicing and closing the window do not. `None` is [`Self::new`].
     pub fn with_link(plugin: Arc<Mutex<Plugin>>, link: Option<(ControlLink, String)>) -> Self {
         Self {
             plugin,
