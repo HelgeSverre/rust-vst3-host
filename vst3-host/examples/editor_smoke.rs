@@ -11,6 +11,11 @@
 //! RUST_LOG=vst3_host=debug cargo run -p vst3-host --example editor_smoke  # incl. resize traffic
 //! ```
 //!
+//! With `--link` on macOS and Linux, another thread holds the `Plugin`'s lock across every
+//! window call, so a call that falls back to the lock blocks and a watchdog fails the run
+//! ("window blocked on the Plugin lock"). The run prints its `(via control link)` line only once
+//! the editor opened, ran and closed that way.
+//!
 //! Against the in-repo `TestSynth.vst3` it does more than survive: that plugin's view publishes
 //! what it saw during the handshake as read-only parameters, so this run *asserts* the host
 //! attached the view, offered it a content scale, and answered its `IPlugFrame::resizeView`
@@ -24,7 +29,7 @@
 //! included. An example binary owns `main`, so the constraint is met by construction; the test
 //! runs this binary.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use vst3_host::prelude::*;
 
@@ -83,14 +88,7 @@ fn run() -> Result<(), String> {
         }
     }
     let path = path.unwrap_or_else(default_plugin_path);
-    println!(
-        "=== editor smoke: {path}{} ===",
-        if through_link {
-            " (via control link)"
-        } else {
-            ""
-        }
-    );
+    println!("=== editor smoke: {path} ===");
     if !std::path::Path::new(&path).exists() {
         return Err(format!("plugin not found at {path}"));
     }
@@ -130,6 +128,10 @@ fn run() -> Result<(), String> {
     let control = link.as_ref().map(|(link, _)| link.clone());
     let plugin = Arc::new(Mutex::new(plugin));
     let mut window = PluginWindow::with_link(plugin.clone(), link);
+    // Through the link, no window call takes the Plugin's lock on macOS or Linux. Another thread
+    // holds it across them, as an audio thread holds it across a block, so a call that falls back
+    // to the lock blocks and the watchdog fails the run.
+    let held = hold_lock_elsewhere(through_link, &plugin);
     window.open().map_err(|e| format!("open editor: {e}"))?;
     if !window.is_open() {
         return Err("editor reported closed right after open()".to_string());
@@ -164,15 +166,21 @@ fn run() -> Result<(), String> {
     }
     println!("service: survived {FRAMES} frames");
 
+    // Released for the checks that read the Plugin itself, which no window call does: the probes
+    // are the plugin's parameters, and the X11 close check takes the lock on purpose.
+    drop(held);
     check_instrumentation(&plugin.lock().unwrap_or_else(|p| p.into_inner()))?;
 
     #[cfg(target_os = "linux")]
     verify_x11_title_bar_close(&mut window, &plugin, &window_title)?;
 
+    let held = hold_lock_elsewhere(through_link, &plugin);
     window.close();
     if window.is_open() {
         return Err("window still open after close()".to_string());
     }
+    let link_ran = held.is_some();
+    drop(held);
     if plugin
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -181,7 +189,67 @@ fn run() -> Result<(), String> {
         return Err("the Plugin still sees an open editor after close()".to_string());
     }
     println!("close: editor detached and window destroyed");
+    if link_ran {
+        println!(
+            "link: opened, serviced and closed the editor (via control link) while another \
+             thread held the Plugin lock"
+        );
+    } else if through_link {
+        println!(
+            "link: serviced and closed the editor (via control link); Windows opens it under \
+             the Plugin lock"
+        );
+    }
     Ok(())
+}
+
+/// How long a window call may wait while another thread holds the `Plugin`'s lock before the
+/// run counts it as blocked on that lock.
+const LOCK_WATCHDOG: Duration = Duration::from_secs(20);
+
+/// The `Plugin`'s lock, held on another thread until this is dropped.
+struct LockHeldElsewhere {
+    release: Option<mpsc::Sender<()>>,
+    holder: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Hold the `Plugin`'s lock on another thread, for a run through the link on a platform whose
+/// window never takes it; `None` otherwise, since Windows opens a linked editor under the lock.
+/// The holder is the watchdog: still holding the lock after [`LOCK_WATCHDOG`], it takes the
+/// window to be blocked on it and ends the run with exit code 1.
+fn hold_lock_elsewhere(
+    through_link: bool,
+    plugin: &Arc<Mutex<Plugin>>,
+) -> Option<LockHeldElsewhere> {
+    if !through_link || !cfg!(any(target_os = "macos", target_os = "linux")) {
+        return None;
+    }
+    let (held, is_held) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let plugin = Arc::clone(plugin);
+    let holder = std::thread::spawn(move || {
+        let _guard = plugin.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = held.send(());
+        if let Err(mpsc::RecvTimeoutError::Timeout) = released.recv_timeout(LOCK_WATCHDOG) {
+            eprintln!("EDITOR SMOKE FAILED: window blocked on the Plugin lock");
+            std::process::exit(1);
+        }
+    });
+    let _ = is_held.recv();
+    Some(LockHeldElsewhere {
+        release: Some(release),
+        holder: Some(holder),
+    })
+}
+
+impl Drop for LockHeldElsewhere {
+    fn drop(&mut self) {
+        // Dropping the sender wakes the holder, which then releases the lock.
+        drop(self.release.take());
+        if let Some(holder) = self.holder.take() {
+            let _ = holder.join();
+        }
+    }
 }
 
 /// Drive the same ICCCM request an X11 window manager sends for a title-bar close. This proves

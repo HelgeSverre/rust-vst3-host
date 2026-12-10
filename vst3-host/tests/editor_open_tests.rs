@@ -113,6 +113,19 @@ fn dexed_editor_opens_services_and_closes() {
     run_editor_smoke(&plugin);
 }
 
+/// What the smoke binary prints once the editor opened, ran and closed through the link. On
+/// macOS and Linux another thread held the `Plugin`'s lock across every window call, so a call
+/// that fell back to the lock would have hung the run until its watchdog failed it.
+fn assert_ran_through_the_link(stdout: &str) {
+    assert!(stdout.contains("(via control link)"), "stdout:\n{stdout}");
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
+        assert!(
+            stdout.contains("while another thread held the Plugin lock"),
+            "the window was not run with the Plugin lock held elsewhere\nstdout:\n{stdout}"
+        );
+    }
+}
+
 /// The same run with the window opening, servicing and closing the editor through the plugin's
 /// `ControlLink`, off the `Plugin`'s lock.
 #[test]
@@ -122,7 +135,7 @@ fn dexed_editor_opens_services_and_closes_through_the_control_link() {
         return;
     };
     let stdout = run_editor_smoke_with(&plugin, &["--link"]);
-    assert!(stdout.contains("(via control link)"), "stdout:\n{stdout}");
+    assert_ran_through_the_link(&stdout);
 }
 
 /// The same run against our own fixture, which can prove what actually crossed the boundary.
@@ -163,6 +176,7 @@ fn testsynth_editor_handshake_is_verified_through_the_control_link() {
         return;
     };
     let stdout = run_editor_smoke_with(&plugin, &["--link"]);
+    assert_ran_through_the_link(&stdout);
     assert!(
         stdout.contains("instrumentation: attached=true last onSize=560x400"),
         "the view was not attached, or its resize request was not applied through the link\n\
