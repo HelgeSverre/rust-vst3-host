@@ -4821,15 +4821,21 @@ impl PluginImpl {
             let mut main_seen = false;
             for index in 0..count {
                 let mut info: BusInfo = std::mem::zeroed();
-                let active = component.getBusInfo(media, direction, index, &mut info) == kResultOk
-                    && activates_at_load(info.busType, info.flags, &mut main_seen);
+                let known = component.getBusInfo(media, direction, index, &mut info) == kResultOk;
+                let mut active =
+                    known && activates_at_load(info.busType, info.flags, &mut main_seen);
                 if active {
                     let result = component.activateBus(media, direction, index, 1);
                     if result != kResultOk {
-                        return Err(Error::InterfaceError(format!(
-                            "activateBus failed for default-active bus \
-                             ({media}, {direction}, {index}): {result:#x}"
-                        )));
+                        // The plugin asked for a flagged bus, so refusing it fails the load. A
+                        // main bus activated only by the host's own rule stays inactive instead.
+                        if info.flags & BusInfo_::BusFlags_::kDefaultActive as u32 != 0 {
+                            return Err(Error::InterfaceError(format!(
+                                "activateBus failed for default-active bus \
+                                 ({media}, {direction}, {index}): {result:#x}"
+                            )));
+                        }
+                        active = false;
                     }
                 }
                 states.push(active);
