@@ -3627,50 +3627,7 @@ impl PluginInternal for PluginImpl {
 
     #[cfg(target_os = "linux")]
     fn service_run_loop(&mut self) {
-        use vst3::Steinberg::Linux::{IEventHandlerTrait, ITimerHandlerTrait};
-
-        // Fire due timers. Snapshot the handlers, then invoke with the lock
-        // RELEASED: a callback may re-enter registerTimer/unregisterTimer
-        // (VSTGUI does), which takes the same lock.
-        let now = std::time::Instant::now();
-        let mut due = Vec::new();
-        if let Ok(mut reg) = self.run_loop.lock() {
-            for timer in reg.timers.iter_mut() {
-                if now >= timer.due {
-                    timer.due = now + std::time::Duration::from_millis(timer.interval_ms);
-                    due.push(timer.handler.clone());
-                }
-            }
-        }
-        for handler in due {
-            unsafe { handler.onTimer() };
-        }
-
-        // Poll registered fds (zero timeout - never blocks the UI thread)
-        // and notify ready ones. Same snapshot-then-invoke pattern.
-        let handlers: Vec<_> = match self.run_loop.lock() {
-            Ok(reg) => reg.handlers.clone(),
-            Err(_) => return,
-        };
-        if handlers.is_empty() {
-            return;
-        }
-        let mut fds: Vec<libc::pollfd> = handlers
-            .iter()
-            .map(|&(_, fd)| libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            })
-            .collect();
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 0) };
-        if ready > 0 {
-            for (pfd, (handler, fd)) in fds.iter().zip(handlers.iter()) {
-                if pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
-                    unsafe { handler.onFDIsSet(*fd) };
-                }
-            }
-        }
+        service_editor_run_loop(&self.run_loop);
     }
 
     fn get_editor_size(&self) -> Result<(i32, i32)> {
@@ -5322,8 +5279,9 @@ impl ControlShared {
         // Drop any run-loop registrations the editor left behind. A well-behaved plugin
         // unregisters its own handlers and timers during `removed()`, but one that doesn't would
         // otherwise leave live ComPtrs into a view that no longer exists — and since
-        // `Plugin::service_run_loop` is public with no editor-open guard, a host driving it from
-        // its frame loop would then dispatch straight into the removed view.
+        // `Plugin::service_run_loop` and `ControlLink::service_run_loop` are public with no
+        // editor-open guard, a host driving either from its frame loop would then dispatch
+        // straight into the removed view.
         #[cfg(target_os = "linux")]
         if let Ok(mut reg) = self.editor.run_loop.lock() {
             reg.handlers.clear();
@@ -5357,6 +5315,14 @@ impl ControlShared {
                 controller,
             },
         ))
+    }
+
+    /// Fire the editor's due run-loop timers and notify its ready file descriptors, as
+    /// `PluginImpl::service_run_loop` does, from the same registry. Nothing off Linux, where the
+    /// host keeps no run loop for the editor.
+    pub(crate) fn service_run_loop(&self) {
+        #[cfg(target_os = "linux")]
+        service_editor_run_loop(&self.editor.run_loop);
     }
 
     /// The open view's size, or `None` when no editor is open.
@@ -5571,6 +5537,55 @@ impl ControlShared {
     /// Take the mark a drain or a restart left on the unit cache, clearing it.
     pub(crate) fn take_units_stale(&self) -> bool {
         self.units_stale.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Fire the editor's due `IRunLoop` timers and notify its ready file descriptors, from the
+/// registry the host frame keeps them in. Each callback runs with the registry's lock released:
+/// it may re-enter `registerTimer`/`unregisterTimer` (VSTGUI does), which takes the same lock.
+#[cfg(target_os = "linux")]
+fn service_editor_run_loop(run_loop: &Mutex<RunLoopRegistry>) {
+    use vst3::Steinberg::Linux::{IEventHandlerTrait, ITimerHandlerTrait};
+
+    // Fire due timers. Snapshot the handlers, then invoke with the lock released.
+    let now = std::time::Instant::now();
+    let mut due = Vec::new();
+    if let Ok(mut reg) = run_loop.lock() {
+        for timer in reg.timers.iter_mut() {
+            if now >= timer.due {
+                timer.due = now + std::time::Duration::from_millis(timer.interval_ms);
+                due.push(timer.handler.clone());
+            }
+        }
+    }
+    for handler in due {
+        unsafe { handler.onTimer() };
+    }
+
+    // Poll registered fds (zero timeout - never blocks the UI thread)
+    // and notify ready ones. Same snapshot-then-invoke pattern.
+    let handlers: Vec<_> = match run_loop.lock() {
+        Ok(reg) => reg.handlers.clone(),
+        Err(_) => return,
+    };
+    if handlers.is_empty() {
+        return;
+    }
+    let mut fds: Vec<libc::pollfd> = handlers
+        .iter()
+        .map(|&(_, fd)| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 0) };
+    if ready > 0 {
+        for (pfd, (handler, fd)) in fds.iter().zip(handlers.iter()) {
+            if pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+                unsafe { handler.onFDIsSet(*fd) };
+            }
+        }
     }
 }
 

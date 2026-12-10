@@ -486,6 +486,15 @@ impl ControlLink {
         self.shared.close_editor()
     }
 
+    /// Drive the Linux `IRunLoop` timers and file-descriptor events the editor registered, as
+    /// [`Plugin::service_run_loop`] does, without the `Plugin`. VSTGUI editors on Linux paint
+    /// and respond only while this runs: call it on the UI thread every frame while an editor
+    /// is open. Nothing when nothing is registered, and on other platforms, whose editors run on
+    /// the platform's own event loop.
+    pub fn service_run_loop(&self) {
+        self.shared.service_run_loop();
+    }
+
     /// The open editor's size in pixels, or `None` when no editor is open.
     pub fn editor_size(&self) -> Option<Result<(i32, i32)>> {
         self.shared.open_editor_size()

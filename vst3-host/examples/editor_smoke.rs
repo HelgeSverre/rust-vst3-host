@@ -126,18 +126,23 @@ fn run() -> Result<(), String> {
                 .ok_or_else(|| "the plugin has no control link".to_string())
         })
         .transpose()?;
+    // Kept to service the open editor through the link too, as the window does.
+    let control = link.as_ref().map(|(link, _)| link.clone());
     let plugin = Arc::new(Mutex::new(plugin));
     let mut window = PluginWindow::with_link(plugin.clone(), link);
     window.open().map_err(|e| format!("open editor: {e}"))?;
     if !window.is_open() {
         return Err("editor reported closed right after open()".to_string());
     }
-    if !plugin
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .is_editor_open()
-    {
-        return Err("the Plugin does not see the editor the window opened".to_string());
+    let editor_open = match &control {
+        Some(link) => link.editor_size().is_some(),
+        None => plugin
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_editor_open(),
+    };
+    if !editor_open {
+        return Err("the plugin does not see the editor the window opened".to_string());
     }
     println!("open: editor window is up");
 
@@ -145,10 +150,13 @@ fn run() -> Result<(), String> {
         window
             .service_platform_events()
             .map_err(|e| format!("service editor window: {e}"))?;
-        plugin
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .service_run_loop();
+        match &control {
+            Some(link) => link.service_run_loop(),
+            None => plugin
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .service_run_loop(),
+        }
         std::thread::sleep(Duration::from_millis(16));
     }
     if !window.is_open() {

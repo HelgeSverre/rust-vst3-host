@@ -71,6 +71,10 @@ history.
 - `Parameter::unit_id` is the `IUnitInfo` unit a parameter belongs to. (contributed by [pchdev])
 - `PluginUnit` programs carry their `MusicalInstrument`, `MusicalStyle` and `MusicalCharacter`
   attributes (`PROGRAM_ATTRIBUTES`). (contributed by [jasonstaczek])
+- `ControlLink::service_run_loop` drives the Linux `IRunLoop` timers and file descriptors an
+  editor registered, as `Plugin::service_run_loop` does, so a host that runs its editor through
+  the link no longer locks the `Plugin` every UI frame to keep a VSTGUI editor painting. It does
+  nothing on other platforms.
 - `Parameter` and `PluginUnit` implement `Default`: a continuous `0.0..=1.0` parameter of the
   root unit, and the root unit (parent `-1`).
 
