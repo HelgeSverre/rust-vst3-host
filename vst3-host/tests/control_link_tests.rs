@@ -1,0 +1,107 @@
+//! A loaded plugin's `ControlLink` against a real plugin: the chores it does for a host that
+//! holds the `Plugin` behind a lock its audio thread takes.
+//!
+//! The link's pieces have unit tests beside the code; these check that they agree with the
+//! `Plugin` end to end. `#[ignore]`d like the rest of the plugin-backed suite:
+//! `cargo test -p vst3-host --test control_link_tests -- --ignored`.
+
+use vst3_host::prelude::*;
+
+const PLUGIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_plugins/Dexed.vst3");
+
+fn load() -> Option<Plugin> {
+    if !std::path::Path::new(PLUGIN).exists() {
+        println!("Test plugin not found at {PLUGIN}, skipping");
+        return None;
+    }
+    let mut host = Vst3Host::builder()
+        .sample_rate(48_000.0)
+        .block_size(512)
+        .build()
+        .expect("build host");
+    Some(host.load_plugin(PLUGIN).expect("load plugin"))
+}
+
+fn scratch_file(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("vst3_control_link_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir.join(name)
+}
+
+/// A preset saved through the link is the preset the `Plugin` saves: the same container, class
+/// id and state chunks. Breaks by a link that reads the state differently, or tags it with
+/// another class id.
+#[test]
+#[ignore = "needs test_plugins/Dexed.vst3"]
+fn a_preset_saved_through_the_link_is_the_one_the_plugin_saves() {
+    let Some(plugin) = load() else { return };
+    let link = plugin
+        .control_link()
+        .expect("an in-process plugin has a link");
+    let through_plugin = scratch_file("plugin.vstpreset");
+    let through_link = scratch_file("link.vstpreset");
+
+    plugin
+        .save_vstpreset(&through_plugin)
+        .expect("save via plugin");
+    link.save_vstpreset(&through_link).expect("save via link");
+
+    assert_eq!(
+        std::fs::read(&through_plugin).unwrap(),
+        std::fs::read(&through_link).unwrap()
+    );
+}
+
+/// After `defer_cache_rebuilds` a state restore only marks the controller-derived tables stale;
+/// the link takes the rebuild, builds it without the `Plugin`, and the `Plugin` installs it, once.
+/// Without the deferral the restore rebuilds in place and leaves nothing to take. Breaks by a
+/// restore that rebuilds under the lock after the deferral, or a take that leaves its marks.
+#[test]
+#[ignore = "needs test_plugins/Dexed.vst3"]
+fn a_deferred_restore_leaves_its_tables_for_the_link_to_rebuild() {
+    let Some(mut plugin) = load() else { return };
+    let link = plugin
+        .control_link()
+        .expect("an in-process plugin has a link");
+    let state = plugin.save_state().expect("save state");
+
+    plugin.load_state(&state).expect("restore in place");
+    assert!(
+        link.take_cache_rebuild().is_none(),
+        "a restore before the deferral rebuilt in place"
+    );
+
+    plugin.defer_cache_rebuilds();
+    plugin.load_state(&state).expect("restore deferred");
+    let rebuild = link
+        .take_cache_rebuild()
+        .expect("the deferred restore left the tables stale");
+    assert!(
+        link.take_cache_rebuild().is_none(),
+        "the take left its marks behind"
+    );
+    drop(plugin.install_caches(rebuild.build()));
+    assert!(
+        plugin.take_cache_rebuild().is_none(),
+        "the install marked the tables stale again"
+    );
+}
+
+/// The link and the `Plugin` take the same restart word, so a flag the plugin raised is taken by
+/// one or the other, once. Dexed raises a restart while it loads. Breaks by a link that leaves
+/// the flags for the `Plugin` too, or one that keeps its own copy.
+#[test]
+#[ignore = "needs test_plugins/Dexed.vst3"]
+fn the_link_and_the_plugin_take_each_restart_flag_once() {
+    let Some(mut plugin) = load() else { return };
+    let link = plugin
+        .control_link()
+        .expect("an in-process plugin has a link");
+
+    let from_link = link.take_restart_flags();
+    assert_ne!(from_link.bits(), 0, "Dexed raises a restart as it loads");
+    assert_eq!(plugin.take_restart_flags().bits(), 0);
+    assert_eq!(link.take_restart_flags().bits(), 0);
+    assert!(link.take_host_notifications().is_empty());
+    assert!(!link.take_dirty());
+}

@@ -71,6 +71,11 @@ fn editor_smoke_binary() -> PathBuf {
 
 /// Run the smoke binary against one plugin and assert it reported success.
 fn run_editor_smoke(plugin: &PathBuf) -> String {
+    run_editor_smoke_with(plugin, &[])
+}
+
+/// [`run_editor_smoke`] with extra arguments for the smoke binary.
+fn run_editor_smoke_with(plugin: &PathBuf, extra: &[&str]) -> String {
     let binary = editor_smoke_binary();
 
     let Output {
@@ -79,6 +84,7 @@ fn run_editor_smoke(plugin: &PathBuf) -> String {
         stderr,
     } = Command::new(&binary)
         .arg(plugin)
+        .args(extra)
         .output()
         .unwrap_or_else(|e| panic!("running {}: {e}", binary.display()));
     let stdout = String::from_utf8_lossy(&stdout).into_owned();
@@ -105,6 +111,18 @@ fn dexed_editor_opens_services_and_closes() {
         return;
     };
     run_editor_smoke(&plugin);
+}
+
+/// The same run with the window opening, servicing and closing the editor through the plugin's
+/// `ControlLink`, off the `Plugin`'s lock.
+#[test]
+#[ignore = "opens a real editor window; needs test_plugins/Dexed.vst3"]
+fn dexed_editor_opens_services_and_closes_through_the_control_link() {
+    let Some(plugin) = bundled_plugin("Dexed.vst3") else {
+        return;
+    };
+    let stdout = run_editor_smoke_with(&plugin, &["--link"]);
+    assert!(stdout.contains("(via control link)"), "stdout:\n{stdout}");
 }
 
 /// The same run against our own fixture, which can prove what actually crossed the boundary.
@@ -134,4 +152,24 @@ fn testsynth_editor_handshake_is_verified_end_to_end() {
             "macOS must offer the view a content scale factor before attaching\nstdout:\n{stdout}"
         );
     }
+}
+
+/// The fixture's handshake probes through the link: the view is attached, offered a scale, and
+/// its resize request is applied, all without the window taking the `Plugin`'s lock.
+#[test]
+#[ignore = "opens a real editor window; needs test_plugins/TestSynth.vst3 (just test-plugin)"]
+fn testsynth_editor_handshake_is_verified_through_the_control_link() {
+    let Some(plugin) = bundled_plugin("TestSynth.vst3") else {
+        return;
+    };
+    let stdout = run_editor_smoke_with(&plugin, &["--link"]);
+    assert!(
+        stdout.contains("instrumentation: attached=true last onSize=560x400"),
+        "the view was not attached, or its resize request was not applied through the link\n\
+         stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("instrumentation: editor handshake verified end to end"),
+        "the smoke run skipped the instrumented checks instead of running them\nstdout:\n{stdout}"
+    );
 }

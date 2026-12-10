@@ -7,6 +7,7 @@
 //! ```bash
 //! cargo run -p vst3-host --example editor_smoke                       # test_plugins/Dexed.vst3
 //! cargo run -p vst3-host --example editor_smoke -- /path/to/Some.vst3
+//! cargo run -p vst3-host --example editor_smoke -- --link         # through the plugin's ControlLink
 //! RUST_LOG=vst3_host=debug cargo run -p vst3-host --example editor_smoke  # incl. resize traffic
 //! ```
 //!
@@ -72,8 +73,24 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let path = std::env::args().nth(1).unwrap_or_else(default_plugin_path);
-    println!("=== editor smoke: {path} ===");
+    let mut path = None;
+    let mut through_link = false;
+    for arg in std::env::args().skip(1) {
+        if arg == "--link" {
+            through_link = true;
+        } else {
+            path = Some(arg);
+        }
+    }
+    let path = path.unwrap_or_else(default_plugin_path);
+    println!(
+        "=== editor smoke: {path}{} ===",
+        if through_link {
+            " (via control link)"
+        } else {
+            ""
+        }
+    );
     if !std::path::Path::new(&path).exists() {
         return Err(format!("plugin not found at {path}"));
     }
@@ -99,11 +116,28 @@ fn run() -> Result<(), String> {
         plugin.editor_can_resize()
     );
 
+    // The link and the name its window is titled with, taken before the plugin goes behind its
+    // lock: the window then opens, services and closes the editor without taking that lock.
+    let link = through_link
+        .then(|| {
+            plugin
+                .control_link()
+                .map(|link| (link, plugin.info().name.clone()))
+                .ok_or_else(|| "the plugin has no control link".to_string())
+        })
+        .transpose()?;
     let plugin = Arc::new(Mutex::new(plugin));
-    let mut window = PluginWindow::new(plugin.clone());
+    let mut window = PluginWindow::with_link(plugin.clone(), link);
     window.open().map_err(|e| format!("open editor: {e}"))?;
     if !window.is_open() {
         return Err("editor reported closed right after open()".to_string());
+    }
+    if !plugin
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_editor_open()
+    {
+        return Err("the Plugin does not see the editor the window opened".to_string());
     }
     println!("open: editor window is up");
 
@@ -130,6 +164,13 @@ fn run() -> Result<(), String> {
     window.close();
     if window.is_open() {
         return Err("window still open after close()".to_string());
+    }
+    if plugin
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_editor_open()
+    {
+        return Err("the Plugin still sees an open editor after close()".to_string());
     }
     println!("close: editor detached and window destroyed");
     Ok(())
