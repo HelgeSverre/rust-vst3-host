@@ -174,3 +174,11 @@ fn restart_flags_is_re_exported_from_the_crate_root() {
     assert_eq!(flags.bits(), 0);
     assert!(!flags.param_values_changed());
 }
+
+/// `ControlLink` is what `Plugin::control_link` returns and `PluginWindow::with_link` takes, so
+/// a host has to be able to name it from the crate root.
+#[test]
+fn control_link_is_re_exported_from_the_crate_root() {
+    let link: Option<vst3_host::ControlLink> = None;
+    assert!(link.is_none());
+}

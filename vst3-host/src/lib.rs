@@ -111,7 +111,7 @@ pub use playback::{
     RtAudioHandle,
 };
 pub use plugin::{
-    AutomationState, BuiltCaches, CacheRebuild, ContextMenuItem, DataExchangeBlock,
+    AutomationState, BuiltCaches, CacheRebuild, ContextMenuItem, ControlLink, DataExchangeBlock,
     HostNotification, OutputMidiConsumer, ParameterEdit, ParameterEditKind, Plugin, PluginInfo,
     PluginPreset, PluginUnit, ProcessMode, ProgramPitchName, ProgressKind, ProgressValue,
     ReplacedCaches, RestartFlags, StateContext, TransportPosition, WindowHandle,
