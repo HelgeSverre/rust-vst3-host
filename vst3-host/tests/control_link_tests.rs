@@ -173,3 +173,47 @@ fn a_lifecycle_restart_the_link_takes_is_applied_by_the_next_service() {
         0
     );
 }
+
+/// A deferred MIDI learn is rebuilt and routed through the link: the restart the link takes
+/// marks the tables and the unit list stale, the rebuild the link takes is built without the
+/// `Plugin` and installed, and the learned CC routes while the next unit read sees the plugin's
+/// new names. TestSynth learns CC 99 on channel 1 and then names its root unit "Learned Root".
+/// Breaks by a link take that marks nothing, a rebuild installed without its MIDI map, or a
+/// unit read that keeps the old names.
+#[test]
+#[ignore = "needs test_plugins/TestSynth.vst3 (just test-plugin)"]
+fn a_learn_the_link_takes_is_rebuilt_and_routed_without_the_plugin() {
+    let Some(mut plugin) = load_at(TEST_SYNTH) else {
+        return;
+    };
+    let link = plugin
+        .control_link()
+        .expect("an in-process plugin has a link");
+    plugin
+        .service_host_requests()
+        .expect("service the load's requests");
+    let _ = plugin.take_host_notifications();
+    plugin.defer_cache_rebuilds();
+    assert_eq!(plugin.midi_cc_to_parameter(0, 0, 99), None);
+    assert_eq!(plugin.get_units().expect("units")[0].name, "Root");
+
+    assert!(plugin
+        .notify_live_midi_controller(0, MidiChannel::Ch1, MidiController::Midi1(99))
+        .expect("notify CC 99"));
+    let flags = link.take_restart_flags();
+    assert!(
+        flags.param_titles_changed() && flags.midi_cc_assignment_changed(),
+        "TestSynth renames and remaps after a learn, got {:#x}",
+        flags.bits()
+    );
+
+    let rebuild = link
+        .take_cache_rebuild()
+        .expect("the restart left the tables stale");
+    drop(plugin.install_caches(rebuild.build()));
+    assert!(
+        plugin.midi_cc_to_parameter(0, 0, 99).is_some(),
+        "the learned CC is not routed"
+    );
+    assert_eq!(plugin.get_units().expect("units")[0].name, "Learned Root");
+}
