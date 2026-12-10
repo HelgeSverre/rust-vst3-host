@@ -6,8 +6,9 @@ All notable changes to `vst3-host` are documented here. The format is based on
 
 ## [Unreleased]
 
-Fixes and additions ported from community forks (jasonstaczek, TY17-write, pchdev), reviewed and
-adapted to the current code.
+Fixes and additions ported from community forks, reviewed and adapted to the current code. Thanks
+to jasonstaczek, TY17-write, pchdev and Rodvader8, whose commits keep their authorship in the
+history.
 
 ### Fixed
 
@@ -16,21 +17,21 @@ adapted to the current code.
   received null channel pointers. The first `kMain` bus of each media type and direction is now
   activated at load and on `restartComponent(kIoChanged)`; aux buses still follow
   `kDefaultActive`. A main bus the plugin refuses at load stays inactive instead of failing the
-  load. (TY17-write, jasonstaczek)
+  load. (contributed by TY17-write and jasonstaczek)
 - An inactive bus's channels point at a block-sized scratch buffer instead of null. HALion 7
   declares 33 stereo outputs, 32 inactive, and clears each on its first `process`; a null
-  address crashed the host. (jasonstaczek)
+  address crashed the host. (contributed by jasonstaczek)
 - Editors whose size is only known after the view is attached open at the right size.
   `PluginWindow::open` builds the editor view once, not twice, and fits the window to the
-  attached view. (TY17-write, jasonstaczek)
+  attached view. (contributed by TY17-write and jasonstaczek)
 - The X11 editor window is mapped after it is fitted to the editor, so it first shows at the
-  editor's size. (jasonstaczek)
+  editor's size. (contributed by jasonstaczek)
 - `Plugin::reserve_output_parameters` preallocates the output parameter pool off the audio
   thread and stops it growing; entries past it are refused and counted in
-  `Plugin::output_parameter_refusals`. (jasonstaczek)
+  `Plugin::output_parameter_refusals`. (contributed by jasonstaczek)
 - `Plugin::capture_parameter_edits` and `drain_heard_parameter_edits` hand the editor's gestures
-  to the audio thread at the block that heard them. (jasonstaczek)
-- CI actions are pinned to commit SHAs. (Rodvader8)
+  to the audio thread at the block that heard them. (contributed by jasonstaczek)
+- CI actions are pinned to commit SHAs. (contributed by Rodvader8)
 
 ### Added
 
@@ -46,14 +47,15 @@ adapted to the current code.
   - `has_editor`, `open_editor`, `close_editor`, `editor_size`, `take_editor_resize_request`
     and `set_editor_scale_factor`; `PluginWindow::with_link` runs an editor window through the
     link (Windows still takes the `Plugin` lock). `save_vstpreset` writes a preset without the
-    lock. (jasonstaczek)
+    lock. (contributed by jasonstaczek)
 - `Plugin::program_change_parameter` resolves a unit to its program-change parameter and program
-  count. (jasonstaczek)
+  count. (contributed by jasonstaczek)
 - `list_plugin_classes` lists a module's factory classes without instantiating any. `ClassInfo`
-  carries the sub-categories, vendor and SDK version the factory declares. (TY17-write)
-- `Parameter::unit_id` is the `IUnitInfo` unit a parameter belongs to. (pchdev)
+  carries the sub-categories, vendor and SDK version the factory declares. (contributed by
+  TY17-write)
+- `Parameter::unit_id` is the `IUnitInfo` unit a parameter belongs to. (contributed by pchdev)
 - `PluginUnit` programs carry their `MusicalInstrument`, `MusicalStyle` and `MusicalCharacter`
-  attributes (`PROGRAM_ATTRIBUTES`). (jasonstaczek)
+  attributes (`PROGRAM_ATTRIBUTES`). (contributed by jasonstaczek)
 
 ## [0.11.3] - 2026-12-09
 
