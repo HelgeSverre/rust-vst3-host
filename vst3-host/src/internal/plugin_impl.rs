@@ -1890,6 +1890,7 @@ impl PluginImpl {
                 units_stale: AtomicBool::new(false),
                 component: Mutex::new(Some(component.clone())),
                 restart: component_handler.restart_word(),
+                lifecycle: AtomicI32::new(0),
                 stale: AtomicU8::new(0),
                 generation: AtomicU64::new(0),
                 control_thread: thread::current().id(),
@@ -3849,7 +3850,12 @@ impl PluginInternal for PluginImpl {
             let _ = self.notify_live_midi_controller(0, channel, controller)?;
         }
         let flags = self.take_restart_flags();
-        if !flags.latency_changed() && !flags.io_changed() {
+        // A control link that took a latency or IO restart reported it itself and left it here
+        // to apply; it is applied, and not reported a second time.
+        let act = crate::plugin::RestartFlags::from_bits(
+            flags.bits() | self.control.take_lifecycle_restarts(),
+        );
+        if !act.latency_changed() && !act.io_changed() {
             return Ok(flags);
         }
 
@@ -3881,7 +3887,7 @@ impl PluginInternal for PluginImpl {
                 self.is_active = false;
             }
 
-            let apply_result = if flags.io_changed() {
+            let apply_result = if act.io_changed() {
                 self.negotiate_default_bus_arrangements()
                     .and_then(|()| Self::activate_default_buses(&self.component))
                     .and_then(|activation| {
@@ -5053,6 +5059,9 @@ pub(crate) struct ControlShared {
     component: Mutex<Option<ComPtr<IComponent>>>,
     // The handler's `restartComponent` word.
     restart: Arc<AtomicI32>,
+    // The latency and IO restarts a link took from `restart`, which only the `Plugin` can apply,
+    // through the processing lifecycle, at its next `service_host_requests`.
+    lifecycle: AtomicI32,
     // `STALE_*` bits: the controller-derived tables out of date since the last rebuild was
     // taken. Atomic, so any thread marks it and a link takes it without the `Plugin`.
     stale: AtomicU8,
@@ -5453,6 +5462,22 @@ impl ControlShared {
             self.units_stale.store(true, Ordering::Release);
         }
         flags
+    }
+
+    /// [`Self::take_restart_flags`] for a control link, which also keeps the latency and IO
+    /// restarts among the flags for the `Plugin`'s next `service_host_requests` to apply.
+    pub(crate) fn take_link_restart_flags(&self) -> crate::plugin::RestartFlags {
+        let flags = self.take_restart_flags();
+        let lifecycle = flags.bits() & (RestartFlags_::kLatencyChanged | RestartFlags_::kIoChanged);
+        if lifecycle != 0 {
+            self.lifecycle.fetch_or(lifecycle, Ordering::AcqRel);
+        }
+        flags
+    }
+
+    /// Take the latency and IO restarts a link took since the last take, clearing them.
+    fn take_lifecycle_restarts(&self) -> i32 {
+        self.lifecycle.swap(0, Ordering::AcqRel)
     }
 
     /// Mark `stale` out of date, on any thread, until a rebuild is taken.
@@ -6535,6 +6560,7 @@ mod midi_mapping_cache_tests {
             units_stale: AtomicBool::new(false),
             component: Mutex::new(None),
             restart: Arc::new(AtomicI32::new(0)),
+            lifecycle: AtomicI32::new(0),
             stale: AtomicU8::new(0),
             generation: AtomicU64::new(0),
             control_thread: thread::current().id(),
@@ -6616,6 +6642,34 @@ mod midi_mapping_cache_tests {
             shared.take_restart_flags();
             assert_eq!(shared.take_units_stale(), stale, "restart flag {flag:#x}");
         }
+    }
+
+    /// A latency or IO restart the control link takes is kept, once, for the `Plugin` to apply;
+    /// one the `Plugin` takes itself, and any other flag, is not. Breaks by a link take that
+    /// leaves the lifecycle restarts to nobody, keeps an unrelated flag, or keeps them twice.
+    #[test]
+    fn a_lifecycle_restart_the_link_takes_is_kept_for_the_plugin_once() {
+        let shared = shared();
+        let lifecycle = RestartFlags_::kLatencyChanged | RestartFlags_::kIoChanged;
+        shared.restart.fetch_or(
+            lifecycle | RestartFlags_::kParamTitlesChanged,
+            Ordering::AcqRel,
+        );
+        assert_eq!(
+            shared.take_link_restart_flags().bits(),
+            lifecycle | RestartFlags_::kParamTitlesChanged,
+            "the link reports every flag"
+        );
+        assert_eq!(shared.take_lifecycle_restarts(), lifecycle);
+        assert_eq!(shared.take_lifecycle_restarts(), 0, "kept twice");
+
+        shared.restart.fetch_or(lifecycle, Ordering::AcqRel);
+        shared.take_restart_flags();
+        assert_eq!(
+            shared.take_lifecycle_restarts(),
+            0,
+            "the Plugin's own take was kept for it"
+        );
     }
 
     /// A restart the control link takes marks the tables its flags name, and the rebuild the link
@@ -6978,6 +7032,7 @@ mod editor_edit_drain_tests {
             units_stale: AtomicBool::new(false),
             component: Mutex::new(None),
             restart: Arc::new(AtomicI32::new(0)),
+            lifecycle: AtomicI32::new(0),
             stale: AtomicU8::new(0),
             generation: AtomicU64::new(0),
             control_thread: thread::current().id(),

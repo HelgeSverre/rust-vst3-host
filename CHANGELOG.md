@@ -32,6 +32,10 @@ history.
 - `Plugin::capture_parameter_edits` and `drain_heard_parameter_edits` hand the editor's gestures
   to the audio thread at the block that heard them. (contributed by [jasonstaczek])
 - CI actions are pinned to commit SHAs. (contributed by [Rodvader8])
+- A latency or IO restart taken through `ControlLink::take_restart_flags` is applied by the next
+  `Plugin::service_host_requests`. That call found no flag of its own and returned early, so
+  `latency_samples()` stayed stale and the buses were never reconfigured. Each flag is still
+  reported once, by whichever took it.
 
 ### Added
 

@@ -2195,6 +2195,20 @@ impl IMidiMapping2Trait for TestSynthController {
 }
 impl IMidiLearnTrait for TestSynthController {
     unsafe fn onLiveMIDIControllerInput(&self, bus: i32, channel: i16, cc: i16) -> tresult {
+        // CC 98 raises the restarts a host applies through the processing lifecycle, latency
+        // and IO, so a host test can raise them on demand. It learns nothing.
+        if bus == 0 && channel == 0 && cc == 98 {
+            if let Some(handler) = self
+                .handler
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+            {
+                handler
+                    .restartComponent(RestartFlags_::kLatencyChanged | RestartFlags_::kIoChanged);
+            }
+            return kResultOk;
+        }
         if bus != 0 || channel != 0 || cc != 99 {
             return kResultFalse;
         }

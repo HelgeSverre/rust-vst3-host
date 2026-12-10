@@ -6,12 +6,21 @@
 //! `cargo test -p vst3-host --test control_link_tests -- --ignored`.
 
 use vst3_host::prelude::*;
+use vst3_host::{BusDirection, MediaType, MidiController};
 
 const PLUGIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_plugins/Dexed.vst3");
+const TEST_SYNTH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../test_plugins/TestSynth.vst3"
+);
 
 fn load() -> Option<Plugin> {
-    if !std::path::Path::new(PLUGIN).exists() {
-        println!("Test plugin not found at {PLUGIN}, skipping");
+    load_at(PLUGIN)
+}
+
+fn load_at(path: &str) -> Option<Plugin> {
+    if !std::path::Path::new(path).exists() {
+        println!("Test plugin not found at {path}, skipping");
         return None;
     }
     let mut host = Vst3Host::builder()
@@ -19,7 +28,15 @@ fn load() -> Option<Plugin> {
         .block_size(512)
         .build()
         .expect("build host");
-    Some(host.load_plugin(PLUGIN).expect("load plugin"))
+    Some(host.load_plugin(path).expect("load plugin"))
+}
+
+fn main_output_active(plugin: &Plugin) -> bool {
+    plugin
+        .create_bus_audio_buffers(512)
+        .expect("bus buffers")
+        .outputs[0]
+        .active
 }
 
 fn scratch_file(name: &str) -> std::path::PathBuf {
@@ -104,4 +121,55 @@ fn the_link_and_the_plugin_take_each_restart_flag_once() {
     assert_eq!(link.take_restart_flags().bits(), 0);
     assert!(link.take_host_notifications().is_empty());
     assert!(!link.take_dirty());
+}
+
+/// A latency and IO restart the link takes is applied by the `Plugin`'s next
+/// `service_host_requests`, which does not report it again: the IO restart re-activates the
+/// default buses, so the main output the host deactivated is active once more. TestSynth raises
+/// both restarts when it hears CC 98. Breaks by a service that applies only the restarts it
+/// takes itself, or one that reports the link's flags a second time.
+#[test]
+#[ignore = "needs test_plugins/TestSynth.vst3 (just test-plugin)"]
+fn a_lifecycle_restart_the_link_takes_is_applied_by_the_next_service() {
+    let Some(mut plugin) = load_at(TEST_SYNTH) else {
+        return;
+    };
+    let link = plugin
+        .control_link()
+        .expect("an in-process plugin has a link");
+    plugin
+        .service_host_requests()
+        .expect("service the load's requests");
+    plugin
+        .set_bus_active(MediaType::Audio, BusDirection::Output, 0, false)
+        .expect("deactivate the main output");
+    assert!(!main_output_active(&plugin));
+
+    assert!(plugin
+        .notify_live_midi_controller(0, MidiChannel::Ch1, MidiController::Midi1(98))
+        .expect("notify CC 98"));
+    let flags = link.take_restart_flags();
+    assert!(
+        flags.latency_changed() && flags.io_changed(),
+        "TestSynth raises latency and IO restarts for CC 98, got {:#x}",
+        flags.bits()
+    );
+
+    let serviced = plugin.service_host_requests().expect("apply the restarts");
+    assert!(
+        serviced.is_empty(),
+        "the link already reported {:#x}",
+        serviced.bits()
+    );
+    assert!(
+        main_output_active(&plugin),
+        "the IO restart the link took was not applied"
+    );
+    assert_eq!(
+        plugin
+            .service_host_requests()
+            .expect("service again")
+            .bits(),
+        0
+    );
 }

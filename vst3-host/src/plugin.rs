@@ -419,8 +419,14 @@ impl ControlLink {
     /// [`Self::take_cache_rebuild`], and the unit list a flag leaves stale, which the `Plugin`
     /// forgets at its next control-thread call. Atomic swaps and ors: it neither waits on nor
     /// takes a lock, and allocates nothing.
+    ///
+    /// A latency or IO restart taken here is applied by the `Plugin`'s next
+    /// [`Plugin::service_host_requests`], which stops, reconfigures and restarts processing for
+    /// it but does not report it again. So a host that takes the flags here must still call
+    /// `service_host_requests` on the thread that loaded the plugin, which also delivers the
+    /// messages the plugin's halves sent each other.
     pub fn take_restart_flags(&self) -> RestartFlags {
-        self.shared.take_restart_flags()
+        self.shared.take_link_restart_flags()
     }
 
     /// Take the MIDI-mapping and program-change tables marked stale since the last rebuild was
@@ -2736,6 +2742,8 @@ impl Plugin {
     /// Latency and I/O requests are applied through the required stop/deactivate/reactivate
     /// lifecycle. The returned flags still describe every request; in particular,
     /// [`RestartFlags::reload_component`] means the caller must replace this plugin instance.
+    /// A latency or IO restart [`ControlLink::take_restart_flags`] took is applied here too,
+    /// though it is not returned again: the link reported it.
     pub fn service_host_requests(&mut self) -> Result<RestartFlags> {
         self.internal
             .as_mut()
