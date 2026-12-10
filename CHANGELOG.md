@@ -6,6 +6,8 @@ All notable changes to `vst3-host` are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-10
+
 Fixes and additions ported from community forks, reviewed and adapted to the current code. Thanks
 to [jasonstaczek], [TY17-write], [pchdev] and [Rodvader8], whose commits keep their authorship in the
 history.
@@ -20,7 +22,9 @@ history.
   load. (contributed by [TY17-write] and [jasonstaczek])
 - An inactive bus's channels point at a block-sized scratch buffer instead of null. HALion 7
   declares 33 stereo outputs, 32 inactive, and clears each on its first `process`; a null
-  address crashed the host. (contributed by [jasonstaczek])
+  address crashed the host. Amplitude Imposer from ndc Plugs, whose sidechain bus is inactive,
+  segfaulted on its first block for the same reason ([#25], reported by [mikerodd]).
+  (contributed by [jasonstaczek])
 - Editors whose size is only known after the view is attached open at the right size.
   `PluginWindow::open` builds the editor view once, not twice, and fits the window to the
   attached view. (contributed by [TY17-write] and [jasonstaczek])
@@ -83,7 +87,7 @@ history.
 - `Parameter::unit_id`, `PluginUnit::program_attributes` and
   `ClassInfo::{sub_categories, vendor, sdk_version}` are new public fields. Code that builds
   these structs with struct literals must add the fields, or end the literal with
-  `..Default::default()`. The next release is therefore a minor one, 0.12.0.
+  `..Default::default()`. This release is therefore a minor one.
 
 ## [0.11.3] - 2026-12-09
 
@@ -967,7 +971,8 @@ offline audio I/O, richer process isolation, metering, and a much more capable i
 - Initial release: safe VST3 hosting — discover, load, parameters, MIDI, audio playback, state
   save/restore, and process isolation.
 
-[Unreleased]: https://github.com/HelgeSverre/rust-vst3-host/compare/v0.11.3...HEAD
+[Unreleased]: https://github.com/HelgeSverre/rust-vst3-host/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.12.0
 [0.11.3]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.3
 [0.11.2]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.2
 [0.11.1]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.1
@@ -1000,7 +1005,9 @@ offline audio I/O, richer process isolation, metering, and a much more capable i
 [#19]: https://github.com/HelgeSverre/rust-vst3-host/issues/19
 [#21]: https://github.com/HelgeSverre/rust-vst3-host/pull/21
 [#24]: https://github.com/HelgeSverre/rust-vst3-host/pull/24
+[#25]: https://github.com/HelgeSverre/rust-vst3-host/issues/25
 [jasonstaczek]: https://github.com/jasonstaczek
 [TY17-write]: https://github.com/TY17-write
 [pchdev]: https://github.com/pchdev
 [Rodvader8]: https://github.com/Rodvader8
+[mikerodd]: https://github.com/mikerodd

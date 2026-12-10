@@ -32,7 +32,7 @@ fn main() -> vst3_host::Result<()> {
 
 ```toml
 [dependencies]
-vst3-host = "0.11"
+vst3-host = "0.12"
 ```
 
 No VST3 SDK is needed: the `vst3` dependency ships pre-generated bindings. `libclang` must be

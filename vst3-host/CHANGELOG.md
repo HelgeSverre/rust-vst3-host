@@ -4,6 +4,90 @@ All notable changes to `vst3-host` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project aims to follow
 [Semantic Versioning](https://semver.org/) (pre-1.0: new features bump the minor version).
 
+## [0.12.0] - 2026-12-10
+
+Fixes and additions ported from community forks, reviewed and adapted to the current code. Thanks
+to [jasonstaczek], [TY17-write], [pchdev] and [Rodvader8], whose commits keep their authorship in the
+history.
+
+### Fixed
+
+- The main audio and event buses start active even without `kDefaultActive`. IK Multimedia's TR5
+  effects report their main buses with `flags == 0`, so both stayed inactive and the plugin
+  received null channel pointers. The first `kMain` bus of each media type and direction is now
+  activated at load and on `restartComponent(kIoChanged)`; aux buses still follow
+  `kDefaultActive`. A main bus the plugin refuses at load stays inactive instead of failing the
+  load. (contributed by [TY17-write] and [jasonstaczek])
+- An inactive bus's channels point at a block-sized scratch buffer instead of null. HALion 7
+  declares 33 stereo outputs, 32 inactive, and clears each on its first `process`; a null
+  address crashed the host. Amplitude Imposer from ndc Plugs, whose sidechain bus is inactive,
+  segfaulted on its first block for the same reason ([#25], reported by [mikerodd]).
+  (contributed by [jasonstaczek])
+- Editors whose size is only known after the view is attached open at the right size.
+  `PluginWindow::open` builds the editor view once, not twice, and fits the window to the
+  attached view. (contributed by [TY17-write] and [jasonstaczek])
+- The X11 editor window is mapped after it is fitted to the editor, so it first shows at the
+  editor's size. (contributed by [jasonstaczek])
+- `Plugin::reserve_output_parameters` preallocates the output parameter pool off the audio
+  thread and stops it growing; entries past it are refused and counted in
+  `Plugin::output_parameter_refusals`. (contributed by [jasonstaczek])
+- `Plugin::capture_parameter_edits` and `drain_heard_parameter_edits` hand the editor's gestures
+  to the audio thread at the block that heard them. (contributed by [jasonstaczek])
+- CI actions are pinned to commit SHAs. (contributed by [Rodvader8])
+- A latency or IO restart taken through `ControlLink::take_restart_flags` is applied by the next
+  `Plugin::service_host_requests`. That call found no flag of its own and returned early, so
+  `latency_samples()` stayed stale and the buses were never reconfigured. Each flag is still
+  reported once, by whichever took it.
+- `Plugin::get_units` takes the stale mark a control link's drain or restart leaves on the unit
+  list, so it queries the plugin's program names and attributes once per mark, not on every
+  call until another control-thread call took the mark.
+- A `CacheRebuild` or `BuiltCaches` dropped before it is installed, by an early return or a
+  failed `try_lock`, marks its tables stale again, so the next `take_cache_rebuild` rebuilds
+  them. Its marks were lost with it, and MIDI was routed by the old MIDI-mapping and
+  program-change tables until a restart marked them again.
+- On macOS, `PluginWindow::open` sizes the window to the size the editor's view reports before
+  attaching it, when the view reports one, and still fits it again once attached. JUCE 6.0 and
+  older position their view from the container's height at attach time, and landed offset when
+  the container then shrank from the 800×600 placeholder.
+
+### Added
+
+- `ControlLink` (`Plugin::control_link`): a control-thread handle that services the plugin
+  without the `Plugin` lock the audio thread holds.
+  - `take_host_notifications` drains the plugin's `setDirty`, group-edit and `IProgress` requests,
+    so they are no longer refused with `kResultFalse` when the host rarely takes the lock. The
+    drain swaps the queue for a preallocated spare, so a push from `process` never reallocates.
+  - `take_restart_flags` and `take_cache_rebuild` take `restartComponent` flags and the stale
+    controller-derived tables. `Plugin::defer_cache_rebuilds`, `take_cache_rebuild` and
+    `install_caches` (with `CacheRebuild`, `BuiltCaches`, `ReplacedCaches`) rebuild the MIDI
+    mapping and program-change tables without the lock.
+  - `has_editor`, `open_editor`, `close_editor`, `editor_size`, `take_editor_resize_request`
+    and `set_editor_scale_factor`; `PluginWindow::with_link` runs an editor window through the
+    link (on Windows, `open` still takes the `Plugin` lock while it opens the editor).
+    `save_vstpreset` writes a preset without the lock. (contributed by [jasonstaczek])
+- `Plugin::program_change_parameter` resolves a unit to its program-change parameter and program
+  count. (contributed by [jasonstaczek])
+- `list_plugin_classes` lists a module's factory classes without instantiating any. `ClassInfo`
+  carries the sub-categories, vendor and SDK version the factory declares. (contributed by
+  [TY17-write])
+- `Parameter::unit_id` is the `IUnitInfo` unit a parameter belongs to. (contributed by [pchdev])
+- `PluginUnit` programs carry their `MusicalInstrument`, `MusicalStyle` and `MusicalCharacter`
+  attributes (`PROGRAM_ATTRIBUTES`). (contributed by [jasonstaczek])
+- `ControlLink::service_run_loop` drives the Linux `IRunLoop` timers and file descriptors an
+  editor registered, as `Plugin::service_run_loop` does, so a host that runs its editor through
+  the link no longer locks the `Plugin` every UI frame to keep a VSTGUI editor painting. It does
+  nothing on other platforms.
+- `Parameter` and `PluginUnit` implement `Default`: a continuous `0.0..=1.0` parameter of the
+  root unit, and the root unit (parent `-1`).
+
+### Compatibility
+
+- `Parameter::unit_id`, `PluginUnit::program_attributes` and
+  `ClassInfo::{sub_categories, vendor, sdk_version}` are new public fields. Code that builds
+  these structs with struct literals must add the fields, or end the literal with
+  `..Default::default()`. This release is therefore a minor one.
+
+
 ## [0.11.3] - 2026-12-09
 
 ### Fixed
@@ -886,7 +970,8 @@ offline audio I/O, richer process isolation, metering, and a much more capable i
 - Initial release: safe VST3 hosting — discover, load, parameters, MIDI, audio playback, state
   save/restore, and process isolation.
 
-[Unreleased]: https://github.com/HelgeSverre/rust-vst3-host/compare/v0.11.3...HEAD
+[Unreleased]: https://github.com/HelgeSverre/rust-vst3-host/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.12.0
 [0.11.3]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.3
 [0.11.2]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.2
 [0.11.1]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.1
@@ -919,3 +1004,9 @@ offline audio I/O, richer process isolation, metering, and a much more capable i
 [#19]: https://github.com/HelgeSverre/rust-vst3-host/issues/19
 [#21]: https://github.com/HelgeSverre/rust-vst3-host/pull/21
 [#24]: https://github.com/HelgeSverre/rust-vst3-host/pull/24
+[#25]: https://github.com/HelgeSverre/rust-vst3-host/issues/25
+[jasonstaczek]: https://github.com/jasonstaczek
+[TY17-write]: https://github.com/TY17-write
+[pchdev]: https://github.com/pchdev
+[Rodvader8]: https://github.com/Rodvader8
+[mikerodd]: https://github.com/mikerodd
