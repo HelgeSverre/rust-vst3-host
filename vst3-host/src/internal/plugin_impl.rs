@@ -172,14 +172,32 @@ struct CacheTables {
     program_change: Option<Vec<ProgramChangeMapping>>,
 }
 
+/// The stale marks a rebuild clears when it is taken, carried from the take to the install.
+/// Dropped before an install, by an early return or a failed `try_lock`, it marks its tables
+/// stale again, so the next take rebuilds them instead of MIDI being routed by the old tables
+/// until something else marks them.
+struct RebuildMarks {
+    shared: Arc<ControlShared>,
+    wanted: DirtyCaches,
+    installed: bool,
+}
+
+impl Drop for RebuildMarks {
+    fn drop(&mut self) {
+        if !self.installed {
+            self.shared.mark_stale(self.wanted);
+        }
+    }
+}
+
 /// The stale tables of a plugin, taken under its lock by
 /// [`crate::plugin::Plugin::take_cache_rebuild`] to be rebuilt without it by [`Self::build`].
+/// Dropped unbuilt, it leaves the tables marked stale for the next take.
 #[must_use = "the plugin keeps its old tables until a built rebuild is installed"]
 pub struct CacheRebuild {
-    shared: Arc<ControlShared>,
+    marks: RebuildMarks,
     generation: u64,
     midi_buses: Option<usize>,
-    program_change: bool,
 }
 
 impl CacheRebuild {
@@ -189,9 +207,9 @@ impl CacheRebuild {
     /// stale. Takes the control link's controller lock, which the audio thread never takes.
     pub fn build(self) -> BuiltCaches {
         let mut tables = CacheTables::default();
-        if thread::current().id() == self.shared.control_thread {
-            let controller = self
-                .shared
+        let shared = &self.marks.shared;
+        if thread::current().id() == shared.control_thread {
+            let controller = shared
                 .controller
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
@@ -199,28 +217,24 @@ impl CacheRebuild {
             if let Some(buses) = self.midi_buses {
                 tables.midi_mapping = Some(unsafe { build_midi_mapping(controller, buses) });
             }
-            if self.program_change {
+            if self.marks.wanted.program_change {
                 tables.program_change = Some(unsafe { build_program_change(controller) });
             }
         }
         BuiltCaches {
-            shared: self.shared,
+            marks: self.marks,
             generation: self.generation,
-            wanted: DirtyCaches {
-                midi_mapping: self.midi_buses.is_some(),
-                program_change: self.program_change,
-            },
             tables,
         }
     }
 }
 
 /// Tables built by [`CacheRebuild::build`], for [`crate::plugin::Plugin::install_caches`].
+/// Dropped uninstalled, they leave the tables marked stale for the next take.
 #[must_use = "the plugin keeps its old tables until these are installed"]
 pub struct BuiltCaches {
-    shared: Arc<ControlShared>,
+    marks: RebuildMarks,
     generation: u64,
-    wanted: DirtyCaches,
     tables: CacheTables,
 }
 
@@ -232,6 +246,7 @@ pub struct ReplacedCaches {
 }
 
 impl From<BuiltCaches> for ReplacedCaches {
+    /// Tables that were not installed: the plugin's stay marked stale.
     fn from(built: BuiltCaches) -> Self {
         Self {
             _tables: built.tables,
@@ -371,7 +386,8 @@ fn install_tables(
 ) -> ReplacedCaches {
     let mut replaced = CacheTables::default();
     let mut unbuilt = DirtyCaches::default();
-    if built.wanted.midi_mapping {
+    let wanted = built.marks.wanted;
+    if wanted.midi_mapping {
         match built.tables.midi_mapping.take() {
             Some(table) if built.generation > generations.midi_mapping => {
                 generations.midi_mapping = built.generation;
@@ -381,7 +397,7 @@ fn install_tables(
             None => unbuilt.midi_mapping = true,
         }
     }
-    if built.wanted.program_change {
+    if wanted.program_change {
         match built.tables.program_change.take() {
             Some(table) if built.generation > generations.program_change => {
                 generations.program_change = built.generation;
@@ -391,7 +407,8 @@ fn install_tables(
             None => unbuilt.program_change = true,
         }
     }
-    built.shared.mark_stale(unbuilt);
+    built.marks.installed = true;
+    built.marks.shared.mark_stale(unbuilt);
     ReplacedCaches { _tables: replaced }
 }
 
@@ -1572,9 +1589,9 @@ impl PluginImpl {
     }
 
     /// Install tables a rebuild of this plugin built; see `install_tables`. Tables built for
-    /// another plugin are handed back untouched.
+    /// another plugin are handed back, and that plugin's stay marked stale.
     fn install_built_tables(&mut self, built: BuiltCaches) -> ReplacedCaches {
-        if !Arc::ptr_eq(&built.shared, &self.control) {
+        if !Arc::ptr_eq(&built.marks.shared, &self.control) {
             return built.into();
         }
         install_tables(
@@ -5511,10 +5528,13 @@ impl ControlShared {
             return None;
         }
         Some(CacheRebuild {
-            shared: Arc::clone(self),
+            marks: RebuildMarks {
+                shared: Arc::clone(self),
+                wanted: stale,
+                installed: false,
+            },
             generation: self.issue_generation(),
             midi_buses: stale.midi_mapping.then(buses),
-            program_change: stale.program_change,
         })
     }
 
@@ -6573,10 +6593,13 @@ mod midi_mapping_cache_tests {
 
     fn rebuild(shared: &Arc<ControlShared>, generation: u64, buses: usize) -> CacheRebuild {
         CacheRebuild {
-            shared: Arc::clone(shared),
+            marks: RebuildMarks {
+                shared: Arc::clone(shared),
+                wanted: DirtyCaches::BOTH,
+                installed: false,
+            },
             generation,
             midi_buses: Some(buses),
-            program_change: true,
         }
     }
 
@@ -6736,7 +6759,10 @@ mod midi_mapping_cache_tests {
         );
         let first = shared.take_rebuild_sized(|| 1).expect("the map is stale");
         assert_eq!(first.midi_buses, Some(1));
-        assert!(!first.program_change, "only the map was marked");
+        assert!(
+            !first.marks.wanted.program_change,
+            "only the map was marked"
+        );
         assert!(
             shared.take_rebuild_sized(|| 1).is_none(),
             "the take left its marks"
@@ -6761,7 +6787,7 @@ mod midi_mapping_cache_tests {
             .expect("the restart's mark survived the install");
         assert!(second.generation > first_generation);
         assert_eq!(second.midi_buses, Some(2));
-        assert!(second.program_change);
+        assert!(second.marks.wanted.program_change);
         drop(install_tables(
             &mut midi,
             &mut programs,
@@ -6769,6 +6795,49 @@ mod midi_mapping_cache_tests {
             second.build(),
         ));
         assert_eq!(midi.buses, 2, "the newer rebuild replaced the first");
+    }
+
+    /// A rebuild dropped before its install, taken or built, leaves its tables stale for the next
+    /// take, as a host's early return or failed `try_lock` drops one; so do tables handed back
+    /// uninstalled. Breaks by marks lost with the rebuild, which leave MIDI routed by stale
+    /// tables until something marks them again.
+    #[test]
+    fn a_rebuild_dropped_before_its_install_leaves_its_tables_stale() {
+        let shared = shared();
+        shared.mark_stale(DirtyCaches::BOTH);
+        drop(
+            shared
+                .take_rebuild_sized(|| 1)
+                .expect("both tables are stale"),
+        );
+        let taken = shared
+            .take_rebuild_sized(|| 1)
+            .expect("the dropped take left its tables stale");
+        assert_eq!(taken.midi_buses, Some(1));
+        assert!(taken.marks.wanted.program_change);
+
+        drop(taken.build());
+        let rebuilt = shared
+            .take_rebuild_sized(|| 1)
+            .expect("the dropped build left its tables stale");
+        drop(ReplacedCaches::from(rebuilt.build()));
+        let handed_back = shared
+            .take_rebuild_sized(|| 1)
+            .expect("tables handed back uninstalled left their tables stale");
+
+        let mut midi = MidiMappingCache::default();
+        let mut programs = Vec::new();
+        let mut generations = CacheGenerations::default();
+        drop(install_tables(
+            &mut midi,
+            &mut programs,
+            &mut generations,
+            handed_back.build(),
+        ));
+        assert!(
+            shared.take_rebuild_sized(|| 1).is_none(),
+            "an installed rebuild marked its tables stale again"
+        );
     }
 
     /// A rebuild finished after a newer one was installed is handed back, not installed, and a

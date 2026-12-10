@@ -39,6 +39,10 @@ history.
 - `Plugin::get_units` takes the stale mark a control link's drain or restart leaves on the unit
   list, so it queries the plugin's program names and attributes once per mark, not on every
   call until another control-thread call took the mark.
+- A `CacheRebuild` or `BuiltCaches` dropped before it is installed, by an early return or a
+  failed `try_lock`, marks its tables stale again, so the next `take_cache_rebuild` rebuilds
+  them. Its marks were lost with it, and MIDI was routed by the old MIDI-mapping and
+  program-change tables until a restart marked them again.
 
 ### Added
 
