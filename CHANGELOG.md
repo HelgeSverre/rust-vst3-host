@@ -43,6 +43,10 @@ history.
   failed `try_lock`, marks its tables stale again, so the next `take_cache_rebuild` rebuilds
   them. Its marks were lost with it, and MIDI was routed by the old MIDI-mapping and
   program-change tables until a restart marked them again.
+- On macOS, `PluginWindow::open` sizes the window to the size the editor's view reports before
+  attaching it, when the view reports one, and still fits it again once attached. JUCE 6.0 and
+  older position their view from the container's height at attach time, and landed offset when
+  the container then shrank from the 800×600 placeholder.
 
 ### Added
 

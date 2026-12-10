@@ -228,10 +228,11 @@ impl PluginWindow {
                 .clone(),
         };
 
-        // The native window opens at a placeholder size and is fitted to the editor once it is
-        // attached, from the attached view's own size. Asking for the size first would make the
-        // plugin build a second, throwaway view under the plugin lock, and the audio thread
-        // waits out every view build.
+        // The native window opens at a placeholder size and is fitted to the editor from the
+        // editor's own view: on macOS also just before it is attached, when it can tell its
+        // size, and everywhere once it is attached. Asking for the size before the view is built
+        // would make the plugin build a second, throwaway view under the plugin lock, and the
+        // audio thread waits out every view build.
         let (width, height) = EDITOR_PLACEHOLDER_SIZE;
 
         // Create native window
@@ -289,7 +290,17 @@ impl PluginWindow {
                     Retained::as_ptr(&container_view) as *mut std::ffi::c_void
                 )
             };
-            let (width, height) = self.attach(window_handle)?.unwrap_or((width, height));
+            // Fit the container to the size the view reports before it is attached: JUCE 6.0 and
+            // older place their view from the container's height at attach time, and land offset
+            // when it shrinks after. A view with no size until it is attached keeps the
+            // placeholder until it is fitted below.
+            let fit = |(width, height): (i32, i32)| {
+                log::debug!("fitting the editor window to {width}x{height} before attach");
+                let size = NSSize::new(width as f64, height as f64);
+                container_view.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), size));
+                window.setContentSize(size);
+            };
+            let (width, height) = self.attach(window_handle, fit)?.unwrap_or((width, height));
 
             // Match the window to the editor size, then show and center it.
             let size = NSSize::new(width as f64, height as f64);
@@ -475,7 +486,7 @@ impl PluginWindow {
             let _ = connection.flush();
 
             let handle = crate::plugin::WindowHandle::from_x11(window.resource_id());
-            let size = self.attach(handle)?;
+            let size = self.attach(handle, |_| {})?;
 
             self.native_window = Some(XcbWindowState {
                 connection,
@@ -568,19 +579,29 @@ impl PluginWindow {
     }
 
     /// Attach the editor to `handle` and return the size it opened at: the plugin's own error
-    /// when it does not attach, the size query's when only that fails.
+    /// when it does not attach, the size query's when only that fails. `fit` is called with the
+    /// size the view reports before it is attached, when it reports a usable one.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn attach(&self, handle: crate::plugin::WindowHandle) -> Result<Result<(i32, i32)>> {
+    fn attach(
+        &self,
+        handle: crate::plugin::WindowHandle,
+        fit: impl FnOnce((i32, i32)),
+    ) -> Result<Result<(i32, i32)>> {
         match &self.link {
             Some((link, _)) => {
-                link.open_editor(handle)?;
+                link.open_editor_fitting(handle, fit)?;
                 Ok(link
                     .editor_size()
                     .unwrap_or_else(|| Err(Error::Other("the editor closed".to_string()))))
             }
             None => {
                 let mut plugin = self.plugin.lock().unwrap_or_else(|p| p.into_inner());
-                plugin.open_editor(handle)?;
+                // An in-process plugin opens through its link, under the lock as ever, so the
+                // window is fitted before the view is attached; an isolated one has no link.
+                match plugin.control_link() {
+                    Some(link) => link.open_editor_fitting(handle, fit)?,
+                    None => plugin.open_editor(handle)?,
+                }
                 Ok(plugin.get_editor_size())
             }
         }

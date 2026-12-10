@@ -469,6 +469,17 @@ impl ControlLink {
         self.shared.open_editor(parent.0)
     }
 
+    /// [`Self::open_editor`], calling `fit` with the size the view reports just before it is
+    /// attached, when it reports a usable one, so the window can size `parent` to it first.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn open_editor_fitting(
+        &self,
+        parent: WindowHandle,
+        fit: impl FnOnce((i32, i32)),
+    ) -> Result<()> {
+        self.shared.open_editor_fitting(parent.0, fit)
+    }
+
     /// Detach and release the editor's view, as [`Plugin::close_editor`] does, without the
     /// `Plugin`. Nothing when no editor is open.
     pub fn close_editor(&self) -> Result<()> {

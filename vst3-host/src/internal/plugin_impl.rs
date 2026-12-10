@@ -5142,6 +5142,18 @@ impl EditorShared {
 impl ControlShared {
     /// Build the editor's view and attach it to `parent`, holding only the editor's lock.
     pub(crate) fn open_editor(&self, parent: *mut std::ffi::c_void) -> Result<()> {
+        self.open_editor_fitting(parent, |_| {})
+    }
+
+    /// [`Self::open_editor`], calling `fit` with the size the view reports just before it is
+    /// attached, so the host can size `parent` to it first: JUCE 6.0 and older place their view
+    /// from the parent's height at attach time, and land offset when the parent is resized
+    /// after. Not called when the view cannot report a usable size before it is attached.
+    pub(crate) fn open_editor_fitting(
+        &self,
+        parent: *mut std::ffi::c_void,
+        fit: impl FnOnce((i32, i32)),
+    ) -> Result<()> {
         let mut editor = self.editor.lock();
         if editor.view.is_some() {
             return Err(Error::Other("Editor already open".to_string()));
@@ -5170,15 +5182,15 @@ impl ControlShared {
                 let view = ComPtr::<IPlugView>::from_raw(view_ptr)
                     .ok_or_else(|| Error::Other("Failed to wrap view".to_string()))?;
 
-                // Ask the view for its size. This is a diagnostic, not a gate.
+                // Ask the view for its size, for `fit`. This is not a gate.
                 //
-                // The rect is not used to place anything — the host reads the size back with
-                // `get_editor_size` once the view is attached — and a view that cannot answer
-                // yet is behaving normally. Plugins that build their UI in `attached()` have
-                // no size before that point: the newer Native Instruments framework (Kontakt
-                // 7, Massive X, Raum, Guitar Rig 6) fails the call outright, and Battery 4
-                // succeeds with an empty rect. Both then report their real size through
-                // `IPlugFrame::resizeView` right after attaching.
+                // A usable size is handed to `fit` just before the view is attached; the host
+                // reads the size back with `get_editor_size` once it is. A view that cannot
+                // answer yet is behaving normally. Plugins that build their UI in `attached()`
+                // have no size before that point: the newer Native Instruments framework
+                // (Kontakt 7, Massive X, Raum, Guitar Rig 6) fails the call outright, and
+                // Battery 4 succeeds with an empty rect. Both then report their real size
+                // through `IPlugFrame::resizeView` right after attaching.
                 //
                 // Treating either answer as fatal took the editor away from half the plugins
                 // on a stock Windows install, so it no longer does.
@@ -5190,16 +5202,22 @@ impl ControlShared {
                 };
 
                 let size_result = view.getSize(&mut view_rect);
-                if size_result != kResultOk {
+                let reported = if size_result != kResultOk {
                     log::debug!(
                         "IPlugView::getSize failed before attach ({size_result:#x}); opening \
                          anyway and waiting for the view to report its size"
                     );
-                } else if let Err(error) = view_rect_size(&view_rect) {
-                    log::debug!(
-                        "IPlugView::getSize returned an unusable rect before attach: {error}"
-                    );
-                }
+                    None
+                } else {
+                    view_rect_size(&view_rect)
+                        .inspect_err(|error| {
+                            log::debug!(
+                                "IPlugView::getSize returned an unusable rect before attach: \
+                                 {error}"
+                            )
+                        })
+                        .ok()
+                };
 
                 // Hand the plugin an IPlugFrame (before attach, per the SDK) so it can
                 // request host-side resizes; requests land in `editor_resize`.
@@ -5236,6 +5254,7 @@ impl ControlShared {
                 let platform_type = kPlatformTypeX11EmbedWindowID;
                 #[cfg(target_os = "android")]
                 {
+                    let _ = (fit, reported);
                     view.setFrame(std::ptr::null_mut());
                     return Err(Error::Other(
                         "embedded VST3 editors are not supported on Android".to_string(),
@@ -5247,6 +5266,11 @@ impl ControlShared {
                 if view.isPlatformTypeSupported(platform_type) != kResultOk {
                     view.setFrame(std::ptr::null_mut());
                     return Err(Error::Other("Platform type not supported".to_string()));
+                }
+
+                #[cfg(not(target_os = "android"))]
+                if let Some(size) = reported {
+                    fit(size);
                 }
 
                 // Attach to parent window
