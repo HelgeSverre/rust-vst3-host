@@ -36,6 +36,9 @@ history.
   `Plugin::service_host_requests`. That call found no flag of its own and returned early, so
   `latency_samples()` stayed stale and the buses were never reconfigured. Each flag is still
   reported once, by whichever took it.
+- `Plugin::get_units` takes the stale mark a control link's drain or restart leaves on the unit
+  list, so it queries the plugin's program names and attributes once per mark, not on every
+  call until another control-thread call took the mark.
 
 ### Added
 

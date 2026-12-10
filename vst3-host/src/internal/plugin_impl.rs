@@ -4094,21 +4094,7 @@ impl PluginInternal for PluginImpl {
                 "unit metadata must be queried on the plugin control thread".to_string(),
             ));
         }
-        // A control link's drain may have passed a notification that invalidates the cache;
-        // the mark itself stays for `adopt_stale_units`.
-        if self.control.units_stale() {
-            *self
-                .unit_cache
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = None;
-        }
-        if let Some(units) = self
-            .unit_cache
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .as_ref()
-            .cloned()
-        {
+        if let Some(units) = fresh_cached_units(&self.control, &self.unit_cache) {
             return Ok(units);
         }
         let Some(ref controller) = self.controller else {
@@ -5533,14 +5519,29 @@ impl ControlShared {
     }
 
     /// Whether a drain left the unit cache stale since the `Plugin` last took the mark.
+    #[cfg(test)]
     pub(crate) fn units_stale(&self) -> bool {
         self.units_stale.load(Ordering::Acquire)
     }
 
-    /// Takes the mark [`Self::units_stale`] reads.
+    /// Take the mark a drain or a restart left on the unit cache, clearing it.
     pub(crate) fn take_units_stale(&self) -> bool {
         self.units_stale.swap(false, Ordering::AcqRel)
     }
+}
+
+/// The cached units, or `None` when none are cached or a control link's drain or restart marked
+/// them stale since. The mark is taken, as `adopt_stale_units` takes it, so one mark costs one
+/// query of the plugin; whatever set it marked the program-change table stale itself.
+fn fresh_cached_units(
+    control: &ControlShared,
+    cache: &Mutex<Option<Vec<crate::plugin::PluginUnit>>>,
+) -> Option<Vec<crate::plugin::PluginUnit>> {
+    let mut cache = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+    if control.take_units_stale() {
+        *cache = None;
+    }
+    cache.clone()
 }
 
 /// Map a sample offset within the caller's block onto one chunk of it.
@@ -6642,6 +6643,45 @@ mod midi_mapping_cache_tests {
             shared.take_restart_flags();
             assert_eq!(shared.take_units_stale(), stale, "restart flag {flag:#x}");
         }
+    }
+
+    /// Two unit reads after a stale mark query the plugin once: the first finds no cache and
+    /// takes the mark, the second is served the units the first cached. Breaks by a read that
+    /// leaves the mark, which re-queries the whole program list on every read until another
+    /// control-thread call takes it.
+    #[test]
+    fn two_unit_reads_after_a_stale_mark_query_the_plugin_once() {
+        let shared = shared();
+        let root = crate::plugin::PluginUnit {
+            id: 0,
+            parent_id: -1,
+            name: "Root".to_string(),
+            program_list_id: None,
+            programs: Vec::new(),
+            program_attributes: Vec::new(),
+        };
+        let cache = Mutex::new(Some(vec![root.clone()]));
+        assert_eq!(
+            fresh_cached_units(&shared, &cache),
+            Some(vec![root.clone()])
+        );
+
+        shared
+            .restart
+            .fetch_or(RestartFlags_::kParamTitlesChanged, Ordering::AcqRel);
+        shared.take_link_restart_flags();
+        assert_eq!(
+            fresh_cached_units(&shared, &cache),
+            None,
+            "the mark was ignored"
+        );
+        // The read queries the plugin and caches what it found.
+        *cache.lock().unwrap() = Some(vec![root.clone()]);
+        assert_eq!(
+            fresh_cached_units(&shared, &cache),
+            Some(vec![root]),
+            "the second read queried the plugin again"
+        );
     }
 
     /// A latency or IO restart the control link takes is kept, once, for the `Plugin` to apply;
