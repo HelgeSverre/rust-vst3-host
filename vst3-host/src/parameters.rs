@@ -41,6 +41,29 @@ pub struct Parameter {
     pub unit_id: i32,
 }
 
+/// A continuous parameter of the root unit: id `0`, no name, unit or flags, at `0.0` of the
+/// normalized `0.0..=1.0` range every VST3 parameter has. For a struct literal that names only
+/// the fields it sets: `Parameter { id: 3, name: "Cutoff".into(), ..Default::default() }`.
+impl Default for Parameter {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: String::new(),
+            value: 0.0,
+            min: 0.0,
+            max: 1.0,
+            default: 0.0,
+            unit: String::new(),
+            step_count: 0,
+            can_automate: false,
+            is_read_only: false,
+            is_bypass: false,
+            flags: 0,
+            unit_id: 0,
+        }
+    }
+}
+
 impl Parameter {
     /// Convert normalized value (0.0-1.0) to plain value
     pub fn normalized_to_plain(&self, normalized: f64) -> f64 {
@@ -447,6 +470,22 @@ mod tests {
             flags: 0,
             unit_id: 0,
         }
+    }
+
+    /// A struct literal that ends in `..Default::default()` builds a continuous parameter of the
+    /// root unit over the normalized range. Breaks by a default whose range is empty, which
+    /// maps every value to `0.0`.
+    #[test]
+    fn a_default_parameter_is_continuous_over_the_normalized_range() {
+        let param = Parameter {
+            id: 3,
+            name: "Cutoff".to_string(),
+            ..Default::default()
+        };
+        assert_eq!((param.min, param.max), (0.0, 1.0));
+        assert_eq!(param.step_index(0.5), None);
+        assert_eq!(param.normalized_to_plain(0.25), 0.25);
+        assert_eq!(param.unit_id, 0);
     }
 
     /// `step_count` is whatever the plugin reported, so the `+ 1` for "step_count + 1 values"

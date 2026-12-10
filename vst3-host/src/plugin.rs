@@ -324,6 +324,21 @@ pub struct PluginUnit {
     pub program_attributes: Vec<Vec<(String, String)>>,
 }
 
+/// The root unit: id `0`, parent `-1`, no name and no program list. For a struct literal that
+/// names only the fields it sets: `PluginUnit { id: 1, parent_id: 0, ..Default::default() }`.
+impl Default for PluginUnit {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            parent_id: -1,
+            name: String::new(),
+            program_list_id: None,
+            programs: Vec::new(),
+            program_attributes: Vec::new(),
+        }
+    }
+}
+
 /// The `PresetAttributes` a unit's programs are asked for: the musical instrument, style
 /// and character a plugin files each program under, often `|`-joined (`Synth|Pad`).
 pub const PROGRAM_ATTRIBUTES: [&str; 3] = ["MusicalInstrument", "MusicalStyle", "MusicalCharacter"];
@@ -3546,6 +3561,23 @@ mod public_surface_tests {
             audio_callback: None,
             internal: None,
         }
+    }
+
+    /// A struct literal that ends in `..Default::default()` builds a unit of the root, and the
+    /// default itself is the root: parent `-1`, no program list. Breaks by a default parented
+    /// to unit `0`, which makes the root its own child.
+    #[test]
+    fn a_default_unit_is_the_root() {
+        let root = PluginUnit::default();
+        assert_eq!((root.id, root.parent_id), (0, -1));
+        assert_eq!(root.program_list_id, None);
+        let child = PluginUnit {
+            id: 1,
+            parent_id: 0,
+            name: "Osc".to_string(),
+            ..Default::default()
+        };
+        assert!(child.programs.is_empty() && child.program_attributes.is_empty());
     }
 
     /// The "not processing" rejection happens once per block on the audio thread, so it must

@@ -67,6 +67,15 @@ history.
 - `Parameter::unit_id` is the `IUnitInfo` unit a parameter belongs to. (contributed by [pchdev])
 - `PluginUnit` programs carry their `MusicalInstrument`, `MusicalStyle` and `MusicalCharacter`
   attributes (`PROGRAM_ATTRIBUTES`). (contributed by [jasonstaczek])
+- `Parameter` and `PluginUnit` implement `Default`: a continuous `0.0..=1.0` parameter of the
+  root unit, and the root unit (parent `-1`).
+
+### Compatibility
+
+- `Parameter::unit_id`, `PluginUnit::program_attributes` and
+  `ClassInfo::{sub_categories, vendor, sdk_version}` are new public fields. Code that builds
+  these structs with struct literals must add the fields, or end the literal with
+  `..Default::default()`. The next release is therefore a minor one, 0.12.0.
 
 ## [0.11.3] - 2026-12-09
 
@@ -185,13 +194,6 @@ history.
   instead of resolving another architecture's binary or attempting to load a directory.
 - The library's default-feature MSRV remains Rust 1.85. The optional `egui-widgets` feature
   still requires Rust 1.92 or newer.
-
-### Added
-
-- **`Plugin::program_change_parameter` resolves a unit to its program-change parameter** and
-  program count, from the table a `ProgramChange` is routed by. It neither allocates nor calls
-  the plugin, so an audio thread that bounds its own parameter queues can queue a program
-  change as an ordinary parameter point.
 
 ## [0.9.0] - 2026-07-28
 
