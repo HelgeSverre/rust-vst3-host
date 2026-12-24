@@ -6,6 +6,12 @@ All notable changes to `vst3-host` are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- The plugin factory is held until just before the module is unloaded, not released when loading
+  ends. Closing a Waves plugin (WaveShell1-VST3 14.19 on Windows) often crashed with an access
+  violation.
+
 ## [0.12.0] - 2026-12-10
 
 Fixes and additions ported from community forks, reviewed and adapted to the current code. Thanks

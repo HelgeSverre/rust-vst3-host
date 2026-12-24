@@ -581,6 +581,11 @@ pub struct PluginImpl {
     #[cfg(target_os = "linux")]
     run_loop: Arc<Mutex<RunLoopRegistry>>,
 
+    // Plugin factory, held for the plugin's lifetime: WaveShell appears to use its factory in
+    // `terminate()` without holding a reference of its own. Declared after the other plugin-side
+    // COM references and before `_module`, so it is released last but while the module is loaded.
+    _factory: ComPtr<IPluginFactory>,
+
     // VST3 module handle (kept alive). Declared after every plugin-side COM reference above so
     // those are released while the module's vtables still exist, and before `_host_app` below.
     _module: Box<dyn VstModule>,
@@ -1975,6 +1980,7 @@ impl PluginImpl {
                 output_events_owned: Arc::new(ArrayQueue::new(MAX_OUTPUT_MIDI)),
                 #[cfg(target_os = "linux")]
                 run_loop,
+                _factory: factory,
                 _module: module,
                 _host_app: host_app,
                 control_thread: thread::current().id(),
