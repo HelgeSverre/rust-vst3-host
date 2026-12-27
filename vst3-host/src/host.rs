@@ -549,7 +549,7 @@ impl Vst3HostBuilder {
     ///
     /// Validated by [`Self::build`] against the same rule every runtime entry point applies
     /// (see [`Plugin::set_time_signature`](crate::Plugin::set_time_signature)): `num` positive
-    /// and `den` one of `1, 2, 4, 8, 16`.
+    /// and `den` one of `1, 2, 4, 8, 16, 32`.
     pub fn time_signature(mut self, num: i32, den: i32) -> Self {
         self.config.time_sig_numerator = num;
         self.config.time_sig_denominator = den;
@@ -660,9 +660,10 @@ impl Vst3HostBuilder {
                 self.config.time_sig_numerator
             )));
         }
-        if !matches!(self.config.time_sig_denominator, 1 | 2 | 4 | 8 | 16) {
+        if !crate::transport::TimeSignature::is_valid_denominator(self.config.time_sig_denominator)
+        {
             return Err(Error::InvalidParameter(format!(
-                "time signature denominator must be one of 1, 2, 4, 8, 16, got {}",
+                "time signature denominator must be one of 1, 2, 4, 8, 16, 32, got {}",
                 self.config.time_sig_denominator
             )));
         }
@@ -831,15 +832,15 @@ mod tests {
     /// had a transport that `Plugin::set_time_signature` and `RtControl` both refuse.
     #[test]
     fn builder_rejects_time_signatures_the_runtime_rejects() {
-        for (num, den) in [(4, 3), (4, 0), (0, 4), (-1, 4), (4, 5), (4, 32), (4, -4)] {
+        for (num, den) in [(4, 3), (4, 0), (0, 4), (-1, 4), (4, 5), (4, 64), (4, -4)] {
             let built = Vst3HostBuilder::default().time_signature(num, den).build();
             assert!(
                 built.is_err(),
                 "builder accepted {num}/{den}, which every runtime setter rejects"
             );
         }
-        // The denominators VST3 transports actually express still build.
-        for den in [1, 2, 4, 8, 16] {
+        // The denominators VST3 transports actually express (1/1 down to 1/32) build.
+        for den in [1, 2, 4, 8, 16, 32] {
             assert!(Vst3HostBuilder::default()
                 .time_signature(3, den)
                 .build()

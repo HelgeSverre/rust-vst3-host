@@ -480,6 +480,32 @@ pub enum HostCommand {
     },
     /// Query the next block's project position.
     TransportPosition,
+    /// Set the full host-owned `ProcessContext` transport state for the next block.
+    SetTransportState {
+        /// Complete transport state.
+        state: crate::transport::TransportState,
+    },
+    /// Query the full host-owned transport state for the next block.
+    TransportState,
+    /// Query the monotonic `continousTimeSamples` counter.
+    ContinuousTimeSamples,
+    /// Toggle `kRecording` in the host `ProcessContext`.
+    SetRecording {
+        /// Whether the transport is recording.
+        recording: bool,
+    },
+    /// Configure `kCycleActive` and optional cycle/loop bounds in quarter notes.
+    SetCycle {
+        /// Whether cycle/loop playback is active.
+        active: bool,
+        /// Optional loop range in quarter notes.
+        cycle: Option<crate::transport::TransportCycle>,
+    },
+    /// Set or clear host-supplied `barPositionMusic` in quarter notes.
+    SetBarPosition {
+        /// Bar start position in quarter notes, or `None` to clear.
+        bar_position_music: Option<f64>,
+    },
     /// Load a plugin from the specified path, configured for the given audio settings.
     LoadPlugin {
         /// Path to the `.vst3` bundle.
@@ -510,6 +536,8 @@ pub enum HostCommand {
     StartProcessing,
     /// Stop the plugin's audio processing.
     StopProcessing,
+    /// Reset DSP processing (`setProcessing(0)` then `setProcessing(1)`) without `setActive`.
+    ResetProcessing,
     /// Re-run the plugin's `setupProcessing` at a new sample rate / block size.
     Reconfigure {
         /// New sample rate in Hz.
@@ -589,6 +617,19 @@ pub enum HostCommand {
         /// Sample offset within the next processed block.
         sample_offset: i32,
     },
+    /// Schedule a key-based VST3 note-on with an explicit tuning offset in cents.
+    SendMidiNoteTunedAt {
+        /// MIDI channel, 0-based index (`MidiChannel::as_index`).
+        channel: u8,
+        /// Note number (0-127).
+        note: u8,
+        /// Velocity (0-127).
+        velocity: u8,
+        /// Per-note tuning offset in cents.
+        tuning_cents: f32,
+        /// Sample offset within the next processed block.
+        sample_offset: i32,
+    },
     /// Send a fully owned VST3 event, including pointer-backed SysEx/text payloads.
     SendPluginEvent {
         /// The event to deliver.
@@ -642,6 +683,9 @@ pub enum HostCommand {
         velocity: u8,
         /// Sample offset within the next processed block.
         sample_offset: i32,
+        /// Optional VST3 `NoteOnEvent::tuning` offset in cents (defaults to `0.0` for legacy peers).
+        #[serde(default)]
+        tuning_cents: f32,
     },
     /// Release a note previously started with [`HostCommand::NoteOn`].
     NoteOff {
@@ -841,6 +885,19 @@ pub enum HostResponse {
         /// Position for the next block.
         position: crate::plugin::TransportPosition,
     },
+    /// Current full host-owned transport state.
+    TransportState {
+        /// Transport state for the next block.
+        state: crate::transport::TransportState,
+    },
+    /// Monotonic `continousTimeSamples` counter.
+    ContinuousTimeSamples {
+        /// Sample count.
+        samples: i64,
+    },
+    /// A bounded MIDI event or note-release tracking queue in the helper was full; rejected
+    /// cleanly without partial mutation (maps back to [`crate::Error::MidiQueueFull`]).
+    MidiQueueFull,
     /// Operation succeeded with message
     Success {
         /// Human-readable success detail.
@@ -2258,6 +2315,7 @@ mod wire_tests {
             note: 60,
             velocity: 100,
             sample_offset: 0,
+            tuning_cents: 31.25,
         };
         let on_json = serde_json::to_string(&on).expect("serialize NoteOn");
         match serde_json::from_str::<HostCommand>(&on_json).expect("deserialize NoteOn") {
@@ -2266,10 +2324,28 @@ mod wire_tests {
                 note,
                 velocity,
                 sample_offset,
+                tuning_cents,
             } => {
                 assert_eq!((channel, note, velocity, sample_offset), (0, 60, 100, 0));
+                assert_eq!(tuning_cents, 31.25);
             }
             other => panic!("NoteOn round-trip changed the variant: {other:?}"),
+        }
+
+        // Legacy NoteOn JSON without `tuning_cents` deserializes with 0.0 cents.
+        let legacy_json = r#"{"NoteOn":{"channel":1,"note":64,"velocity":90,"sample_offset":12}}"#;
+        match serde_json::from_str::<HostCommand>(legacy_json).expect("deserialize legacy NoteOn") {
+            HostCommand::NoteOn {
+                channel,
+                note,
+                velocity,
+                sample_offset,
+                tuning_cents,
+            } => {
+                assert_eq!((channel, note, velocity, sample_offset), (1, 64, 90, 12));
+                assert_eq!(tuning_cents, 0.0);
+            }
+            other => panic!("legacy NoteOn changed variant: {other:?}"),
         }
 
         let expr = HostCommand::SendNoteExpression {

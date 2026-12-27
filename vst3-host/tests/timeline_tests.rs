@@ -9,9 +9,34 @@ use vst3_host::{
     audio::AudioBuffers,
     midi::{MidiChannel, MidiEvent},
     parameters::{AutomationCurve, ParameterAutomation},
-    transport::{AutomationLane, MidiClip, Timeline},
+    transport::{
+        AutomationLane, MidiClip, TimeSignature, Timeline, TransportCycle, TransportState,
+        TransportValidity,
+    },
     Vst3Host,
 };
+
+#[test]
+fn transport_state_public_surface_supports_full_process_context_fields() {
+    let ts = TimeSignature::new(5, 32).expect("1/32 denominator supported");
+    assert!((ts.quarter_notes_per_bar() - 0.625).abs() < 1e-12);
+    let cycle = TransportCycle::new(2.0, 6.0).expect("valid cycle");
+    let state = TransportState::new()
+        .with_playing(true)
+        .with_recording(true)
+        .with_cycle_active(true)
+        .with_project_time_samples(-256)
+        .with_project_time_music(Some(-0.125))
+        .with_time_signature(Some(ts))
+        .with_derived_bar_position()
+        .with_cycle(Some(cycle))
+        .with_tempo(Some(128.0))
+        .with_validity(TransportValidity::all());
+    state.validate().expect("full transport state is valid");
+    assert!((state.bar_position_music.unwrap() - (-0.625)).abs() < 1e-12);
+    assert_eq!(state.position().samples, -256);
+    assert_eq!(state.position().quarter_notes, -0.125);
+}
 
 fn block_rms(buf: &AudioBuffers) -> f64 {
     let sumsq: f64 = buf

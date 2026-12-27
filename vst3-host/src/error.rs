@@ -59,6 +59,13 @@ pub enum Error {
     #[error("Plugin is not processing")]
     NotProcessing,
 
+    /// A bounded MIDI/event or note-release tracking queue is full.
+    ///
+    /// A unit variant so audio-thread rejections perform no heap allocation. Operations that
+    /// fail with this error do not partially mutate note tracking or event queues.
+    #[error("MIDI event or release queue is full")]
+    MidiQueueFull,
+
     /// Other errors
     #[error("{0}")]
     Other(String),

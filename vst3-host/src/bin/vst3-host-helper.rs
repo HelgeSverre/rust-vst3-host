@@ -104,6 +104,13 @@ fn err<E: std::fmt::Display>(prefix: &str, e: E) -> HostResponse {
     }
 }
 
+fn midi_err(prefix: &str, e: vst3_host::Error) -> HostResponse {
+    match e {
+        vst3_host::Error::MidiQueueFull => HostResponse::MidiQueueFull,
+        other => err(prefix, other),
+    }
+}
+
 /// A controller/lifecycle request to execute on the UI thread.
 #[cfg(target_os = "macos")]
 struct MainRequest {
@@ -188,6 +195,46 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
             Ok(position) => HostResponse::TransportPosition { position },
             Err(e) => err("TransportPosition", e),
         }),
+        HostCommand::SetTransportState { state } => {
+            with(plugin, |p| match p.set_transport_state(state) {
+                Ok(()) => HostResponse::Success {
+                    message: "transport state set".into(),
+                },
+                Err(e) => err("SetTransportState", e),
+            })
+        }
+        HostCommand::TransportState => with(plugin, |p| match p.transport_state() {
+            Ok(state) => HostResponse::TransportState { state },
+            Err(e) => err("TransportState", e),
+        }),
+        HostCommand::ContinuousTimeSamples => with(plugin, |p| match p.continuous_time_samples() {
+            Ok(samples) => HostResponse::ContinuousTimeSamples { samples },
+            Err(e) => err("ContinuousTimeSamples", e),
+        }),
+        HostCommand::SetRecording { recording } => {
+            with(plugin, |p| match p.set_recording(recording) {
+                Ok(()) => HostResponse::Success {
+                    message: "recording state set".into(),
+                },
+                Err(e) => err("SetRecording", e),
+            })
+        }
+        HostCommand::SetCycle { active, cycle } => {
+            with(plugin, |p| match p.set_cycle(active, cycle) {
+                Ok(()) => HostResponse::Success {
+                    message: "cycle state set".into(),
+                },
+                Err(e) => err("SetCycle", e),
+            })
+        }
+        HostCommand::SetBarPosition { bar_position_music } => {
+            with(plugin, |p| match p.set_bar_position(bar_position_music) {
+                Ok(()) => HostResponse::Success {
+                    message: "bar position set".into(),
+                },
+                Err(e) => err("SetBarPosition", e),
+            })
+        }
         HostCommand::LoadPlugin {
             path,
             sample_rate: sr,
@@ -253,6 +300,12 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
                 message: "processing stopped".to_string(),
             },
             Err(e) => err("StopProcessing", e),
+        }),
+        HostCommand::ResetProcessing => with(plugin, |p| match p.reset_processing() {
+            Ok(()) => HostResponse::Success {
+                message: "processing reset".to_string(),
+            },
+            Err(e) => err("ResetProcessing", e),
         }),
         HostCommand::Reconfigure {
             sample_rate: sr,
@@ -331,7 +384,7 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
             Ok(()) => HostResponse::Success {
                 message: "midi sent".to_string(),
             },
-            Err(e) => err("SendMidi", e),
+            Err(e) => midi_err("SendMidi", e),
         }),
         HostCommand::SendMidiAt {
             event,
@@ -341,7 +394,26 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
                 Ok(()) => HostResponse::Success {
                     message: "midi sent".to_string(),
                 },
-                Err(e) => err("SendMidiAt", e),
+                Err(e) => midi_err("SendMidiAt", e),
+            }
+        }),
+        HostCommand::SendMidiNoteTunedAt {
+            channel,
+            note,
+            velocity,
+            tuning_cents,
+            sample_offset,
+        } => with(plugin, |p| {
+            let Some(ch) = vst3_host::MidiChannel::from_index(channel) else {
+                return HostResponse::Error {
+                    message: format!("SendMidiNoteTunedAt: invalid channel index {channel}"),
+                };
+            };
+            match p.send_midi_note_tuned_at(note, velocity, ch, tuning_cents, sample_offset) {
+                Ok(()) => HostResponse::Success {
+                    message: "tuned midi note sent".to_string(),
+                },
+                Err(e) => midi_err("SendMidiNoteTunedAt", e),
             }
         }),
         HostCommand::SendPluginEvent { event } => {
@@ -349,14 +421,14 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
                 Ok(()) => HostResponse::Success {
                     message: "plugin event sent".to_string(),
                 },
-                Err(e) => err("SendPluginEvent", e),
+                Err(e) => midi_err("SendPluginEvent", e),
             })
         }
         HostCommand::MidiPanic => with(plugin, |p| match p.midi_panic() {
             Ok(()) => HostResponse::Success {
                 message: "MIDI panic queued".to_string(),
             },
-            Err(e) => err("MidiPanic", e),
+            Err(e) => midi_err("MidiPanic", e),
         }),
         HostCommand::SetBusActive {
             media_type,
@@ -583,6 +655,7 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
             note,
             velocity,
             sample_offset,
+            tuning_cents,
         } => with(plugin, |p| {
             let Some(ch) = vst3_host::MidiChannel::from_index(channel) else {
                 return HostResponse::Error {
@@ -590,9 +663,9 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
                 };
             };
             // The in-process plugin allocates the per-voice NoteId; return its raw id.
-            match p.note_on_at(ch, note, velocity, sample_offset) {
+            match p.note_on_tuned_at(ch, note, velocity, tuning_cents, sample_offset) {
                 Ok(id) => HostResponse::NoteStarted { note_id: id.raw() },
-                Err(e) => err("NoteOn", e),
+                Err(e) => midi_err("NoteOn", e),
             }
         }),
         HostCommand::NoteOff {
@@ -603,7 +676,7 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
                 Ok(()) => HostResponse::Success {
                     message: "note off".to_string(),
                 },
-                Err(e) => err("NoteOff", e),
+                Err(e) => midi_err("NoteOff", e),
             }
         }),
         HostCommand::SendNoteExpression {
@@ -621,7 +694,7 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
                 Ok(()) => HostResponse::Success {
                     message: "note expression sent".to_string(),
                 },
-                Err(e) => err("SendNoteExpression", e),
+                Err(e) => midi_err("SendNoteExpression", e),
             }
         }),
         // Note: the public API enumerates bus 0 / channel 0 (the conventional MPE bus); the

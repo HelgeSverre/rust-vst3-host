@@ -40,9 +40,15 @@ use super::{
 /// forever. The buffer is pre-reserved to this size so steady-state pushes never reallocate.
 const MAX_OUTPUT_MIDI: usize = 4096;
 
-/// Cap on simultaneously tracked `note_on` ids (see `PluginImpl::active_notes`). Far above any
-/// real polyphony, and bounds a caller that starts notes it never releases.
+/// Cap on simultaneously tracked `note_on` ids (see `NoteReleaseTracker::active_notes`). Far
+/// above any real polyphony, and bounds a caller that starts notes it never releases.
 const MAX_TRACKED_NOTES: usize = 1024;
+
+/// Total cap on simultaneously tracked release obligations (active `NoteId` voices + active
+/// ordinary MIDI voices + deferred releases awaiting event-list capacity). Every accepted note-on
+/// reserves one slot in this budget before mutating any state, so panic/release can never exceed
+/// preallocated storage or drop a voice under overload.
+const MAX_RELEASE_OBLIGATIONS: usize = 2048;
 
 /// Cap on parameter changes queued for the next block (see `PluginImpl::pending_param_changes`).
 /// The queue's only drain is `process()`, which returns early while the plugin isn't processing —
@@ -470,7 +476,7 @@ pub struct PluginImpl {
     pub(crate) compatibility: Vec<crate::discovery::ClassCompatibility>,
 
     // Transport survives buffer/layout reconfiguration.
-    position: crate::plugin::TransportPosition,
+    transport: crate::transport::TransportState,
     continuous_samples: i64,
     latency: u32,
     tail: u32,
@@ -483,14 +489,6 @@ pub struct PluginImpl {
     /// `start_processing` can tell a re-start (nothing to do) from a configuration change
     /// (which has to be applied while the component is inactive). `None` until the first setup.
     applied_setup: Option<AppliedSetup>,
-    /// Transport tempo (BPM) advertised in the host `ProcessContext`.
-    tempo: f64,
-    /// Time signature numerator advertised in the host `ProcessContext`.
-    time_sig_numerator: i32,
-    /// Time signature denominator advertised in the host `ProcessContext`.
-    time_sig_denominator: i32,
-    /// Whether the transport is playing (the `kPlaying` flag in `ProcessContext.state`).
-    playing: bool,
     /// Real-time vs offline processing, baked into `ProcessSetup`/`process_data` at setup.
     process_mode: crate::plugin::ProcessMode,
     /// Optional VST3 3.7 declaration of exactly which ProcessContext fields the processor reads.
@@ -500,15 +498,9 @@ pub struct PluginImpl {
     prefetchable_support: Option<u32>,
     sample_size: ProcessingSampleSize,
     bus_activation: BusActivationState,
-    /// Monotonic allocator for per-voice note ids (note_on); 0/-1 reserved for "unset".
-    next_note_id: i32,
-    // `(note_id, channel, pitch)` for notes started via `note_on`, so `note_off` can address the
-    // release by pitch as well as by id. Pre-reserved and capped, so tracking never allocates on
-    // the audio thread and a caller that never releases its notes can't grow it without bound.
-    active_notes: Vec<(i32, i16, i16)>,
-    /// Counts ordinary (noteId = -1) note-ons by channel/pitch. Fixed-size so MIDI tracking
-    /// never allocates on the device callback.
-    ordinary_note_counts: [u16; MIDI_CHANNEL_COUNT * 128],
+    /// Bounded, allocation-free release tracker for per-voice `NoteId` notes, ordinary MIDI
+    /// voices (including duplicates on the same pitch), and deferred release/panic obligations.
+    note_tracker: NoteReleaseTracker,
 
     // Controller-derived routing tables. Both are built outside process() and only read from
     // the callback; `restartComponent` merely records invalidation flags atomically.
@@ -605,7 +597,6 @@ struct HostProcessData {
     output_bus_buffers: Vec<AudioBusBuffers>,
     process_context: ProcessContext,
     process_context_requirements: Option<u32>,
-    transport_tempo: f64,
     input_param_changes: ComWrapper<ParameterChanges>,
     // Preallocated channel-pointer arrays, built once in prepare_buffers. The audio buffers'
     // addresses are stable after allocation, so process() reuses these instead of rebuilding
@@ -1322,6 +1313,7 @@ unsafe fn set_view_scale_factor(view: &ComPtr<IPlugView>, factor: f32) -> Result
 /// no such alias, so the alias has to become a real `kNoteOffEvent`: a zero-velocity
 /// `kNoteOnEvent` leaves the plugin holding the voice while the host's own note tracker counts
 /// it as released, and `midi_panic` then has nothing left to release it with.
+#[cfg_attr(not(test), allow(dead_code))]
 fn write_midi_note_on(event: &mut Event, channel: MidiChannel, note: u8, velocity: u8) -> bool {
     if velocity == 0 {
         write_note_off_event(event, channel, note, 0);
@@ -1338,6 +1330,7 @@ fn write_midi_note_on(event: &mut Event, channel: MidiChannel, note: u8, velocit
 }
 
 /// Fill `event` with a `kNoteOffEvent` for an ordinary (host-untracked) note.
+#[cfg_attr(not(test), allow(dead_code))]
 fn write_note_off_event(event: &mut Event, channel: MidiChannel, note: u8, velocity: u8) {
     event.r#type = kNoteOffEvent as u16;
     event.__field0.noteOff.channel = channel.as_index() as i16;
@@ -1345,6 +1338,385 @@ fn write_note_off_event(event: &mut Event, channel: MidiChannel, note: u8, veloc
     event.__field0.noteOff.velocity = velocity as f32 / 127.0;
     event.__field0.noteOff.noteId = -1;
     event.__field0.noteOff.tuning = 0.0;
+}
+
+/// A live per-voice note started with [`Plugin::note_on`] or [`Plugin::note_on_tuned`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TrackedVoice {
+    note_id: i32,
+    channel: i16,
+    pitch: i16,
+    tuning_cents: f32,
+}
+
+/// A deferred note-off waiting for space in `HostEventList` (preserving FIFO release ordering).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PendingRelease {
+    note_id: i32,
+    channel: i16,
+    pitch: i16,
+    velocity: f32,
+    tuning_cents: f32,
+    sample_offset: i32,
+}
+
+fn make_note_on_plugin_event(
+    channel: i16,
+    pitch: i16,
+    velocity: f32,
+    note_id: i32,
+    tuning: f32,
+    sample_offset: i32,
+) -> PluginEvent {
+    PluginEvent {
+        bus_index: 0,
+        sample_offset,
+        ppq_position: 0.0,
+        flags: Event_::EventFlags_::kIsLive as u16,
+        data: crate::midi::PluginEventData::NoteOn {
+            channel,
+            pitch,
+            tuning,
+            velocity,
+            length: 0,
+            note_id,
+        },
+    }
+}
+
+fn make_note_off_plugin_event(
+    channel: i16,
+    pitch: i16,
+    velocity: f32,
+    note_id: i32,
+    tuning: f32,
+    sample_offset: i32,
+) -> PluginEvent {
+    PluginEvent {
+        bus_index: 0,
+        sample_offset,
+        ppq_position: 0.0,
+        flags: Event_::EventFlags_::kIsLive as u16,
+        data: crate::midi::PluginEventData::NoteOff {
+            channel,
+            pitch,
+            velocity,
+            note_id,
+            tuning,
+        },
+    }
+}
+
+/// Bounded, allocation-free tracker guaranteeing every accepted note retains release-accounting
+/// capacity and that deferred note-offs and panics preserve FIFO ordering across full queues.
+struct NoteReleaseTracker {
+    next_note_id: i32,
+    active_notes: Vec<TrackedVoice>,
+    ordinary_note_counts: [u16; MIDI_CHANNEL_COUNT * 128],
+    ordinary_active_total: usize,
+    pending_releases: std::collections::VecDeque<PendingRelease>,
+    pending_panic_cc_reset: bool,
+    max_tracked_notes: usize,
+    max_release_obligations: usize,
+}
+
+impl NoteReleaseTracker {
+    fn new() -> Self {
+        Self::with_limits(MAX_TRACKED_NOTES, MAX_RELEASE_OBLIGATIONS)
+    }
+
+    fn with_limits(max_tracked_notes: usize, max_release_obligations: usize) -> Self {
+        Self {
+            next_note_id: 1,
+            active_notes: Vec::with_capacity(max_tracked_notes),
+            ordinary_note_counts: [0; MIDI_CHANNEL_COUNT * 128],
+            ordinary_active_total: 0,
+            pending_releases: std::collections::VecDeque::with_capacity(max_release_obligations),
+            pending_panic_cc_reset: false,
+            max_tracked_notes,
+            max_release_obligations,
+        }
+    }
+
+    fn total_obligations(&self) -> usize {
+        self.active_notes.len() + self.ordinary_active_total + self.pending_releases.len()
+    }
+
+    fn pending_release_count(&self) -> usize {
+        self.pending_releases.len()
+    }
+
+    fn clear(&mut self) {
+        self.active_notes.clear();
+        self.ordinary_note_counts.fill(0);
+        self.ordinary_active_total = 0;
+        self.pending_releases.clear();
+        self.pending_panic_cc_reset = false;
+    }
+
+    /// Flush as many deferred note-offs as fit into `events`, preserving FIFO ordering.
+    /// Returns `true` when `pending_releases` is completely drained.
+    fn flush_releases(&mut self, events: &HostEventList) -> bool {
+        while let Some(&front) = self.pending_releases.front() {
+            let event = make_note_off_plugin_event(
+                front.channel,
+                front.pitch,
+                front.velocity,
+                front.note_id,
+                front.tuning_cents,
+                front.sample_offset,
+            );
+            if !events.add_event(event) {
+                return false;
+            }
+            self.pending_releases.pop_front();
+        }
+        true
+    }
+
+    fn allocate_note_id(&self) -> i32 {
+        let mut candidate = self.next_note_id.max(1);
+        while self.active_notes.iter().any(|v| v.note_id == candidate)
+            || self.pending_releases.iter().any(|r| r.note_id == candidate)
+        {
+            candidate = candidate.wrapping_add(1);
+            if candidate <= 0 {
+                candidate = 1;
+            }
+        }
+        candidate
+    }
+
+    fn advance_next_note_id(id: i32) -> i32 {
+        let next = id.wrapping_add(1);
+        if next <= 0 {
+            1
+        } else {
+            next
+        }
+    }
+
+    fn send_ordinary_note_on(
+        &mut self,
+        events: &HostEventList,
+        channel: MidiChannel,
+        note: u8,
+        velocity: u8,
+        tuning_cents: f32,
+        sample_offset: i32,
+    ) -> Result<()> {
+        if velocity == 0 {
+            return self.send_ordinary_note_off(events, channel, note, 0, sample_offset);
+        }
+        if !self.flush_releases(events) || self.pending_panic_cc_reset {
+            return Err(Error::MidiQueueFull);
+        }
+        let index = channel.as_index() as usize * 128 + note as usize;
+        if self.total_obligations() >= self.max_release_obligations
+            || self.ordinary_note_counts[index] == u16::MAX
+        {
+            return Err(Error::MidiQueueFull);
+        }
+        let event = make_note_on_plugin_event(
+            channel.as_index() as i16,
+            note as i16,
+            f32::from(velocity) / 127.0,
+            -1,
+            tuning_cents,
+            sample_offset.max(0),
+        );
+        if !events.add_event(event) {
+            return Err(Error::MidiQueueFull);
+        }
+        self.ordinary_note_counts[index] += 1;
+        self.ordinary_active_total += 1;
+        Ok(())
+    }
+
+    fn send_ordinary_note_off(
+        &mut self,
+        events: &HostEventList,
+        channel: MidiChannel,
+        note: u8,
+        velocity: u8,
+        sample_offset: i32,
+    ) -> Result<()> {
+        let flushed = self.flush_releases(events);
+        let index = channel.as_index() as usize * 128 + note as usize;
+        let vel = f32::from(velocity) / 127.0;
+        if flushed {
+            let event = make_note_off_plugin_event(
+                channel.as_index() as i16,
+                note as i16,
+                vel,
+                -1,
+                0.0,
+                sample_offset.max(0),
+            );
+            if events.add_event(event) {
+                if self.ordinary_note_counts[index] > 0 {
+                    self.ordinary_note_counts[index] -= 1;
+                    self.ordinary_active_total -= 1;
+                }
+                return Ok(());
+            }
+        }
+        if self.ordinary_note_counts[index] > 0 {
+            self.ordinary_note_counts[index] -= 1;
+            self.ordinary_active_total -= 1;
+            self.pending_releases.push_back(PendingRelease {
+                note_id: -1,
+                channel: channel.as_index() as i16,
+                pitch: note as i16,
+                velocity: vel,
+                tuning_cents: 0.0,
+                sample_offset: 0,
+            });
+            Ok(())
+        } else if self.total_obligations() < self.max_release_obligations {
+            self.pending_releases.push_back(PendingRelease {
+                note_id: -1,
+                channel: channel.as_index() as i16,
+                pitch: note as i16,
+                velocity: vel,
+                tuning_cents: 0.0,
+                sample_offset: 0,
+            });
+            Ok(())
+        } else {
+            Err(Error::MidiQueueFull)
+        }
+    }
+
+    fn note_on_tuned(
+        &mut self,
+        events: &HostEventList,
+        channel: MidiChannel,
+        note: u8,
+        velocity: u8,
+        tuning_cents: f32,
+        sample_offset: i32,
+    ) -> Result<crate::midi::NoteId> {
+        if !self.flush_releases(events) || self.pending_panic_cc_reset {
+            return Err(Error::MidiQueueFull);
+        }
+        if self.active_notes.len() >= self.max_tracked_notes
+            || self.total_obligations() >= self.max_release_obligations
+        {
+            return Err(Error::MidiQueueFull);
+        }
+        let id = self.allocate_note_id();
+        let event = make_note_on_plugin_event(
+            channel.as_index() as i16,
+            note as i16,
+            f32::from(velocity) / 127.0,
+            id,
+            tuning_cents,
+            sample_offset.max(0),
+        );
+        if !events.add_event(event) {
+            return Err(Error::MidiQueueFull);
+        }
+        self.next_note_id = Self::advance_next_note_id(id);
+        self.active_notes.push(TrackedVoice {
+            note_id: id,
+            channel: channel.as_index() as i16,
+            pitch: note as i16,
+            tuning_cents,
+        });
+        Ok(crate::midi::NoteId(id))
+    }
+
+    fn note_off(
+        &mut self,
+        events: &HostEventList,
+        id: crate::midi::NoteId,
+        sample_offset: i32,
+    ) -> Result<()> {
+        let flushed = self.flush_releases(events);
+        let pos = self.active_notes.iter().position(|v| v.note_id == id.0);
+        if flushed {
+            let (channel, pitch, tuning) = pos
+                .map(|idx| {
+                    let voice = self.active_notes[idx];
+                    (voice.channel, voice.pitch, voice.tuning_cents)
+                })
+                .unwrap_or((0, 0, 0.0));
+            let event =
+                make_note_off_plugin_event(channel, pitch, 0.0, id.0, tuning, sample_offset.max(0));
+            if events.add_event(event) {
+                if let Some(idx) = pos {
+                    self.active_notes.remove(idx);
+                }
+                return Ok(());
+            }
+        }
+        if let Some(idx) = pos {
+            let voice = self.active_notes.remove(idx);
+            self.pending_releases.push_back(PendingRelease {
+                note_id: voice.note_id,
+                channel: voice.channel,
+                pitch: voice.pitch,
+                velocity: 0.0,
+                tuning_cents: voice.tuning_cents,
+                sample_offset: 0,
+            });
+            Ok(())
+        } else if self.pending_releases.iter().any(|r| r.note_id == id.0) {
+            Ok(())
+        } else if self.total_obligations() < self.max_release_obligations {
+            self.pending_releases.push_back(PendingRelease {
+                note_id: id.0,
+                channel: 0,
+                pitch: 0,
+                velocity: 0.0,
+                tuning_cents: 0.0,
+                sample_offset: 0,
+            });
+            Ok(())
+        } else {
+            Err(Error::MidiQueueFull)
+        }
+    }
+
+    /// Move every currently sounding voice into the bounded FIFO release backlog and attempt an
+    /// immediate flush. Because every accepted note reserved a slot before mutation, this never
+    /// allocates and never drops a voice. Retrying while `pending_releases` is non-empty is
+    /// idempotent (does not duplicate already-moved voices).
+    fn enqueue_panic_releases(&mut self, events: &HostEventList) -> bool {
+        for voice in self.active_notes.drain(..) {
+            self.pending_releases.push_back(PendingRelease {
+                note_id: voice.note_id,
+                channel: voice.channel,
+                pitch: voice.pitch,
+                velocity: 0.0,
+                tuning_cents: voice.tuning_cents,
+                sample_offset: 0,
+            });
+        }
+        for index in 0..self.ordinary_note_counts.len() {
+            let count = self.ordinary_note_counts[index];
+            if count == 0 {
+                continue;
+            }
+            let channel = (index / 128) as i16;
+            let pitch = (index % 128) as i16;
+            for _ in 0..count {
+                self.pending_releases.push_back(PendingRelease {
+                    note_id: -1,
+                    channel,
+                    pitch,
+                    velocity: 0.0,
+                    tuning_cents: 0.0,
+                    sample_offset: 0,
+                });
+            }
+            self.ordinary_note_counts[index] = 0;
+        }
+        self.ordinary_active_total = 0;
+        self.pending_panic_cc_reset = true;
+        self.flush_releases(events)
+    }
 }
 
 impl PluginImpl {
@@ -1378,6 +1750,18 @@ impl PluginImpl {
         }
     }
 
+    /// Synchronize the live `ProcessContext` from `self.transport` and `self.continuous_samples`.
+    fn sync_process_context(&mut self) {
+        if let Some(ref mut data) = self.process_data {
+            apply_transport_state_to_context(
+                &mut data.process_context,
+                &self.transport,
+                data.process_context_requirements,
+                self.continuous_samples,
+            );
+        }
+    }
+
     /// Configure the transport advertised to the plugin in the host `ProcessContext`.
     ///
     /// Call before processing starts (the values are baked into the context when
@@ -1389,53 +1773,75 @@ impl PluginImpl {
         time_sig_numerator: i32,
         time_sig_denominator: i32,
     ) {
-        self.tempo = tempo;
-        self.time_sig_numerator = time_sig_numerator;
-        self.time_sig_denominator = time_sig_denominator;
+        self.transport.tempo = Some(tempo);
+        self.transport.validity.tempo = true;
+        self.transport.time_signature = Some(crate::transport::TimeSignature {
+            numerator: time_sig_numerator,
+            denominator: time_sig_denominator,
+        });
+        self.transport.validity.time_signature = true;
+        self.sync_process_context();
     }
 
     /// Update the transport tempo for the **next** processed block, even while processing is
     /// active: the stored tempo (used to rebuild the context after a reconfigure) and the live
     /// `ProcessContext` both move, and the musical playhead derives from the new tempo.
-    #[allow(clippy::unnecessary_cast)]
     fn update_tempo(&mut self, bpm: f64) {
-        self.tempo = bpm;
-        if let Some(ref mut data) = self.process_data {
-            data.transport_tempo = bpm;
-            if process_context_needs(
-                data.process_context_requirements,
-                IProcessContextRequirements_::Flags_::kNeedTempo as u32,
-            ) {
-                data.process_context.tempo = bpm;
-            }
-        }
+        self.transport.tempo = Some(bpm);
+        self.transport.validity.tempo = true;
+        self.sync_process_context();
     }
 
     /// Update the transport time signature for the **next** processed block, even while
     /// processing is active (stored fields plus the live `ProcessContext`).
-    #[allow(clippy::unnecessary_cast)]
     fn update_time_signature(&mut self, numerator: i32, denominator: i32) {
-        self.time_sig_numerator = numerator;
-        self.time_sig_denominator = denominator;
-        if let Some(ref mut data) = self.process_data {
-            if process_context_needs(
-                data.process_context_requirements,
-                IProcessContextRequirements_::Flags_::kNeedTimeSignature as u32,
-            ) {
-                data.process_context.timeSigNumerator = numerator;
-                data.process_context.timeSigDenominator = denominator;
-            }
-        }
+        self.transport.time_signature = Some(crate::transport::TimeSignature {
+            numerator,
+            denominator,
+        });
+        self.transport.validity.time_signature = true;
+        self.sync_process_context();
     }
 
     /// Toggle the transport playing state (`kPlaying`) for the **next** processed block, even
     /// while processing is active (stored field plus the live `ProcessContext.state`).
     fn update_playing(&mut self, playing: bool) {
-        self.playing = playing;
-        if let Some(ref mut data) = self.process_data {
-            data.process_context.state =
-                process_context_state(data.process_context_requirements, playing);
+        self.transport.playing = playing;
+        self.sync_process_context();
+    }
+
+    /// Flush deferred panic CC resets (123/120/121) as a whole batch into `pending_param_changes`.
+    /// Returns `true` when no panic CC reset remains pending.
+    fn flush_pending_panic_ccs(&mut self) -> bool {
+        if !self.note_tracker.pending_panic_cc_reset {
+            return true;
         }
+        self.service_control_thread_caches();
+        let needed = self
+            .midi_mapping_cache
+            .mapped
+            .iter()
+            .filter(|m| {
+                m.bus == 0
+                    && matches!(
+                        m.controller,
+                        crate::midi::MidiController::Midi1(123 | 120 | 121)
+                    )
+            })
+            .count();
+        if self.pending_param_changes.len().saturating_add(needed) > MAX_PENDING_PARAM_CHANGES {
+            return false;
+        }
+        for channel in 0..MIDI_CHANNEL_COUNT {
+            let Some(channel) = MidiChannel::from_index(channel as u8) else {
+                continue;
+            };
+            for controller in [123u16, 120, 121] {
+                let _ = self.queue_mapped_midi_controller(channel, controller, 0.0, 0);
+            }
+        }
+        self.note_tracker.pending_panic_cc_reset = false;
+        true
     }
 
     /// Apply the host-configured sample rate / block size before processing starts. Called at
@@ -1931,18 +2337,12 @@ impl PluginImpl {
                 sample_rate: 44100.0,
                 block_size: 512,
                 applied_setup: None,
-                tempo: 120.0,
-                time_sig_numerator: 4,
-                time_sig_denominator: 4,
-                playing: true,
                 process_mode: crate::plugin::ProcessMode::Realtime,
                 process_context_requirements,
                 prefetchable_support,
                 sample_size,
                 bus_activation: BusActivationState::default(),
-                next_note_id: 1,
-                active_notes: Vec::with_capacity(MAX_TRACKED_NOTES),
-                ordinary_note_counts: [0; MIDI_CHANNEL_COUNT * 128],
+                note_tracker: NoteReleaseTracker::new(),
                 midi_mapping_cache: MidiMappingCache::default(),
                 program_change_cache: Vec::new(),
                 live_controllers: ArrayQueue::new(256),
@@ -1971,7 +2371,7 @@ impl PluginImpl {
                 _module: module,
                 _host_app: host_app,
                 control_thread: thread::current().id(),
-                position: Default::default(),
+                transport: crate::transport::TransportState::default(),
                 continuous_samples: 0,
                 latency: 0,
                 tail: 0,
@@ -2321,37 +2721,22 @@ impl PluginImpl {
                 output_bus_buffers: Vec::new(),
                 process_context: std::mem::zeroed(),
                 process_context_requirements: self.process_context_requirements,
-                transport_tempo: self.tempo,
                 input_param_changes: ComWrapper::new(ParameterChanges::default()),
             });
 
-            // Initialize process context
+            // Initialize process context from unified TransportState.
             data.process_context.sampleRate = self.sample_rate;
-            data.process_context.projectTimeSamples = self.position.samples;
-            data.process_context.projectTimeMusic = self.position.quarter_notes;
-            data.process_context.continousTimeSamples = self.continuous_samples;
-            if process_context_needs(
+            apply_transport_state_to_context(
+                &mut data.process_context,
+                &self.transport,
                 self.process_context_requirements,
-                IProcessContextRequirements_::Flags_::kNeedSystemTime as u32,
-            ) && self.process_context_requirements.is_some()
+                self.continuous_samples,
+            );
+            if data.process_context.state & PROCESS_CONTEXT_SYSTEM_TIME_VALID != 0
+                && self.transport.system_time_ns.is_none()
             {
                 data.process_context.systemTime = current_system_time_nanos();
             }
-            if process_context_needs(
-                self.process_context_requirements,
-                IProcessContextRequirements_::Flags_::kNeedTempo as u32,
-            ) {
-                data.process_context.tempo = self.tempo;
-            }
-            if process_context_needs(
-                self.process_context_requirements,
-                IProcessContextRequirements_::Flags_::kNeedTimeSignature as u32,
-            ) {
-                data.process_context.timeSigNumerator = self.time_sig_numerator;
-                data.process_context.timeSigDenominator = self.time_sig_denominator;
-            }
-            data.process_context.state =
-                process_context_state(self.process_context_requirements, self.playing);
 
             // Set up process data
             data.process_data.processMode = self.vst_process_mode();
@@ -2627,7 +3012,9 @@ impl PluginImpl {
                 // A zero-sample flush carries events/parameter queues only. The VST3 process
                 // contract requires no audio buses or pointers for that call.
                 let saved_audio_io = hide_audio_io_for_zero_sample(&mut data.process_data, frames);
-                if data.process_context.state & PROCESS_CONTEXT_SYSTEM_TIME_VALID != 0 {
+                if data.process_context.state & PROCESS_CONTEXT_SYSTEM_TIME_VALID != 0
+                    && self.transport.system_time_ns.is_none()
+                {
                     data.process_context.systemTime = current_system_time_nanos();
                 }
                 self._host_app.enter_data_exchange_process();
@@ -2645,15 +3032,18 @@ impl PluginImpl {
                 // a moving playhead instead of a frozen time-0. The context describes the
                 // block that was just processed; advancing here means the next block starts
                 // at the new sample position.
-                advance_process_context(
-                    &mut data.process_context,
-                    data.process_context_requirements,
-                    data.transport_tempo,
+                advance_transport_state(
+                    &mut self.transport,
+                    &mut self.continuous_samples,
+                    self.sample_rate,
                     frames as i64,
                 );
-                self.position.samples = data.process_context.projectTimeSamples;
-                self.position.quarter_notes = data.process_context.projectTimeMusic;
-                self.continuous_samples = data.process_context.continousTimeSamples;
+                apply_transport_state_to_context(
+                    &mut data.process_context,
+                    &self.transport,
+                    data.process_context_requirements,
+                    self.continuous_samples,
+                );
 
                 // Clear the staged input events AFTER processing, so the plugin got to see them
                 // and the next chunk starts from an empty list.
@@ -2834,6 +3224,10 @@ impl PluginImpl {
 
         return_unstaged_events(&mut self.chunk_events, &self.input_events);
         self.pending_param_changes.clear();
+        // Flush any deferred note-offs and panic CC resets now that the block drained the
+        // queues, preserving exact FIFO release order before the next block's new events arrive.
+        self.note_tracker.flush_releases(&self.input_events);
+        self.flush_pending_panic_ccs();
         result
     }
 }
@@ -2928,15 +3322,45 @@ impl PluginInternal for PluginImpl {
     }
 
     fn set_transport_position(&mut self, position: crate::plugin::TransportPosition) -> Result<()> {
-        self.position = position;
-        if let Some(data) = self.process_data.as_mut() {
-            data.process_context.projectTimeSamples = position.samples;
-            data.process_context.projectTimeMusic = position.quarter_notes;
-        }
+        self.transport.set_position(position);
+        self.sync_process_context();
         Ok(())
     }
     fn transport_position(&self) -> Result<crate::plugin::TransportPosition> {
-        Ok(self.position)
+        Ok(self.transport.position())
+    }
+    fn set_transport_state(&mut self, state: crate::transport::TransportState) -> Result<()> {
+        self.transport = state;
+        self.sync_process_context();
+        Ok(())
+    }
+    fn transport_state(&self) -> Result<crate::transport::TransportState> {
+        Ok(self.transport)
+    }
+    fn continuous_time_samples(&self) -> Result<i64> {
+        Ok(self.continuous_samples)
+    }
+    fn set_recording(&mut self, recording: bool) -> Result<()> {
+        self.transport.recording = recording;
+        self.sync_process_context();
+        Ok(())
+    }
+    fn set_cycle(
+        &mut self,
+        active: bool,
+        cycle: Option<crate::transport::TransportCycle>,
+    ) -> Result<()> {
+        self.transport.cycle_active = active;
+        self.transport.cycle = cycle;
+        self.transport.validity.cycle = cycle.is_some();
+        self.sync_process_context();
+        Ok(())
+    }
+    fn set_bar_position(&mut self, bar_position_music: Option<f64>) -> Result<()> {
+        self.transport.bar_position_music = bar_position_music;
+        self.transport.validity.bar_position = bar_position_music.is_some();
+        self.sync_process_context();
+        Ok(())
     }
 
     fn set_parameter(&mut self, id: u32, value: f64) -> Result<()> {
@@ -3353,125 +3777,145 @@ impl PluginInternal for PluginImpl {
         // Floor to non-negative (the VST3 SDK treats a negative sampleOffset as undefined);
         // `process()` additionally clamps queued offsets to the actual block length.
         let sample_offset = sample_offset.max(0);
-        unsafe {
-            let mut vst_event: Event = std::mem::zeroed();
-            vst_event.busIndex = 0;
-            vst_event.sampleOffset = sample_offset;
-            vst_event.ppqPosition = 0.0;
-            vst_event.flags = Event_::EventFlags_::kIsLive as u16;
-
-            match event {
-                MidiEvent::NoteOn {
+        match event {
+            MidiEvent::NoteOn {
+                channel,
+                note,
+                velocity,
+            } => self.note_tracker.send_ordinary_note_on(
+                &self.input_events,
+                channel,
+                note,
+                velocity,
+                0.0,
+                sample_offset,
+            ),
+            MidiEvent::NoteOff {
+                channel,
+                note,
+                velocity,
+            } => self.note_tracker.send_ordinary_note_off(
+                &self.input_events,
+                channel,
+                note,
+                velocity,
+                sample_offset,
+            ),
+            MidiEvent::ControlChange {
+                channel,
+                controller,
+                value,
+            } => self.queue_mapped_midi_controller(
+                channel,
+                controller as u16,
+                value as f64 / 127.0,
+                sample_offset,
+            ),
+            MidiEvent::PitchBend { channel, value } => self.queue_mapped_midi_controller(
+                channel,
+                ControllerNumbers_::kPitchBend as u16,
+                value as f64 / 16_383.0,
+                sample_offset,
+            ),
+            MidiEvent::ChannelAftertouch { channel, pressure } => self
+                .queue_mapped_midi_controller(
                     channel,
-                    note,
-                    velocity,
-                } => {
-                    let index = channel.as_index() as usize * 128 + note as usize;
-                    let released = write_midi_note_on(&mut vst_event, channel, note, velocity);
-                    self.ordinary_note_counts[index] = if released {
-                        self.ordinary_note_counts[index].saturating_sub(1)
-                    } else {
-                        self.ordinary_note_counts[index].saturating_add(1)
-                    };
+                    ControllerNumbers_::kAfterTouch as u16,
+                    pressure as f64 / 127.0,
+                    sample_offset,
+                ),
+            MidiEvent::PolyAftertouch {
+                channel,
+                note,
+                pressure,
+            } => {
+                if !self.note_tracker.flush_releases(&self.input_events)
+                    || self.note_tracker.pending_panic_cc_reset
+                {
+                    return Err(Error::MidiQueueFull);
                 }
-                MidiEvent::NoteOff {
-                    channel,
-                    note,
-                    velocity,
-                } => {
-                    let index = channel.as_index() as usize * 128 + note as usize;
-                    self.ordinary_note_counts[index] =
-                        self.ordinary_note_counts[index].saturating_sub(1);
-                    write_note_off_event(&mut vst_event, channel, note, velocity);
+                let event = PluginEvent {
+                    bus_index: 0,
+                    sample_offset,
+                    ppq_position: 0.0,
+                    flags: Event_::EventFlags_::kIsLive as u16,
+                    data: crate::midi::PluginEventData::PolyPressure {
+                        channel: channel.as_index() as i16,
+                        pitch: note as i16,
+                        pressure: f32::from(pressure) / 127.0,
+                        note_id: -1,
+                    },
+                };
+                if !self.input_events.add_event(event) {
+                    return Err(Error::MidiQueueFull);
                 }
-                MidiEvent::ControlChange {
-                    channel,
-                    controller,
-                    value,
-                } => {
-                    return self.queue_mapped_midi_controller(
-                        channel,
-                        controller as u16,
-                        value as f64 / 127.0,
-                        sample_offset,
-                    );
-                }
-                MidiEvent::PitchBend { channel, value } => {
-                    return self.queue_mapped_midi_controller(
-                        channel,
-                        ControllerNumbers_::kPitchBend as u16,
-                        value as f64 / 16_383.0,
-                        sample_offset,
-                    );
-                }
-                MidiEvent::ChannelAftertouch { channel, pressure } => {
-                    return self.queue_mapped_midi_controller(
-                        channel,
-                        ControllerNumbers_::kAfterTouch as u16,
-                        pressure as f64 / 127.0,
-                        sample_offset,
-                    );
-                }
-                MidiEvent::PolyAftertouch {
-                    channel,
-                    note,
-                    pressure,
-                } => {
-                    // Per-note pressure maps to a first-class VST3 poly-pressure event.
-                    vst_event.r#type = kPolyPressureEvent as u16;
-                    vst_event.__field0.polyPressure.channel = channel.as_index() as i16;
-                    vst_event.__field0.polyPressure.pitch = note as i16;
-                    vst_event.__field0.polyPressure.pressure = pressure as f32 / 127.0;
-                    vst_event.__field0.polyPressure.noteId = -1;
-                }
-                MidiEvent::ProgramChange { channel, program } => {
-                    // Prefer the channel-aware IMidiMapping route. Multi-timbral instruments
-                    // commonly expose kCtrlProgramChange there without publishing their patch
-                    // banks through IUnitInfo (OsTIrus is one example).
-                    self.service_control_thread_caches();
-                    let controller = ControllerNumbers_::kCtrlProgramChange as u16;
-                    if self
-                        .midi_mapping_cache
-                        .get(0, channel.as_index() as i16, controller)
-                        .is_some()
-                    {
-                        return self.queue_mapped_midi_controller(
-                            channel,
-                            controller,
-                            program as f64 / 127.0,
-                            sample_offset,
-                        );
-                    }
-
-                    // Otherwise use the root unit's IUnitInfo program-change parameter. A MIDI
-                    // channel cannot be mapped to a unit generically, so this compatibility path
-                    // targets the conventional root unit regardless of channel.
-                    if let Some(mapping) = self.cached_program_change(0) {
-                        let index = program as i32;
-                        if index < mapping.program_count {
-                            let value = if mapping.program_count > 1 {
-                                index as f64 / (mapping.program_count - 1) as f64
-                            } else {
-                                0.0
-                            };
-                            self.queue_processor_parameter_at(
-                                mapping.param_id,
-                                value,
-                                sample_offset,
-                            )?;
-                        }
-                    }
-                    return Ok(());
-                }
+                Ok(())
             }
+            MidiEvent::ProgramChange { channel, program } => {
+                // Prefer the channel-aware IMidiMapping route. Multi-timbral instruments
+                // commonly expose kCtrlProgramChange there without publishing their patch
+                // banks through IUnitInfo (OsTIrus is one example).
+                self.service_control_thread_caches();
+                let controller = ControllerNumbers_::kCtrlProgramChange as u16;
+                if self
+                    .midi_mapping_cache
+                    .get(0, channel.as_index() as i16, controller)
+                    .is_some()
+                {
+                    return self.queue_mapped_midi_controller(
+                        channel,
+                        controller,
+                        program as f64 / 127.0,
+                        sample_offset,
+                    );
+                }
 
-            self.input_events.add_raw_event(&vst_event);
+                // Otherwise use the root unit's IUnitInfo program-change parameter. A MIDI
+                // channel cannot be mapped to a unit generically, so this compatibility path
+                // targets the conventional root unit regardless of channel.
+                if let Some(mapping) = self.cached_program_change(0) {
+                    let index = program as i32;
+                    if index < mapping.program_count {
+                        let value = if mapping.program_count > 1 {
+                            index as f64 / (mapping.program_count - 1) as f64
+                        } else {
+                            0.0
+                        };
+                        self.queue_processor_parameter_at(mapping.param_id, value, sample_offset)?;
+                    }
+                }
+                Ok(())
+            }
         }
-        Ok(())
+    }
+
+    fn send_midi_note_tuned_at(
+        &mut self,
+        note: u8,
+        velocity: u8,
+        channel: MidiChannel,
+        tuning_cents: f32,
+        sample_offset: i32,
+    ) -> Result<()> {
+        self.note_tracker.send_ordinary_note_on(
+            &self.input_events,
+            channel,
+            note,
+            velocity,
+            tuning_cents,
+            sample_offset.max(0),
+        )
     }
 
     fn send_plugin_event(&mut self, event: PluginEvent) -> Result<()> {
-        self.input_events.add_event(event);
+        if !self.note_tracker.flush_releases(&self.input_events)
+            || self.note_tracker.pending_panic_cc_reset
+        {
+            return Err(Error::MidiQueueFull);
+        }
+        if !self.input_events.add_event(event) {
+            return Err(Error::MidiQueueFull);
+        }
         Ok(())
     }
 
@@ -3570,11 +4014,40 @@ impl PluginInternal for PluginImpl {
                 self.is_active = false;
             }
 
-            // Nothing can still be sounding, so no note-on is outstanding.
-            self.active_notes.clear();
+            // Nothing can still be sounding, so clear all tracked note-ons, pending releases,
+            // and stale queued input events.
+            self.note_tracker.clear();
+            self.input_events.clear();
 
             Ok(())
         }
+    }
+
+    fn reset_processing(&mut self) -> Result<()> {
+        // Clear tracked release obligations and stale input events without touching
+        // `IComponent::setActive` (which is control-thread-only per the VST3 spec).
+        self.note_tracker.clear();
+        self.input_events.clear();
+        if !self.is_processing {
+            return Ok(());
+        }
+        unsafe {
+            let stop_res = self.processor.setProcessing(0);
+            if stop_res != kResultOk && stop_res != kNotImplemented {
+                self.is_processing = false;
+                return Err(Error::ProcessFailed(stop_res));
+            }
+            let start_res = self.processor.setProcessing(1);
+            if start_res != kResultOk && start_res != kNotImplemented {
+                self.is_processing = false;
+                return Err(Error::ProcessFailed(start_res));
+            }
+        }
+        Ok(())
+    }
+
+    fn pending_note_releases(&self) -> usize {
+        self.note_tracker.pending_release_count()
     }
 
     fn has_editor(&self) -> bool {
@@ -3943,58 +4416,30 @@ impl PluginInternal for PluginImpl {
         velocity: u8,
         sample_offset: i32,
     ) -> Result<crate::midi::NoteId> {
-        let id = self.next_note_id;
-        self.next_note_id = self.next_note_id.wrapping_add(1).max(1);
-        // Remember which (channel, pitch) this id stands for. VST3 note-off carries both the
-        // noteId *and* the pitch/channel, and plugins that don't track note ids (most non-MPE
-        // synths) match the release by pitch — so `note_off` has to reproduce them.
-        if self.active_notes.len() >= MAX_TRACKED_NOTES {
-            // Full only if a caller started notes it never released (a MIDI panic sends CCs, not
-            // note-offs, so entries can also be left behind that way). Evict one in O(1) rather
-            // than refusing to track, so new notes keep getting correct releases.
-            self.active_notes.swap_remove(0);
-        }
-        self.active_notes
-            .push((id, channel.as_index() as i16, note as i16));
-        unsafe {
-            let mut ev: Event = std::mem::zeroed();
-            ev.busIndex = 0;
-            ev.sampleOffset = sample_offset.max(0);
-            ev.flags = Event_::EventFlags_::kIsLive as u16;
-            ev.r#type = kNoteOnEvent as u16;
-            ev.__field0.noteOn.channel = channel.as_index() as i16;
-            ev.__field0.noteOn.pitch = note as i16;
-            ev.__field0.noteOn.velocity = velocity as f32 / 127.0;
-            ev.__field0.noteOn.noteId = id;
-            self.input_events.add_raw_event(&ev);
-        }
-        Ok(crate::midi::NoteId(id))
+        self.note_on_tuned(channel, note, velocity, 0.0, sample_offset)
+    }
+
+    fn note_on_tuned(
+        &mut self,
+        channel: MidiChannel,
+        note: u8,
+        velocity: u8,
+        tuning_cents: f32,
+        sample_offset: i32,
+    ) -> Result<crate::midi::NoteId> {
+        self.note_tracker.note_on_tuned(
+            &self.input_events,
+            channel,
+            note,
+            velocity,
+            tuning_cents,
+            sample_offset,
+        )
     }
 
     fn note_off(&mut self, id: crate::midi::NoteId, sample_offset: i32) -> Result<()> {
-        // Recover the note's channel and pitch from the note-on. Without them the event carries
-        // pitch 0 on channel 1, which any synth matching releases by pitch ignores — leaving the
-        // real note sounding forever.
-        let tracked = self
-            .active_notes
-            .iter()
-            .position(|&(tracked_id, _, _)| tracked_id == id.0)
-            .map(|i| self.active_notes.swap_remove(i));
-        unsafe {
-            let mut ev: Event = std::mem::zeroed();
-            ev.busIndex = 0;
-            ev.sampleOffset = sample_offset.max(0);
-            ev.flags = Event_::EventFlags_::kIsLive as u16;
-            ev.r#type = kNoteOffEvent as u16;
-            ev.__field0.noteOff.noteId = id.0;
-            if let Some((_, channel, pitch)) = tracked {
-                ev.__field0.noteOff.channel = channel;
-                ev.__field0.noteOff.pitch = pitch;
-            }
-            // A release velocity of 0 is the SDK's own default for "unspecified".
-            self.input_events.add_raw_event(&ev);
-        }
-        Ok(())
+        self.note_tracker
+            .note_off(&self.input_events, id, sample_offset)
     }
 
     fn send_note_expression(
@@ -4004,16 +4449,24 @@ impl PluginInternal for PluginImpl {
         value: f64,
         sample_offset: i32,
     ) -> Result<()> {
-        unsafe {
-            let mut ev: Event = std::mem::zeroed();
-            ev.busIndex = 0;
-            ev.sampleOffset = sample_offset.max(0);
-            ev.flags = Event_::EventFlags_::kIsLive as u16;
-            ev.r#type = kNoteExpressionValueEvent as u16;
-            ev.__field0.noteExpressionValue.typeId = kind.type_id();
-            ev.__field0.noteExpressionValue.noteId = id.0;
-            ev.__field0.noteExpressionValue.value = value.clamp(0.0, 1.0);
-            self.input_events.add_raw_event(&ev);
+        if !self.note_tracker.flush_releases(&self.input_events)
+            || self.note_tracker.pending_panic_cc_reset
+        {
+            return Err(Error::MidiQueueFull);
+        }
+        let event = PluginEvent {
+            bus_index: 0,
+            sample_offset: sample_offset.max(0),
+            ppq_position: 0.0,
+            flags: Event_::EventFlags_::kIsLive as u16,
+            data: crate::midi::PluginEventData::NoteExpressionValue {
+                type_id: kind.type_id(),
+                note_id: id.0,
+                value: value.clamp(0.0, 1.0),
+            },
+        };
+        if !self.input_events.add_event(event) {
+            return Err(Error::MidiQueueFull);
         }
         Ok(())
     }
@@ -4520,54 +4973,13 @@ impl PluginInternal for PluginImpl {
     }
 
     fn midi_panic(&mut self) -> Result<()> {
-        // Release per-voice notes with their exact ids first.
-        for &(note_id, channel, pitch) in self.active_notes.iter() {
-            unsafe {
-                let mut event: Event = std::mem::zeroed();
-                event.busIndex = 0;
-                event.sampleOffset = 0;
-                event.flags = Event_::EventFlags_::kIsLive as u16;
-                event.r#type = kNoteOffEvent as u16;
-                event.__field0.noteOff.noteId = note_id;
-                event.__field0.noteOff.channel = channel;
-                event.__field0.noteOff.pitch = pitch;
-                self.input_events.add_raw_event(&event);
-            }
+        let notes_flushed = self.note_tracker.enqueue_panic_releases(&self.input_events);
+        let ccs_flushed = self.flush_pending_panic_ccs();
+        if notes_flushed && ccs_flushed {
+            Ok(())
+        } else {
+            Err(Error::MidiQueueFull)
         }
-        self.active_notes.clear();
-
-        // Ordinary MIDI events use noteId -1, so release every channel/pitch that is active.
-        for index in 0..self.ordinary_note_counts.len() {
-            if self.ordinary_note_counts[index] == 0 {
-                continue;
-            }
-            let channel = (index / 128) as i16;
-            let pitch = (index % 128) as i16;
-            unsafe {
-                let mut event: Event = std::mem::zeroed();
-                event.busIndex = 0;
-                event.sampleOffset = 0;
-                event.flags = Event_::EventFlags_::kIsLive as u16;
-                event.r#type = kNoteOffEvent as u16;
-                event.__field0.noteOff.noteId = -1;
-                event.__field0.noteOff.channel = channel;
-                event.__field0.noteOff.pitch = pitch;
-                self.input_events.add_raw_event(&event);
-            }
-            self.ordinary_note_counts[index] = 0;
-        }
-
-        // Also route the standard panic controllers through IMidiMapping for plugins that
-        // explicitly expose them as parameters. Never place legacy-MIDI-out events on input.
-        for channel in 0..MIDI_CHANNEL_COUNT {
-            let Some(channel) = MidiChannel::from_index(channel as u8) else {
-                continue;
-            };
-            for controller in [123u16, 120, 121] {
-                self.queue_mapped_midi_controller(channel, controller, 0.0, 0)?;
-            }
-        }
-        Ok(())
     }
 
     fn output_channel_count(&self) -> usize {
@@ -5911,6 +6323,7 @@ impl Drop for PluginImpl {
 /// (see [`advance_process_context`]) as invalid and ignores it. The `as u32` cast is needed
 /// because the `StatesAndFlags_` constants are generated as `i32` on some targets (Windows)
 /// and `u32` on others (macOS).
+#[cfg(test)]
 #[allow(clippy::unnecessary_cast)] // the `as u32` is needed where the constants are i32 (Windows)
 const PROCESS_CONTEXT_STATE: u32 = (ProcessContext_::StatesAndFlags_::kPlaying
     | ProcessContext_::StatesAndFlags_::kTempoValid
@@ -5921,6 +6334,7 @@ const PROCESS_CONTEXT_STATE: u32 = (ProcessContext_::StatesAndFlags_::kPlaying
 
 /// The `kPlaying` bit on its own, factored out of [`PROCESS_CONTEXT_STATE`] so the playing
 /// state can be toggled at runtime without disturbing the validity flags.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::unnecessary_cast)] // the `as u32` is needed where the constant is i32 (Windows)
 const PROCESS_CONTEXT_PLAYING: u32 = ProcessContext_::StatesAndFlags_::kPlaying as u32;
 
@@ -5946,41 +6360,234 @@ fn process_context_needs(requirements: Option<u32>, flag: u32) -> bool {
     }
 }
 
-/// Compute the validity flags for the fields the processor requested. Processors predating
-/// IProcessContextRequirements retain the host's complete legacy transport context.
+/// Populate a VST3 `ProcessContext` from a host-owned [`TransportState`](crate::transport::TransportState)
+/// and monotonic `continuous_samples`, honouring both explicit `TransportValidity` flags and any
+/// `IProcessContextRequirements` declared by the processor.
 #[allow(clippy::unnecessary_cast)]
-fn process_context_state(requirements: Option<u32>, playing: bool) -> u32 {
-    let Some(requirements) = requirements else {
-        return if playing {
-            PROCESS_CONTEXT_STATE | PROCESS_CONTEXT_PLAYING
-        } else {
-            PROCESS_CONTEXT_STATE & !PROCESS_CONTEXT_PLAYING
-        };
-    };
-
+fn apply_transport_state_to_context(
+    ctx: &mut ProcessContext,
+    transport: &crate::transport::TransportState,
+    requirements: Option<u32>,
+    continuous_samples: i64,
+) {
     use IProcessContextRequirements_::Flags_ as R;
     use ProcessContext_::StatesAndFlags_ as S;
-    let mappings = [
-        (R::kNeedSystemTime as u32, S::kSystemTimeValid as u32),
-        (
-            R::kNeedContinousTimeSamples as u32,
-            S::kContTimeValid as u32,
-        ),
-        (
-            R::kNeedProjectTimeMusic as u32,
-            S::kProjectTimeMusicValid as u32,
-        ),
-        (R::kNeedTempo as u32, S::kTempoValid as u32),
-        (R::kNeedTimeSignature as u32, S::kTimeSigValid as u32),
-    ];
-    let mut state = mappings
-        .iter()
-        .filter(|(required, _)| requirements & required != 0)
-        .fold(0, |state, (_, valid)| state | valid);
-    if playing {
+
+    let mut state: u32 = 0;
+    if transport.playing {
         state |= S::kPlaying as u32;
     }
-    state
+    if transport.recording {
+        state |= S::kRecording as u32;
+    }
+    if transport.cycle_active {
+        state |= S::kCycleActive as u32;
+    }
+
+    ctx.projectTimeSamples = transport.project_time_samples;
+
+    if transport.validity.continuous_time
+        && process_context_needs(requirements, R::kNeedContinousTimeSamples as u32)
+    {
+        ctx.continousTimeSamples = continuous_samples;
+        state |= S::kContTimeValid as u32;
+    } else {
+        ctx.continousTimeSamples = 0;
+    }
+
+    if let Some(qn) = transport.project_time_music {
+        if transport.validity.project_time_music
+            && process_context_needs(requirements, R::kNeedProjectTimeMusic as u32)
+        {
+            ctx.projectTimeMusic = qn;
+            state |= S::kProjectTimeMusicValid as u32;
+        } else {
+            ctx.projectTimeMusic = 0.0;
+        }
+    } else {
+        ctx.projectTimeMusic = 0.0;
+    }
+
+    if let Some(bar) = transport.bar_position_music {
+        if transport.validity.bar_position
+            && process_context_needs(requirements, R::kNeedBarPositionMusic as u32)
+        {
+            ctx.barPositionMusic = bar;
+            state |= S::kBarPositionValid as u32;
+        } else {
+            ctx.barPositionMusic = 0.0;
+        }
+    } else {
+        ctx.barPositionMusic = 0.0;
+    }
+
+    if let Some(cycle) = transport.cycle {
+        if transport.validity.cycle
+            && process_context_needs(requirements, R::kNeedCycleMusic as u32)
+        {
+            ctx.cycleStartMusic = cycle.start_music;
+            ctx.cycleEndMusic = cycle.end_music;
+            state |= S::kCycleValid as u32;
+        } else {
+            ctx.cycleStartMusic = 0.0;
+            ctx.cycleEndMusic = 0.0;
+        }
+    } else {
+        ctx.cycleStartMusic = 0.0;
+        ctx.cycleEndMusic = 0.0;
+    }
+
+    if let Some(tempo) = transport.tempo {
+        if transport.validity.tempo && process_context_needs(requirements, R::kNeedTempo as u32) {
+            ctx.tempo = tempo;
+            state |= S::kTempoValid as u32;
+        } else {
+            ctx.tempo = 0.0;
+        }
+    } else {
+        ctx.tempo = 0.0;
+    }
+
+    if let Some(ts) = transport.time_signature {
+        if transport.validity.time_signature
+            && process_context_needs(requirements, R::kNeedTimeSignature as u32)
+        {
+            ctx.timeSigNumerator = ts.numerator;
+            ctx.timeSigDenominator = ts.denominator;
+            state |= S::kTimeSigValid as u32;
+        } else {
+            ctx.timeSigNumerator = 0;
+            ctx.timeSigDenominator = 0;
+        }
+    } else {
+        ctx.timeSigNumerator = 0;
+        ctx.timeSigDenominator = 0;
+    }
+
+    if let Some(sys) = transport.system_time_ns {
+        if transport.validity.system_time
+            && process_context_needs(requirements, R::kNeedSystemTime as u32)
+        {
+            ctx.systemTime = sys;
+            state |= S::kSystemTimeValid as u32;
+        } else {
+            ctx.systemTime = 0;
+        }
+    } else if requirements.is_some()
+        && process_context_needs(requirements, R::kNeedSystemTime as u32)
+    {
+        state |= S::kSystemTimeValid as u32;
+    } else {
+        ctx.systemTime = 0;
+    }
+
+    if let Some(clock) = transport.samples_to_next_clock {
+        if transport.validity.clock
+            && process_context_needs(requirements, R::kNeedSamplesToNextClock as u32)
+        {
+            ctx.samplesToNextClock = clock;
+            state |= S::kClockValid as u32;
+        } else {
+            ctx.samplesToNextClock = 0;
+        }
+    } else {
+        ctx.samplesToNextClock = 0;
+    }
+
+    ctx.state = state;
+}
+
+/// Advance a [`TransportState`](crate::transport::TransportState) and monotonic `continuous_samples`
+/// by `frames` samples after a processed chunk/block.
+///
+/// - `continuous_samples` always advances monotonically (even when stopped, seeking, in preroll,
+///   or wrapping a loop).
+/// - When `playing` is true, advances `project_time_samples`, `project_time_music` (when a valid
+///   tempo is present), wraps into `cycle` when `cycle_active` crosses `cycle.end_music`, updates
+///   `bar_position_music` relative to the host's bar origin (preserving meter-change offsets and
+///   negative preroll), and advances `samples_to_next_clock`.
+fn advance_transport_state(
+    transport: &mut crate::transport::TransportState,
+    continuous_samples: &mut i64,
+    sample_rate: f64,
+    frames: i64,
+) {
+    let advance_frames = frames.max(0);
+    *continuous_samples = continuous_samples.saturating_add(advance_frames);
+
+    if let Some(sys) = transport.system_time_ns.as_mut() {
+        if sample_rate > 0.0 && advance_frames > 0 {
+            let delta_ns = (advance_frames as f64 / sample_rate * 1_000_000_000.0).round() as i64;
+            *sys = sys.saturating_add(delta_ns);
+        }
+    }
+
+    if !transport.playing || advance_frames == 0 {
+        return;
+    }
+
+    let next_samples = transport
+        .project_time_samples
+        .saturating_add(advance_frames);
+    transport.project_time_samples = next_samples;
+
+    if let (Some(prev_qn), Some(tempo)) = (transport.project_time_music, transport.tempo) {
+        if sample_rate > 0.0 && tempo > 0.0 {
+            let delta_qn = advance_frames as f64 / sample_rate * (tempo / 60.0);
+            let mut next_qn = prev_qn + delta_qn;
+
+            if transport.cycle_active {
+                if let Some(cycle) = transport.cycle {
+                    if cycle.end_music > cycle.start_music
+                        && prev_qn < cycle.end_music
+                        && next_qn >= cycle.end_music
+                    {
+                        let loop_len = cycle.end_music - cycle.start_music;
+                        let wrapped_qn =
+                            cycle.start_music + (next_qn - cycle.start_music).rem_euclid(loop_len);
+                        let wrap_delta_qn = wrapped_qn - next_qn;
+                        let wrap_delta_samples =
+                            (wrap_delta_qn * 60.0 / tempo * sample_rate).round() as i64;
+                        transport.project_time_samples =
+                            next_samples.saturating_add(wrap_delta_samples);
+                        next_qn = wrapped_qn;
+                    }
+                }
+            }
+
+            transport.project_time_music = Some(next_qn);
+
+            if let (Some(prev_bar), Some(ts)) =
+                (transport.bar_position_music, transport.time_signature)
+            {
+                if ts.is_valid() {
+                    let qpb = ts.quarter_notes_per_bar();
+                    let bars_crossed = ((next_qn - prev_bar) / qpb).floor();
+                    transport.bar_position_music = Some(prev_bar + bars_crossed * qpb);
+                }
+            }
+
+            if let Some(clock) = transport.samples_to_next_clock.as_mut() {
+                let spc = sample_rate * 60.0 / (tempo * 24.0);
+                if spc.is_finite() && spc > 0.0 {
+                    *clock = (f64::from(*clock) - advance_frames as f64)
+                        .rem_euclid(spc)
+                        .round() as i32;
+                }
+            }
+        }
+    }
+}
+
+/// Compute the validity flags for the fields the processor requested. Processors predating
+/// IProcessContextRequirements retain the host's complete legacy transport context.
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::unnecessary_cast)]
+fn process_context_state(requirements: Option<u32>, playing: bool) -> u32 {
+    let mut ctx: ProcessContext = unsafe { std::mem::zeroed() };
+    let state = crate::transport::TransportState::default().with_playing(playing);
+    apply_transport_state_to_context(&mut ctx, &state, requirements, 0);
+    ctx.state
 }
 
 fn current_system_time_nanos() -> i64 {
@@ -5993,6 +6600,7 @@ fn current_system_time_nanos() -> i64 {
 /// Advance the transport in a `ProcessContext` by `frames` samples after a processed block.
 /// Keeps `continousTimeSamples`/`projectTimeSamples` (and the musical playhead derived from
 /// the current tempo) moving so tempo-synced plugins don't see a frozen time-0.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::unnecessary_cast)]
 fn advance_process_context(
     ctx: &mut ProcessContext,
@@ -6009,7 +6617,7 @@ fn advance_process_context(
         }
     }
     if process_context_needs(requirements, R::kNeedContinousTimeSamples as u32) {
-        ctx.continousTimeSamples = ctx.continousTimeSamples.wrapping_add(frames);
+        ctx.continousTimeSamples = ctx.continousTimeSamples.saturating_add(frames.max(0));
     }
 }
 
@@ -7678,5 +8286,903 @@ mod bus_activation_tests {
     #[test]
     fn a_main_bus_after_an_aux_bus_is_still_forced() {
         assert_eq!(activation(&[(AUX, 0), (MAIN, 0)]), [false, true]);
+    }
+}
+
+#[cfg(test)]
+mod transport_midi_fixture_tests {
+    use super::*;
+    use crate::midi::PluginEventData;
+    use crate::plugin::Plugin;
+    use crate::transport::{TimeSignature, TransportCycle, TransportState, TransportValidity};
+    use std::path::{Path, PathBuf};
+    use vst3::{Class, ComRef};
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct RecordedNoteEvent {
+        is_note_on: bool,
+        channel: i16,
+        pitch: i16,
+        velocity: f32,
+        tuning: f32,
+        note_id: i32,
+        sample_offset: i32,
+    }
+
+    #[derive(Default)]
+    struct RecorderState {
+        contexts: Vec<ProcessContext>,
+        events_per_block: Vec<Vec<RecordedNoteEvent>>,
+        set_active_calls: Vec<bool>,
+        set_processing_calls: Vec<bool>,
+    }
+
+    struct RecordingPlugin {
+        recorder: Arc<Mutex<RecorderState>>,
+        requirements: u32,
+    }
+
+    impl Class for RecordingPlugin {
+        type Interfaces = (IComponent, IAudioProcessor, IProcessContextRequirements);
+    }
+
+    impl IPluginBaseTrait for RecordingPlugin {
+        unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+            kResultOk
+        }
+        unsafe fn terminate(&self) -> tresult {
+            kResultOk
+        }
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    impl IComponentTrait for RecordingPlugin {
+        unsafe fn getControllerClassId(&self, _class_id: *mut TUID) -> tresult {
+            kResultFalse
+        }
+        unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
+            kResultOk
+        }
+        unsafe fn getBusCount(&self, media_type: MediaType, dir: BusDirection) -> int32 {
+            match (media_type as u32, dir as u32) {
+                (t, d) if t == kAudio as u32 && d == kOutput as u32 => 1,
+                (t, d) if t == kEvent as u32 && d == kInput as u32 => 1,
+                _ => 0,
+            }
+        }
+        unsafe fn getBusInfo(
+            &self,
+            media_type: MediaType,
+            dir: BusDirection,
+            index: int32,
+            bus: *mut BusInfo,
+        ) -> tresult {
+            if bus.is_null() || index != 0 {
+                return kInvalidArgument;
+            }
+            let info = &mut *bus;
+            info.mediaType = media_type;
+            info.direction = dir;
+            info.busType = BusTypes_::kMain as BusType;
+            info.flags = BusInfo_::BusFlags_::kDefaultActive as u32;
+            info.channelCount =
+                if media_type == kAudio as MediaType && dir == kOutput as BusDirection {
+                    2
+                } else {
+                    16
+                };
+            kResultOk
+        }
+        unsafe fn getRoutingInfo(
+            &self,
+            _in_info: *mut RoutingInfo,
+            _out_info: *mut RoutingInfo,
+        ) -> tresult {
+            kNotImplemented
+        }
+        unsafe fn activateBus(
+            &self,
+            _media_type: MediaType,
+            _dir: BusDirection,
+            _index: int32,
+            _state: TBool,
+        ) -> tresult {
+            kResultOk
+        }
+        unsafe fn setActive(&self, state: TBool) -> tresult {
+            self.recorder
+                .lock()
+                .unwrap()
+                .set_active_calls
+                .push(state != 0);
+            kResultOk
+        }
+        unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+            kResultOk
+        }
+        unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+            kResultOk
+        }
+    }
+
+    impl IAudioProcessorTrait for RecordingPlugin {
+        unsafe fn setBusArrangements(
+            &self,
+            _inputs: *mut SpeakerArrangement,
+            _num_ins: int32,
+            _outputs: *mut SpeakerArrangement,
+            _num_outs: int32,
+        ) -> tresult {
+            kResultOk
+        }
+        unsafe fn getBusArrangement(
+            &self,
+            dir: BusDirection,
+            index: int32,
+            arr: *mut SpeakerArrangement,
+        ) -> tresult {
+            if !arr.is_null() && dir == kOutput as BusDirection && index == 0 {
+                *arr = 0b11; // stereo
+                kResultOk
+            } else {
+                kResultFalse
+            }
+        }
+        unsafe fn canProcessSampleSize(&self, symbolic_sample_size: int32) -> tresult {
+            if symbolic_sample_size == SymbolicSampleSizes_::kSample32 as int32 {
+                kResultTrue
+            } else {
+                kResultFalse
+            }
+        }
+        unsafe fn getLatencySamples(&self) -> uint32 {
+            0
+        }
+        unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+            kResultOk
+        }
+        unsafe fn setProcessing(&self, state: TBool) -> tresult {
+            self.recorder
+                .lock()
+                .unwrap()
+                .set_processing_calls
+                .push(state != 0);
+            kResultOk
+        }
+        unsafe fn process(&self, data: *mut ProcessData) -> tresult {
+            let data = &*data;
+            let mut rec = self.recorder.lock().unwrap();
+            if !data.processContext.is_null() {
+                rec.contexts.push(*data.processContext);
+            }
+            let mut block_events = Vec::new();
+            if let Some(list) = ComRef::from_raw(data.inputEvents) {
+                let count = list.getEventCount();
+                for i in 0..count {
+                    let mut ev: Event = std::mem::zeroed();
+                    if list.getEvent(i, &mut ev) == kResultOk {
+                        if ev.r#type == kNoteOnEvent as u16 {
+                            let n = ev.__field0.noteOn;
+                            block_events.push(RecordedNoteEvent {
+                                is_note_on: true,
+                                channel: n.channel,
+                                pitch: n.pitch,
+                                velocity: n.velocity,
+                                tuning: n.tuning,
+                                note_id: n.noteId,
+                                sample_offset: ev.sampleOffset,
+                            });
+                        } else if ev.r#type == kNoteOffEvent as u16 {
+                            let n = ev.__field0.noteOff;
+                            block_events.push(RecordedNoteEvent {
+                                is_note_on: false,
+                                channel: n.channel,
+                                pitch: n.pitch,
+                                velocity: n.velocity,
+                                tuning: n.tuning,
+                                note_id: n.noteId,
+                                sample_offset: ev.sampleOffset,
+                            });
+                        }
+                    }
+                }
+            }
+            rec.events_per_block.push(block_events);
+            kResultOk
+        }
+        unsafe fn getTailSamples(&self) -> uint32 {
+            0
+        }
+    }
+
+    impl IProcessContextRequirementsTrait for RecordingPlugin {
+        unsafe fn getProcessContextRequirements(&self) -> uint32 {
+            self.requirements
+        }
+    }
+
+    struct StubModule(PathBuf);
+    impl VstModule for StubModule {
+        fn get_factory(&self) -> Result<*mut IPluginFactory> {
+            Err(Error::Other("stub module".into()))
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    fn build_recording_plugin(
+        sample_rate: f64,
+        block_size: usize,
+        requirements: u32,
+    ) -> (Plugin, Arc<Mutex<RecorderState>>) {
+        let recorder = Arc::new(Mutex::new(RecorderState::default()));
+        let com_obj = ComWrapper::new(RecordingPlugin {
+            recorder: Arc::clone(&recorder),
+            requirements,
+        });
+        let component = com_obj.to_com_ptr::<IComponent>().expect("IComponent");
+        let processor = com_obj
+            .to_com_ptr::<IAudioProcessor>()
+            .expect("IAudioProcessor");
+        let host_app = create_host_application();
+        let deferred_controller_sync = Arc::new(ArrayQueue::new(MAX_DEFERRED_CONTROLLER_SYNC));
+        let info = PluginInfo {
+            path: PathBuf::from("/fake/recording.vst3"),
+            name: "RecordingFixture".into(),
+            vendor: "Test".into(),
+            version: "1.0".into(),
+            category: "Instrument".into(),
+            uid: "0123456789ABCDEF0123456789ABCDEF".into(),
+            audio_inputs: 0,
+            audio_outputs: 1,
+            has_midi_input: true,
+            has_midi_output: false,
+            has_gui: false,
+        };
+        let control = Arc::new(ControlShared {
+            controller: Mutex::new(None),
+            deferred: Arc::clone(&deferred_controller_sync),
+            data_exchange: host_app.data_exchange(),
+            dirty: Arc::new(AtomicBool::new(false)),
+            notifications: Arc::new(Mutex::new(Vec::new())),
+            spare: Mutex::new(Vec::with_capacity(MAX_HOST_NOTIFICATIONS)),
+            units_stale: AtomicBool::new(false),
+            component: Mutex::new(Some(component.clone())),
+            restart: Arc::new(AtomicI32::new(0)),
+            lifecycle: AtomicI32::new(0),
+            stale: AtomicU8::new(0),
+            generation: AtomicU64::new(0),
+            control_thread: thread::current().id(),
+            editor: EditorShared::unattached(),
+            class_uid: info.uid.clone(),
+            single_component: true,
+        });
+        let internal = PluginImpl {
+            component,
+            processor,
+            controller: None,
+            single_component: true,
+            info: info.clone(),
+            compatibility: Vec::new(),
+            transport: TransportState::default(),
+            continuous_samples: 0,
+            latency: 0,
+            tail: 0,
+            is_active: false,
+            is_processing: false,
+            sample_rate,
+            block_size,
+            applied_setup: None,
+            process_mode: crate::plugin::ProcessMode::Realtime,
+            process_context_requirements: normalize_process_context_requirements(requirements),
+            prefetchable_support: None,
+            sample_size: ProcessingSampleSize::F32,
+            bus_activation: BusActivationState {
+                audio_inputs: Vec::new(),
+                audio_outputs: vec![true],
+                event_inputs: vec![true],
+                event_outputs: Vec::new(),
+            },
+            note_tracker: NoteReleaseTracker::new(),
+            midi_mapping_cache: MidiMappingCache::default(),
+            program_change_cache: Vec::new(),
+            live_controllers: ArrayQueue::new(16),
+            cache_generations: CacheGenerations::default(),
+            defer_cache_rebuilds: false,
+            unit_cache: Mutex::new(None),
+            process_data: None,
+            component_handler: None,
+            connection: None,
+            pending_param_changes: Vec::with_capacity(MAX_PENDING_PARAM_CHANGES),
+            dropped_param_changes: 0,
+            gui_param_changes_for_host: Arc::new(Mutex::new(Vec::new())),
+            heard_edits: Vec::new(),
+            output_param_feedback: Arc::new(ArrayQueue::new(16)),
+            output_param_changes: ComWrapper::new(ParameterChanges::default()),
+            deferred_controller_sync,
+            control,
+            input_events: create_event_list(),
+            output_events: create_event_list(),
+            chunk_events: Vec::with_capacity(MAX_QUEUED_EVENTS),
+            output_events_owned: Arc::new(ArrayQueue::new(16)),
+            #[cfg(target_os = "linux")]
+            run_loop: Arc::new(Mutex::new(RunLoopRegistry::default())),
+            _module: Box::new(StubModule(PathBuf::from("/fake/recording.vst3"))),
+            _host_app: host_app,
+            control_thread: thread::current().id(),
+        };
+        let plugin = Plugin {
+            info,
+            compatibility: Vec::new(),
+            is_processing: false,
+            sample_rate,
+            block_size,
+            audio_levels: Arc::new(Mutex::new(crate::audio::AudioLevels::new(2))),
+            parameter_change_callback: None,
+            audio_callback: None,
+            internal: Some(Box::new(internal)),
+        };
+        (plugin, recorder)
+    }
+
+    #[test]
+    #[allow(clippy::unnecessary_cast)]
+    fn host_owned_process_context_chunk_splits_preroll_loop_wrap_and_monotonic_cont_time() {
+        use ProcessContext_::StatesAndFlags_ as S;
+        // 48 kHz, max block 512, 120 BPM => 24_000 samples per quarter note.
+        let (mut plugin, recorder) = build_recording_plugin(48_000.0, 512, 0);
+        plugin.start_processing().unwrap();
+
+        // 1) Preroll with 7/32 time signature, recording + cycle active, bar position supplied.
+        let state = TransportState::new()
+            .with_playing(true)
+            .with_recording(true)
+            .with_cycle_active(true)
+            .with_project_time_samples(-512)
+            .with_project_time_music(Some(-512.0 / 24_000.0))
+            .with_bar_position_music(Some(-0.875))
+            .with_cycle(Some(TransportCycle::new(4.0, 8.0).unwrap()))
+            .with_tempo(Some(120.0))
+            .with_time_signature(Some(TimeSignature::new(7, 32).unwrap()));
+        plugin.set_transport_state(state).unwrap();
+
+        // Process a 1024-sample block (splits into two 512-sample chunks!).
+        let mut big = AudioBuffers::new(0, 2, 1024, 48_000.0);
+        plugin.process_audio(&mut big).unwrap();
+
+        {
+            let rec = recorder.lock().unwrap();
+            assert_eq!(rec.contexts.len(), 2, "1024 frames split into 2x512 chunks");
+            let c0 = rec.contexts[0];
+            assert_eq!(c0.projectTimeSamples, -512);
+            assert_eq!(c0.continousTimeSamples, 0);
+            assert_eq!((c0.timeSigNumerator, c0.timeSigDenominator), (7, 32));
+            assert!((c0.barPositionMusic - (-0.875)).abs() < 1e-12);
+            assert_eq!((c0.cycleStartMusic, c0.cycleEndMusic), (4.0, 8.0));
+            assert_ne!(c0.state & S::kPlaying as u32, 0);
+            assert_ne!(c0.state & S::kRecording as u32, 0);
+            assert_ne!(c0.state & S::kCycleActive as u32, 0);
+            assert_ne!(c0.state & S::kBarPositionValid as u32, 0);
+            assert_ne!(c0.state & S::kCycleValid as u32, 0);
+            assert_ne!(c0.state & S::kTempoValid as u32, 0);
+            assert_ne!(c0.state & S::kTimeSigValid as u32, 0);
+            assert_ne!(c0.state & S::kContTimeValid as u32, 0);
+            assert_ne!(c0.state & S::kProjectTimeMusicValid as u32, 0);
+
+            let c1 = rec.contexts[1];
+            assert_eq!(c1.projectTimeSamples, 0);
+            assert_eq!(c1.continousTimeSamples, 512);
+            assert!(c1.projectTimeMusic.abs() < 1e-12);
+            assert!(
+                c1.barPositionMusic.abs() < 1e-12,
+                "crossing 0.0 from preroll advances bar start to 0.0, got {}",
+                c1.barPositionMusic
+            );
+        }
+
+        // 2) Loop wrap across [4.0, 8.0) in 4/4: start at 7.99 qn, advance 0.02133.. qn (512 samples).
+        let loop_state = TransportState::new()
+            .with_playing(true)
+            .with_cycle_active(true)
+            .with_project_time_samples(191_760)
+            .with_project_time_music(Some(7.99))
+            .with_bar_position_music(Some(4.0))
+            .with_cycle(Some(TransportCycle::new(4.0, 8.0).unwrap()))
+            .with_tempo(Some(120.0))
+            .with_time_signature(Some(TimeSignature::new(4, 4).unwrap()));
+        plugin.set_transport_state(loop_state).unwrap();
+        let mut small = AudioBuffers::new(0, 2, 512, 48_000.0);
+        plugin.process_audio(&mut small).unwrap();
+        // Next block starts wrapped into [4.0, 8.0), while continuous time kept increasing!
+        plugin.process_audio(&mut small).unwrap();
+
+        {
+            let rec = recorder.lock().unwrap();
+            let pre_wrap = rec.contexts[2];
+            let post_wrap = rec.contexts[3];
+            assert_eq!(pre_wrap.continousTimeSamples, 1024);
+            assert_eq!(post_wrap.continousTimeSamples, 1536);
+            assert!(
+                post_wrap.projectTimeMusic >= 4.0 && post_wrap.projectTimeMusic < 4.05,
+                "projectTimeMusic must wrap into [4.0, 8.0), got {}",
+                post_wrap.projectTimeMusic
+            );
+            assert!(
+                post_wrap.projectTimeSamples < pre_wrap.projectTimeSamples,
+                "projectTimeSamples wraps back with loop while continuous time increases"
+            );
+            assert_eq!(post_wrap.barPositionMusic, 4.0);
+        }
+
+        // 3) Reverse seek + stop + explicit validity suppression: continuous time still increases!
+        let suppressed = TransportState::new()
+            .with_playing(false)
+            .with_project_time_samples(100)
+            .with_project_time_music(Some(1.0))
+            .with_bar_position_music(Some(0.0))
+            .with_cycle(Some(TransportCycle::new(0.0, 4.0).unwrap()))
+            .with_validity(TransportValidity {
+                bar_position: false,
+                cycle: false,
+                ..TransportValidity::default()
+            });
+        plugin.set_transport_state(suppressed).unwrap();
+        plugin.process_audio(&mut small).unwrap();
+        plugin.process_audio(&mut small).unwrap();
+
+        {
+            let rec = recorder.lock().unwrap();
+            let stopped0 = rec.contexts[4];
+            let stopped1 = rec.contexts[5];
+            assert_eq!(stopped0.state & S::kPlaying as u32, 0);
+            assert_eq!(stopped0.state & S::kBarPositionValid as u32, 0);
+            assert_eq!(stopped0.state & S::kCycleValid as u32, 0);
+            assert_eq!(stopped0.projectTimeSamples, 100);
+            assert_eq!(stopped1.projectTimeSamples, 100);
+            assert_eq!(stopped0.continousTimeSamples, 2048);
+            assert_eq!(stopped1.continousTimeSamples, 2560);
+        }
+        assert_eq!(plugin.continuous_time_samples().unwrap(), 3072);
+    }
+
+    #[test]
+    #[allow(clippy::unnecessary_cast)]
+    fn tempo_change_and_unknown_tempo_keep_musical_position_consistent() {
+        use ProcessContext_::StatesAndFlags_ as S;
+        let (mut plugin, recorder) = build_recording_plugin(48_000.0, 480, 0);
+        plugin.start_processing().unwrap();
+
+        // Start at 3/4 bar origin 16.0 (e.g., meter change at bar 5) at 120 BPM.
+        let state = TransportState::new()
+            .with_playing(true)
+            .with_project_time_samples(0)
+            .with_project_time_music(Some(18.99))
+            .with_bar_position_music(Some(16.0))
+            .with_tempo(Some(120.0))
+            .with_time_signature(Some(TimeSignature::new(3, 4).unwrap()));
+        plugin.set_transport_state(state).unwrap();
+
+        // 480 samples at 48kHz @ 120 BPM = 0.02 quarter notes -> crosses 19.0!
+        let mut buf = AudioBuffers::new(0, 2, 480, 48_000.0);
+        plugin.process_audio(&mut buf).unwrap();
+        // Switch tempo to 60 BPM (0.01 qn per 480 samples).
+        plugin.set_tempo(60.0).unwrap();
+        plugin.process_audio(&mut buf).unwrap();
+        // Switch to host-owned unknown tempo (tempo: None) — musical time must not fabricate progress.
+        let mut no_tempo = plugin.transport_state().unwrap();
+        no_tempo.tempo = None;
+        plugin.set_transport_state(no_tempo).unwrap();
+        plugin.process_audio(&mut buf).unwrap();
+        plugin.process_audio(&mut buf).unwrap();
+
+        let rec = recorder.lock().unwrap();
+        assert_eq!(rec.contexts[0].barPositionMusic, 16.0);
+        assert_eq!(
+            rec.contexts[1].barPositionMusic, 19.0,
+            "3/4 meter-change origin 16.0 advances to 19.0, not 18.0"
+        );
+        assert!((rec.contexts[1].projectTimeMusic - 19.01).abs() < 1e-9);
+        assert!((rec.contexts[2].projectTimeMusic - 19.02).abs() < 1e-9);
+        assert_eq!(rec.contexts[2].state & S::kTempoValid as u32, 0);
+        assert!(
+            (rec.contexts[3].projectTimeMusic - rec.contexts[2].projectTimeMusic).abs() < 1e-12,
+            "without valid tempo, musical time must stay consistent rather than using a stale tempo"
+        );
+    }
+
+    #[test]
+    fn tuned_note_on_extremes_overlapping_voices_and_exact_release_obligations() {
+        let (mut plugin, recorder) = build_recording_plugin(48_000.0, 512, 0);
+        plugin.start_processing().unwrap();
+
+        // Overlapping ordinary tuned notes on the same key + extremes.
+        plugin
+            .send_midi_note_tuned_at(60, 100, MidiChannel::Ch1, 37.5, 10)
+            .unwrap();
+        plugin
+            .send_midi_note_tuned_at(60, 90, MidiChannel::Ch1, -12.25, 20)
+            .unwrap();
+        plugin
+            .send_midi_note_tuned_at(
+                61,
+                80,
+                MidiChannel::Ch1,
+                crate::midi::MAX_NOTE_TUNING_CENTS,
+                30,
+            )
+            .unwrap();
+        plugin
+            .send_midi_note_tuned_at(
+                62,
+                80,
+                MidiChannel::Ch1,
+                -crate::midi::MAX_NOTE_TUNING_CENTS,
+                40,
+            )
+            .unwrap();
+        // Overlapping per-voice NoteId tuned notes on the same key (Ch2, pitch 64).
+        let id1 = plugin
+            .note_on_tuned_at(MidiChannel::Ch2, 64, 110, 50.0, 4)
+            .unwrap();
+        let id2 = plugin
+            .note_on_tuned_at(MidiChannel::Ch2, 64, 80, -25.0, 8)
+            .unwrap();
+        assert_ne!(id1, id2);
+
+        let mut buf = AudioBuffers::new(0, 2, 512, 48_000.0);
+        plugin.process_audio(&mut buf).unwrap();
+
+        // Release id1 via note_off and one of the two overlapping ordinary pitch-60 notes via normal NoteOff.
+        plugin.note_off_at(id1, 16).unwrap();
+        plugin.send_midi_note_off(60, MidiChannel::Ch1).unwrap();
+        plugin.process_audio(&mut buf).unwrap();
+
+        // Panic must release id2 (with its exact -25.0 tuning!), the remaining ordinary pitch-60 note,
+        // and the extreme notes 61 and 62 — without re-releasing id1 or double-releasing 60.
+        plugin.midi_panic().unwrap();
+        plugin.process_audio(&mut buf).unwrap();
+
+        let rec = recorder.lock().unwrap();
+        // Block 0: all 6 NoteOns with exact tuning, pitch, channel, noteId, offset.
+        let b0 = &rec.events_per_block[0];
+        assert_eq!(b0.len(), 6);
+        assert!(
+            b0[0].is_note_on
+                && b0[0].pitch == 60
+                && b0[0].tuning == 37.5
+                && b0[0].note_id == -1
+                && b0[0].sample_offset == 10
+        );
+        assert!(
+            b0[1].is_note_on
+                && b0[1].pitch == 60
+                && b0[1].tuning == -12.25
+                && b0[1].note_id == -1
+                && b0[1].sample_offset == 20
+        );
+        assert!(b0[2].is_note_on && b0[2].pitch == 61 && b0[2].tuning == 12_000.0);
+        assert!(b0[3].is_note_on && b0[3].pitch == 62 && b0[3].tuning == -12_000.0);
+        assert!(
+            b0[4].is_note_on
+                && b0[4].channel == 1
+                && b0[4].pitch == 64
+                && b0[4].tuning == 50.0
+                && b0[4].note_id == id1.raw()
+        );
+        assert!(
+            b0[5].is_note_on
+                && b0[5].channel == 1
+                && b0[5].pitch == 64
+                && b0[5].tuning == -25.0
+                && b0[5].note_id == id2.raw()
+        );
+
+        // Block 1: exact release for id1 (preserving +50.0 tuning) and 1 ordinary release for pitch 60.
+        let b1 = &rec.events_per_block[1];
+        assert_eq!(b1.len(), 2);
+        assert!(
+            !b1[0].is_note_on
+                && b1[0].note_id == id1.raw()
+                && b1[0].channel == 1
+                && b1[0].pitch == 64
+                && b1[0].tuning == 50.0
+                && b1[0].sample_offset == 16
+        );
+        assert!(
+            !b1[1].is_note_on && b1[1].note_id == -1 && b1[1].channel == 0 && b1[1].pitch == 60
+        );
+
+        // Block 2: panic releases id2 (with -25.0 tuning), 1 remaining pitch-60, 1 pitch-61, 1 pitch-62.
+        let b2 = &rec.events_per_block[2];
+        assert_eq!(b2.len(), 4);
+        assert!(
+            !b2[0].is_note_on
+                && b2[0].note_id == id2.raw()
+                && b2[0].channel == 1
+                && b2[0].pitch == 64
+                && b2[0].tuning == -25.0
+        );
+        let ordinary_pitches: Vec<i16> = b2[1..]
+            .iter()
+            .map(|e| {
+                assert!(!e.is_note_on && e.note_id == -1 && e.channel == 0);
+                e.pitch
+            })
+            .collect();
+        assert_eq!(ordinary_pitches, vec![60, 61, 62]);
+    }
+
+    #[test]
+    fn tracker_rejects_saturation_before_mutation_and_preserves_fifo_panic_order() {
+        let events = HostEventList::new();
+        let mut tracker = NoteReleaseTracker::with_limits(2, 4);
+
+        // 2 NoteId voices + 2 duplicate ordinary voices fills total_obligations to 4.
+        let id1 = tracker
+            .note_on_tuned(&events, MidiChannel::Ch1, 60, 100, 15.0, 0)
+            .unwrap();
+        let id2 = tracker
+            .note_on_tuned(&events, MidiChannel::Ch1, 60, 100, -15.0, 0)
+            .unwrap();
+        let next_before_reject = tracker.next_note_id;
+        // 3rd NoteId exceeds max_tracked_notes (2): rejected cleanly before mutating next_note_id.
+        assert!(matches!(
+            tracker.note_on_tuned(&events, MidiChannel::Ch1, 62, 100, 0.0, 0),
+            Err(Error::MidiQueueFull)
+        ));
+        assert_eq!(tracker.next_note_id, next_before_reject);
+        assert_eq!(tracker.active_notes.len(), 2);
+
+        // 2 ordinary duplicate notes fill remaining 2 slots of max_release_obligations (4).
+        tracker
+            .send_ordinary_note_on(&events, MidiChannel::Ch2, 67, 100, 0.0, 0)
+            .unwrap();
+        tracker
+            .send_ordinary_note_on(&events, MidiChannel::Ch2, 67, 100, 0.0, 0)
+            .unwrap();
+        // 5th total note rejected cleanly before mutation.
+        assert!(matches!(
+            tracker.send_ordinary_note_on(&events, MidiChannel::Ch2, 67, 100, 0.0, 0),
+            Err(Error::MidiQueueFull)
+        ));
+        assert_eq!(tracker.ordinary_active_total, 2);
+
+        // Now saturate HostEventList to MAX_QUEUED_EVENTS (4096).
+        let mut filler = 4usize;
+        while filler < MAX_QUEUED_EVENTS {
+            assert!(events.add_event(PluginEvent {
+                bus_index: 0,
+                sample_offset: 0,
+                ppq_position: 0.0,
+                flags: 0,
+                data: PluginEventData::PolyPressure {
+                    channel: 0,
+                    pitch: 60,
+                    pressure: 0.5,
+                    note_id: -1,
+                },
+            }));
+            filler += 1;
+        }
+        // Release id1 while queue is full -> deferred into pending_releases without dropping.
+        tracker.note_off(&events, id1, 0).unwrap();
+        assert_eq!(tracker.pending_release_count(), 1);
+        assert_eq!(tracker.active_notes.len(), 1);
+
+        // Trigger panic while queue is full -> captures id2 and both duplicate pitch-67 voices in FIFO order.
+        assert!(!tracker.enqueue_panic_releases(&events));
+        assert_eq!(tracker.pending_release_count(), 4);
+        assert_eq!(tracker.active_notes.len(), 0);
+        assert_eq!(tracker.ordinary_active_total, 0);
+
+        // Retrying panic while still full is idempotent (no duplicate releases queued).
+        assert!(!tracker.enqueue_panic_releases(&events));
+        assert_eq!(tracker.pending_release_count(), 4);
+
+        // Starting a new note while deferred releases are pending is rejected cleanly.
+        assert!(matches!(
+            tracker.send_ordinary_note_on(&events, MidiChannel::Ch1, 72, 100, 0.0, 0),
+            Err(Error::MidiQueueFull)
+        ));
+
+        // Drain the saturated event list (simulating a processed block) and flush.
+        events.clear();
+        assert!(tracker.flush_releases(&events));
+        assert_eq!(tracker.pending_release_count(), 0);
+
+        let mut drained = Vec::new();
+        events.drain_each(|ev| drained.push(ev));
+        assert_eq!(drained.len(), 4);
+        // Exact FIFO order: id1 (from note_off), id2 (from panic), then 2x ordinary (Ch2, 67).
+        assert!(matches!(
+            drained[0].data,
+            PluginEventData::NoteOff { note_id, pitch: 60, tuning, .. }
+                if note_id == id1.raw() && tuning == 15.0
+        ));
+        assert!(matches!(
+            drained[1].data,
+            PluginEventData::NoteOff { note_id, pitch: 60, tuning, .. }
+                if note_id == id2.raw() && tuning == -15.0
+        ));
+        assert!(matches!(
+            drained[2].data,
+            PluginEventData::NoteOff {
+                note_id: -1,
+                channel: 1,
+                pitch: 67,
+                ..
+            }
+        ));
+        assert!(matches!(
+            drained[3].data,
+            PluginEventData::NoteOff {
+                note_id: -1,
+                channel: 1,
+                pitch: 67,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn full_queue_panic_drains_automatically_across_blocks_and_reset_avoids_set_active() {
+        let (mut plugin, recorder) = build_recording_plugin(48_000.0, 512, 0);
+        plugin.start_processing().unwrap();
+
+        // Start overlapping ordinary voices + a tuned NoteId voice.
+        plugin.send_midi_note(60, 100, MidiChannel::Ch1).unwrap();
+        plugin.send_midi_note(60, 100, MidiChannel::Ch1).unwrap();
+        let id = plugin
+            .note_on_tuned(MidiChannel::Ch1, 64, 100, 22.5)
+            .unwrap();
+
+        // Saturate the remaining input event list slots with PolyAftertouch.
+        for _ in 3..MAX_QUEUED_EVENTS {
+            plugin
+                .send_midi_event(MidiEvent::PolyAftertouch {
+                    channel: MidiChannel::Ch1,
+                    note: 60,
+                    pressure: 64,
+                })
+                .unwrap();
+        }
+        // Further note-on fails cleanly with MidiQueueFull.
+        assert!(matches!(
+            plugin.send_midi_note(72, 100, MidiChannel::Ch1),
+            Err(Error::MidiQueueFull)
+        ));
+        // Panic while saturated defers all 3 releases and reports MidiQueueFull.
+        assert!(matches!(plugin.midi_panic(), Err(Error::MidiQueueFull)));
+        assert_eq!(plugin.pending_note_releases(), 3);
+        // Retry while still saturated does not duplicate releases.
+        assert!(matches!(plugin.midi_panic(), Err(Error::MidiQueueFull)));
+        assert_eq!(plugin.pending_note_releases(), 3);
+
+        // Processing block 1 drains the 4096 events and automatically flushes the 3 deferred releases.
+        let mut buf = AudioBuffers::new(0, 2, 512, 48_000.0);
+        plugin.process_audio(&mut buf).unwrap();
+        assert_eq!(plugin.pending_note_releases(), 0);
+        // Panic retry now succeeds immediately.
+        plugin.midi_panic().unwrap();
+        // Block 2 delivers the 3 deferred releases in FIFO order (id first, then 2x pitch 60).
+        plugin.process_audio(&mut buf).unwrap();
+
+        {
+            let rec = recorder.lock().unwrap();
+            let b1 = &rec.events_per_block[1];
+            assert_eq!(b1.len(), 3);
+            assert!(
+                !b1[0].is_note_on
+                    && b1[0].note_id == id.raw()
+                    && b1[0].pitch == 64
+                    && b1[0].tuning == 22.5
+            );
+            assert!(!b1[1].is_note_on && b1[1].note_id == -1 && b1[1].pitch == 60);
+            assert!(!b1[2].is_note_on && b1[2].note_id == -1 && b1[2].pitch == 60);
+        }
+
+        // Now test reset_processing(): calls setProcessing(0) -> setProcessing(1) WITHOUT setActive,
+        // and clears active notes & stale queued events.
+        let active_calls_before = recorder.lock().unwrap().set_active_calls.len();
+        plugin.send_midi_note(65, 100, MidiChannel::Ch1).unwrap();
+        plugin.reset_processing().unwrap();
+        assert!(plugin.is_processing());
+        {
+            let rec = recorder.lock().unwrap();
+            assert_eq!(
+                rec.set_active_calls.len(),
+                active_calls_before,
+                "reset_processing must not invoke control-thread-only IComponent::setActive"
+            );
+            let len = rec.set_processing_calls.len();
+            assert!(len >= 3);
+            assert!(!rec.set_processing_calls[len - 2]);
+            assert!(rec.set_processing_calls[len - 1]);
+        }
+        // Processing a block after reset sees no stale note-on, and panic emits 0 note-offs.
+        plugin.process_audio(&mut buf).unwrap();
+        plugin.midi_panic().unwrap();
+        plugin.process_audio(&mut buf).unwrap();
+        {
+            let rec = recorder.lock().unwrap();
+            let n = rec.events_per_block.len();
+            assert!(rec.events_per_block[n - 2].is_empty());
+            assert!(rec.events_per_block[n - 1].is_empty());
+        }
+
+        // Stop/start processing also clears ordinary note counts so restart never leaks stale releases.
+        plugin.send_midi_note(69, 100, MidiChannel::Ch1).unwrap();
+        plugin.stop_processing().unwrap();
+        plugin.start_processing().unwrap();
+        plugin.midi_panic().unwrap();
+        plugin.process_audio(&mut buf).unwrap();
+        assert!(recorder
+            .lock()
+            .unwrap()
+            .events_per_block
+            .last()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::unnecessary_cast)]
+    fn realtime_runner_applies_full_transport_state_tuned_notes_panic_and_reset() {
+        use ProcessContext_::StatesAndFlags_ as S;
+        let (plugin, recorder) = build_recording_plugin(48_000.0, 512, 0);
+        let (mut runner, mut control) = crate::realtime::RealtimePluginRunner::new(plugin, 64);
+        runner.start().unwrap();
+
+        let state = TransportState::new()
+            .with_playing(true)
+            .with_recording(true)
+            .with_cycle_active(true)
+            .with_project_time_samples(-256)
+            .with_project_time_music(Some(-0.25))
+            .with_bar_position_music(Some(-4.0))
+            .with_cycle(Some(TransportCycle::new(0.0, 8.0).unwrap()))
+            .with_tempo(Some(140.0))
+            .with_time_signature(Some(TimeSignature::new(5, 32).unwrap()));
+        assert!(control.set_transport_state(state));
+        assert!(control.send_midi_note_tuned_at(60, 100, MidiChannel::Ch1, 42.5, 12));
+
+        let mut buf = AudioBuffers::new(0, 2, 512, 48_000.0);
+        runner.process(&mut buf).unwrap();
+
+        assert!(control.midi_panic());
+        runner.process(&mut buf).unwrap();
+
+        assert!(control.reset_processing());
+        runner.process(&mut buf).unwrap();
+
+        {
+            let rec = recorder.lock().unwrap();
+            let c0 = rec.contexts[0];
+            assert_eq!(c0.projectTimeSamples, -256);
+            assert_eq!(c0.tempo, 140.0);
+            assert_eq!((c0.timeSigNumerator, c0.timeSigDenominator), (5, 32));
+            assert_ne!(c0.state & S::kRecording as u32, 0);
+            assert_ne!(c0.state & S::kCycleActive as u32, 0);
+            assert_ne!(c0.state & S::kBarPositionValid as u32, 0);
+            assert_ne!(c0.state & S::kCycleValid as u32, 0);
+
+            assert_eq!(rec.events_per_block[0].len(), 1);
+            assert!(
+                rec.events_per_block[0][0].is_note_on
+                    && rec.events_per_block[0][0].pitch == 60
+                    && rec.events_per_block[0][0].tuning == 42.5
+                    && rec.events_per_block[0][0].sample_offset == 12
+            );
+            assert_eq!(rec.events_per_block[1].len(), 1);
+            assert!(
+                !rec.events_per_block[1][0].is_note_on && rec.events_per_block[1][0].pitch == 60
+            );
+            assert!(rec.events_per_block[2].is_empty());
+        }
+
+        runner.stop().unwrap();
+        drop(runner);
+        assert!(control.service_teardown());
     }
 }

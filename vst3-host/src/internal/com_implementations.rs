@@ -3092,12 +3092,12 @@ impl HostEventList {
     }
 
     /// Deep-copy a raw SDK event into the owned list.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn add_raw_event(&self, event: &Event) -> bool {
         let Ok(event) = (unsafe { raw_event_to_plugin_event(event) }) else {
             return false;
         };
-        self.add_event(event);
-        true
+        self.add_event(event)
     }
 }
 
