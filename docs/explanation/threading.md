@@ -56,11 +56,26 @@ Consequences:
 - Load on your GUI thread. If you load on a worker, the gate follows the worker: messages
   from your actual GUI thread are queued, and only a `service_host_requests` on that worker
   delivers them.
-- Each direction queues at most 256 messages; when it is full, the oldest is dropped.
+- Each direction bounds off-thread messages by **both** count (256 messages) and total
+  snapshotted payload bytes (512 KiB), and caps each individual snapshot at 64 KiB and 64
+  attributes. Off-thread sends never wait on locks (`try_lock` only) and reuse recycled
+  snapshot buffers once warmed up; messages that exceed the bounds, encounter lock
+  contention, hit a full queue/byte budget, or arrive after disconnect are rejected with
+  `kResultFalse` and counted rather than blocking the sending thread.
 - A message object the plugin implemented itself, rather than one it got from the host's
-  `createInstance`, cannot be copied and is dropped when it arrives off-thread.
+  `createInstance`, cannot be copied and is rejected (`kResultFalse`) when it arrives
+  off-thread (on-thread calls still forward synchronously).
 - Drops are not silent. The first drop and every 256th are logged at `warn`, with a running
   total logged when the plugin unloads.
+- **Bridge compatibility (`ConnectionPolicy::Direct`)**: Some C++ bridges — notably
+  `yabridge` (`Vst3PluginProxyImpl::connect`) — run `dynamic_cast` on the peer
+  `IConnectionPoint*` passed to `connect()`. Because Rust COM vtables do not carry C++ RTTI,
+  a dual-component plugin bridged through `yabridge` crashes if handed a Rust
+  `ConnectionProxy`. When hosting such plugins in-process, opt into
+  `Vst3Host::builder().connection_policy(ConnectionPolicy::Direct)` to connect the plugin's
+  component and controller directly (bypassing the host thread gate and drop counters, the
+  same trade-off JUCE makes). Leave the default `ConnectionPolicy::Proxy` enabled for native
+  plugins; note that single-component plugins do not use `IConnectionPoint` at all.
 
 ## During playback
 

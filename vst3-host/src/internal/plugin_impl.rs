@@ -1609,17 +1609,12 @@ impl PluginImpl {
             .find(|mapping| mapping.unit_id == unit_id)
     }
 
-    /// Load a VST3 plugin from the given path
-    pub fn load(path: &std::path::Path) -> Result<Self> {
-        Self::load_with_class(path, None)
-    }
-
-    /// Load a specific current or moduleinfo-retired audio class from a VST3 bundle.
-    pub fn load_class(path: &std::path::Path, requested_class_id: &str) -> Result<Self> {
-        Self::load_with_class(path, Some(requested_class_id))
-    }
-
-    fn load_with_class(path: &std::path::Path, requested_class_id: Option<&str>) -> Result<Self> {
+    /// Load a VST3 plugin with an explicit component↔controller connection policy.
+    pub fn load_with_connection_policy(
+        path: &std::path::Path,
+        requested_class_id: Option<&str>,
+        connection_policy: crate::host::ConnectionPolicy,
+    ) -> Result<Self> {
         let requested_class_id = requested_class_id
             .map(|requested| -> Result<String> {
                 crate::internal::utils::parse_class_uid(requested).ok_or_else(|| {
@@ -1771,7 +1766,8 @@ impl PluginImpl {
             // Connect component and controller if they are separate
             if let Some(ref ctrl) = controller {
                 log::debug!("Step 10: Connecting component and controller...");
-                let connection = Self::connect_component_and_controller(&component, ctrl)?;
+                let connection =
+                    Self::connect_component_and_controller(&component, ctrl, connection_policy)?;
                 initialized.attach_connection(connection);
                 log::debug!("Component and controller connected");
 
@@ -4956,17 +4952,18 @@ impl PluginImpl {
     unsafe fn connect_component_and_controller(
         component: &ComPtr<IComponent>,
         controller: &ComPtr<IEditController>,
+        policy: crate::host::ConnectionPolicy,
     ) -> Result<Option<ConnectionPair>> {
         // Try to get connection points
         let comp_cp = component.cast::<IConnectionPoint>();
         let ctrl_cp = controller.cast::<IConnectionPoint>();
 
         if let (Some(comp_cp), Some(ctrl_cp)) = (comp_cp, ctrl_cp) {
-            let connection = ConnectionPair::connect(comp_cp, ctrl_cp);
+            let connection = ConnectionPair::connect_with_policy(comp_cp, ctrl_cp, policy);
             if connection.is_some() {
-                log::debug!("Components connected successfully");
+                log::debug!("Components connected successfully ({policy:?})");
             } else {
-                log::warn!("Component connection proxy not established (continuing)");
+                log::warn!("Component connection ({policy:?}) not established (continuing)");
             }
             Ok(connection)
         } else {

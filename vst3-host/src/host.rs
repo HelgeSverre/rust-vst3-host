@@ -24,6 +24,39 @@ fn clamp_output_channels(reported: i32) -> usize {
     }
 }
 
+/// How the host connects a dual-component plugin's processor (`IComponent`) and edit
+/// controller (`IEditController`) over `IConnectionPoint`.
+///
+/// Single-component plugins (where one COM object implements both interfaces) do not use
+/// `IConnectionPoint` and are unaffected by this setting.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionPolicy {
+    /// Place host-owned `IConnectionPoint` proxies between component and controller (default).
+    ///
+    /// Control-thread `notify` calls forward synchronously; off-thread calls are snapshotted
+    /// into a bounded, non-waiting queue and delivered on the control thread by
+    /// [`Plugin::service_host_requests`](crate::Plugin::service_host_requests). This keeps
+    /// edit controllers off realtime/worker threads and bounds callback work.
+    #[default]
+    Proxy,
+    /// Connect the plugin's component and controller `IConnectionPoint` endpoints directly,
+    /// without a host proxy in between.
+    ///
+    /// This is an opt-in compatibility escape hatch for bridges or plugins whose
+    /// `IConnectionPoint::connect` assumes the peer pointer is a C++ object with valid RTTI.
+    /// For example, `yabridge`'s `Vst3PluginProxyImpl::connect` runs
+    /// `dynamic_cast<Vst3PluginProxy*>(other)` before falling back to proxy probing; a
+    /// Rust-implemented COM vtable carries no C++ RTTI, so that `dynamic_cast` crashes on
+    /// dual-component bridged plugins. Connecting the plugin's own endpoints directly gives
+    /// `yabridge` its own C++ proxy objects on both sides.
+    ///
+    /// **Trade-off**: direct connections bypass the host's thread gate, snapshot bounds, and
+    /// drop counters — off-thread `notify` calls reach the peer endpoint immediately (the same
+    /// trade-off made by hosts such as JUCE). Not every `yabridge` plugin needs this:
+    /// single-component plugins never establish an `IConnectionPoint` pair.
+    Direct,
+}
+
 /// VST3 host instance
 pub struct Vst3Host {
     /// Audio configuration
@@ -44,6 +77,8 @@ pub struct Vst3Host {
     pub(crate) auto_recover_max_retries: u32,
     /// Per-plugin timeout for the crash-resistant discovery probe ([`Self::discover_plugins_safe`]).
     pub(crate) probe_timeout: std::time::Duration,
+    /// How dual-component plugins connect their processor and controller over `IConnectionPoint`.
+    pub(crate) connection_policy: ConnectionPolicy,
 }
 
 impl Vst3Host {
@@ -286,10 +321,12 @@ impl Vst3Host {
     /// Load a plugin in-process
     fn load_plugin_internal(&mut self, path: &Path, class_id: Option<&str>) -> Result<Plugin> {
         // Load the plugin implementation directly - it will handle path resolution
-        let mut plugin_impl = match class_id {
-            Some(class_id) => crate::internal::plugin_impl::PluginImpl::load_class(path, class_id)?,
-            None => crate::internal::plugin_impl::PluginImpl::load(path)?,
-        };
+        let mut plugin_impl =
+            crate::internal::plugin_impl::PluginImpl::load_with_connection_policy(
+                path,
+                class_id,
+                self.connection_policy,
+            )?;
 
         // Apply the builder's audio config (sample rate / block size) so the plugin actually
         // processes at the requested settings, not the internal defaults.
@@ -429,6 +466,11 @@ impl Vst3Host {
     pub fn config(&self) -> &AudioConfig {
         &self.config
     }
+
+    /// Get the `IConnectionPoint` policy used for in-process dual-component plugins.
+    pub fn connection_policy(&self) -> ConnectionPolicy {
+        self.connection_policy
+    }
 }
 
 impl Default for Vst3Host {
@@ -443,6 +485,7 @@ impl Default for Vst3Host {
             auto_recover_plugins: false,
             auto_recover_max_retries: 1,
             probe_timeout: crate::discovery::DEFAULT_PROBE_TIMEOUT,
+            connection_policy: ConnectionPolicy::Proxy,
         }
     }
 }
@@ -462,6 +505,7 @@ pub struct Vst3HostBuilder {
     auto_recover_plugins: bool,
     auto_recover_max_retries: Option<u32>,
     probe_timeout: Option<std::time::Duration>,
+    connection_policy: ConnectionPolicy,
 }
 
 impl Vst3HostBuilder {
@@ -574,6 +618,18 @@ impl Vst3HostBuilder {
         self
     }
 
+    /// Configure how dual-component plugins connect their processor and edit controller over
+    /// `IConnectionPoint` for in-process loads.
+    ///
+    /// Defaults to [`ConnectionPolicy::Proxy`]. Opt into [`ConnectionPolicy::Direct`] only
+    /// when hosting a bridge or plugin (such as a dual-component plugin under `yabridge`)
+    /// whose `IConnectionPoint::connect` performs C++ `dynamic_cast` on the peer pointer and
+    /// crashes on a Rust-implemented proxy.
+    pub fn connection_policy(mut self, policy: ConnectionPolicy) -> Self {
+        self.connection_policy = policy;
+        self
+    }
+
     /// Build the configured host.
     ///
     /// Rejects a sample rate, block size or time signature the plugin setup can't honour, using
@@ -624,6 +680,7 @@ impl Vst3HostBuilder {
             probe_timeout: self
                 .probe_timeout
                 .unwrap_or(crate::discovery::DEFAULT_PROBE_TIMEOUT),
+            connection_policy: self.connection_policy,
         })
     }
 }
@@ -811,5 +868,21 @@ mod tests {
         assert_eq!(host.config().tempo, 140.0);
         assert_eq!(host.config().time_sig_numerator, 7);
         assert_eq!(host.config().time_sig_denominator, 8);
+    }
+
+    #[test]
+    fn connection_policy_defaults_to_proxy_and_allows_direct_opt_in() {
+        assert_eq!(
+            Vst3Host::default().connection_policy(),
+            ConnectionPolicy::Proxy
+        );
+        let default_built = Vst3HostBuilder::default().build().unwrap();
+        assert_eq!(default_built.connection_policy(), ConnectionPolicy::Proxy);
+
+        let direct = Vst3HostBuilder::default()
+            .connection_policy(ConnectionPolicy::Direct)
+            .build()
+            .unwrap();
+        assert_eq!(direct.connection_policy(), ConnectionPolicy::Direct);
     }
 }
