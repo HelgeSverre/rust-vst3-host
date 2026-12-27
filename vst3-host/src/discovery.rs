@@ -10,6 +10,50 @@ use std::time::Duration;
 /// treating it as hung and killing the child process.
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Options controlling in-process plugin discovery introspection.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DiscoveryOptions {
+    /// Policy governing editor GUI reporting during discovery.
+    ///
+    /// - [`EditorProbePolicy::ProbeOnLoad`](crate::plugin::EditorProbePolicy::ProbeOnLoad)
+    ///   (default): preserves existing lightweight discovery behavior (`PluginInfo::has_gui`
+    ///   reports whether the component exposes or names an edit controller, without creating an
+    ///   `IPlugView`).
+    /// - [`EditorProbePolicy::Lazy`](crate::plugin::EditorProbePolicy::Lazy): never treats
+    ///   unprobed controller presence as proof of GUI support (`PluginInfo::has_gui` is reported
+    ///   as `false` until a real editor view is opened).
+    pub editor_probe_policy: crate::plugin::EditorProbePolicy,
+}
+
+impl DiscoveryOptions {
+    /// Create discovery options with defaults ([`EditorProbePolicy::ProbeOnLoad`]).
+    ///
+    /// [`EditorProbePolicy::ProbeOnLoad`]: crate::plugin::EditorProbePolicy::ProbeOnLoad
+    pub const fn new() -> Self {
+        Self {
+            editor_probe_policy: crate::plugin::EditorProbePolicy::ProbeOnLoad,
+        }
+    }
+
+    /// Create discovery options using [`EditorProbePolicy::Lazy`].
+    ///
+    /// [`EditorProbePolicy::Lazy`]: crate::plugin::EditorProbePolicy::Lazy
+    pub const fn lazy() -> Self {
+        Self {
+            editor_probe_policy: crate::plugin::EditorProbePolicy::Lazy,
+        }
+    }
+
+    /// Set the editor probe policy used during discovery.
+    pub const fn with_editor_probe_policy(
+        mut self,
+        policy: crate::plugin::EditorProbePolicy,
+    ) -> Self {
+        self.editor_probe_policy = policy;
+        self
+    }
+}
+
 /// Factory-level metadata (the plugin vendor's identity).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FactoryInfo {
@@ -393,8 +437,23 @@ fn scan_directory(
     Ok(())
 }
 
-/// Get metadata for a VST3 plugin without fully loading it
+/// Get metadata for a VST3 plugin without fully loading it.
+///
+/// Uses [`DiscoveryOptions::default`] (`EditorProbePolicy::ProbeOnLoad` compatibility semantics:
+/// checks edit-controller presence without creating an `IPlugView`). Use
+/// [`get_plugin_info_with_options`] with [`DiscoveryOptions::lazy`] to avoid treating unprobed
+/// controller presence as proof of GUI support.
 pub fn get_plugin_info(path: &Path) -> Result<PluginInfo> {
+    get_plugin_info_with_options(path, DiscoveryOptions::default())
+}
+
+/// Get metadata for a VST3 plugin using explicit [`DiscoveryOptions`].
+///
+/// Never calls `IEditController::createView`. Under [`EditorProbePolicy::Lazy`], `has_gui` is
+/// left `false` so unprobed controller presence is never treated as proof of actual GUI support.
+///
+/// [`EditorProbePolicy::Lazy`]: crate::plugin::EditorProbePolicy::Lazy
+pub fn get_plugin_info_with_options(path: &Path, options: DiscoveryOptions) -> Result<PluginInfo> {
     use vst3::Steinberg::Vst::BusDirections_::*;
     use vst3::Steinberg::Vst::MediaTypes_::*;
     use vst3::{ComPtr, Interface, Steinberg::Vst::*, Steinberg::*};
@@ -511,17 +570,18 @@ pub fn get_plugin_info(path: &Path) -> Result<PluginInfo> {
                         has_midi_input = component.getBusCount(kEvent as i32, kInput as i32) > 0;
                         has_midi_output = component.getBusCount(kEvent as i32, kOutput as i32) > 0;
 
-                        // GUI detection (lightweight). A plugin has an editor when it provides
-                        // an edit controller — either the component itself implements
-                        // IEditController (single-component) or it names a separate controller
-                        // class. The previous check only handled the single-component case, so
-                        // it wrongly reported "no GUI" for the common separate-component
-                        // plugins. A precise createView probe needs the plugin's full setup
-                        // (component handler + activation) that only the load path performs;
-                        // controller presence is the reliable fast signal here.
-                        has_gui = component.cast::<IEditController>().is_some() || {
-                            let mut cid: [std::os::raw::c_char; 16] = [0; 16];
-                            component.getControllerClassId(&mut cid) == kResultOk
+                        // GUI detection (lightweight, never calls `createView`). Under
+                        // `EditorProbePolicy::Lazy`, do not treat unprobed controller presence as
+                        // proof of actual GUI support; otherwise keep the backwards-compatible
+                        // controller-presence check.
+                        has_gui = match options.editor_probe_policy {
+                            crate::plugin::EditorProbePolicy::Lazy => false,
+                            crate::plugin::EditorProbePolicy::ProbeOnLoad => {
+                                component.cast::<IEditController>().is_some() || {
+                                    let mut cid: [std::os::raw::c_char; 16] = [0; 16];
+                                    component.getControllerClassId(&mut cid) == kResultOk
+                                }
+                            }
                         };
 
                         // Cleanup
@@ -736,6 +796,14 @@ unsafe fn collect_classes(
 /// and their sub-categories, use [`list_plugin_classes`] instead — same class data,
 /// without construction.
 pub fn get_detailed_plugin_info(path: &Path) -> Result<DetailedPluginInfo> {
+    get_detailed_plugin_info_with_options(path, DiscoveryOptions::default())
+}
+
+/// Deep-introspect a VST3 plugin using explicit [`DiscoveryOptions`].
+pub fn get_detailed_plugin_info_with_options(
+    path: &Path,
+    options: DiscoveryOptions,
+) -> Result<DetailedPluginInfo> {
     use vst3::Steinberg::Vst::BusDirections_::*;
     use vst3::Steinberg::Vst::BusInfo as VstBusInfo;
     use vst3::Steinberg::Vst::MediaTypes_::*;
@@ -746,7 +814,7 @@ pub fn get_detailed_plugin_info(path: &Path) -> Result<DetailedPluginInfo> {
     let module_info = read_module_info(path)?;
 
     // Reuse the lightweight pass for the basic info.
-    let info = get_plugin_info(path)?;
+    let info = get_plugin_info_with_options(path, options)?;
 
     unsafe {
         // Declared first so it outlives the module and factory — see `get_plugin_info` for
@@ -2474,5 +2542,27 @@ mod scan_tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovery_options_default_and_lazy_policies() {
+        assert_eq!(
+            DiscoveryOptions::default().editor_probe_policy,
+            crate::plugin::EditorProbePolicy::ProbeOnLoad
+        );
+        assert_eq!(
+            DiscoveryOptions::new().editor_probe_policy,
+            crate::plugin::EditorProbePolicy::ProbeOnLoad
+        );
+        assert_eq!(
+            DiscoveryOptions::lazy().editor_probe_policy,
+            crate::plugin::EditorProbePolicy::Lazy
+        );
+        assert_eq!(
+            DiscoveryOptions::new()
+                .with_editor_probe_policy(crate::plugin::EditorProbePolicy::Lazy)
+                .editor_probe_policy,
+            crate::plugin::EditorProbePolicy::Lazy
+        );
     }
 }

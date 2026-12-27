@@ -1218,6 +1218,75 @@ impl PluginInternal for IsolatedPluginImpl {
         self.info.has_gui
     }
 
+    fn editor_capability(&self) -> crate::plugin::EditorCapability {
+        if self.info.has_gui
+            || self
+                .has_open_editor
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            crate::plugin::EditorCapability::Supported
+        } else {
+            crate::plugin::EditorCapability::Unsupported
+        }
+    }
+
+    fn capabilities(&self) -> Result<crate::plugin::PluginCapabilities> {
+        Ok(crate::plugin::PluginCapabilities {
+            hosting_mode: crate::plugin::HostingMode::OutOfProcess,
+            controller_architecture: if self.info.has_gui {
+                crate::plugin::ControllerArchitecture::SplitComponent
+            } else {
+                crate::plugin::ControllerArchitecture::ProcessorOnly
+            },
+            supports_independent_controller: false,
+            has_connection_point: false,
+            supports_control_link: false,
+            sample_precision: crate::plugin::SamplePrecision::F32,
+            supports_f32: true,
+            supports_f64: false,
+            supports_in_place_processing: false,
+            editor_probe_policy: crate::plugin::EditorProbePolicy::ProbeOnLoad,
+            editor_capability: self.editor_capability(),
+            supports_units: false,
+            supports_note_expression: false,
+            supports_midi_mapping: false,
+            supports_keyswitches: false,
+            prefetchable_support: None,
+            latency_samples: self.latency_samples(),
+            tail_samples: self.tail_samples(),
+        })
+    }
+
+    fn event_bus_layout(&self) -> Result<crate::audio::EventBusLayout> {
+        let mut inputs = Vec::new();
+        if self.info.has_midi_input {
+            inputs.push(crate::audio::EventBusInfo {
+                index: 0,
+                name: "Event In".to_string(),
+                channel_count: 16,
+                bus_type: crate::audio::BusType::Main,
+                flags: 0,
+                active: true,
+            });
+        }
+        let mut outputs = Vec::new();
+        if self.info.has_midi_output {
+            outputs.push(crate::audio::EventBusInfo {
+                index: 0,
+                name: "Event Out".to_string(),
+                channel_count: 16,
+                bus_type: crate::audio::BusType::Main,
+                flags: 0,
+                active: true,
+            });
+        }
+        Ok(crate::audio::EventBusLayout { inputs, outputs })
+    }
+
+    fn live_info(&self) -> Option<PluginInfo> {
+        Some(self.info.clone())
+    }
+
     fn open_editor(&mut self, _parent: *mut std::ffi::c_void) -> Result<()> {
         let response = self.send_command(HostCommand::CreateGui)?;
 
