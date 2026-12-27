@@ -211,3 +211,60 @@ fn a_note_scheduled_late_in_an_oversized_block_does_not_sound_early() {
          {after:.6} after (the note fired early)"
     );
 }
+
+/// Two active instances and an interleaved discovery probe share the same canonical module lease
+/// and module-scoped factory host context. Closing the first instance out of order (or dropping
+/// the probe) must not unload the module or invalidate the second instance's factory context,
+/// and reloading after the final instance drops must succeed cleanly.
+#[test]
+#[ignore = "Requires the bundled test plugin"]
+fn shared_module_lease_survives_probe_and_out_of_order_close() {
+    if !plugin_available() {
+        return;
+    }
+
+    let sample_rate = 48000.0;
+    let block = 512usize;
+
+    let mut first = load(sample_rate, block);
+    let mut second = load(sample_rate, block);
+
+    // Discovery probe while both instances are live must not unload the shared module or
+    // clobber its factory host context.
+    let probed = vst3_host::discovery::get_plugin_info(std::path::Path::new(PLUGIN))
+        .expect("probe active plugin");
+    assert!(!probed.name.is_empty());
+
+    first.start_processing().expect("start first");
+    second.start_processing().expect("start second");
+
+    // Close the first instance out of order while the second remains active.
+    first.stop_processing().ok();
+    drop(first);
+
+    second
+        .send_midi_note(60, 110, MidiChannel::Ch1)
+        .expect("note on");
+    let mut rendered_energy = 0.0;
+    for _ in 0..8 {
+        let mut buffers = AudioBuffers::new(0, 2, block, sample_rate);
+        second.process_audio(&mut buffers).expect("process second");
+        rendered_energy += energy(&buffers, 0..block);
+    }
+    assert!(
+        rendered_energy > 0.0,
+        "second instance must continue rendering after first instance and probe drop"
+    );
+
+    second.stop_processing().ok();
+    drop(second);
+
+    // Final lease dropped; a fresh reload must re-initialize the module cleanly.
+    let mut reloaded = load(sample_rate, block);
+    reloaded.start_processing().expect("start reloaded");
+    let mut buffers = AudioBuffers::new(0, 2, block, sample_rate);
+    reloaded
+        .process_audio(&mut buffers)
+        .expect("process reloaded");
+    reloaded.stop_processing().ok();
+}

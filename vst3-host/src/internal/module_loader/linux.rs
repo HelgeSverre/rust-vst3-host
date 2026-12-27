@@ -5,6 +5,18 @@
 //! - Must call ModuleEntry after dlopen and before GetPluginFactory
 //! - Must call ModuleExit before dlclose or on program termination
 //! - Host must reject plugins not exporting these functions
+//!
+//! # Unload policy (keep-mapped)
+//!
+//! Some Linux VST3 plugins (notably JUCE-based plugins) signal internal worker threads to stop
+//! inside `ModuleExit` and return before those threads have exited. Unmapping the shared object
+//! via `dlclose` while those threads are still unwinding causes a host `SIGSEGV`.
+//!
+//! Therefore, [`LinuxModule::drop`] still calls `ModuleExit` (serialized on final active lease
+//! drop by the shared module registry), but intentionally skips `dlclose` so the `.so` stays
+//! mapped until process exit. Reloading the same path later reuses the existing mapping and
+//! calls `ModuleEntry` again. This vendor-thread safety policy is intentionally isolated here,
+//! separate from the cross-platform shared module lease registry in `module_loader/mod.rs`.
 
 use super::{ModuleLoader, VstModule};
 use crate::error::{Error, Result};
@@ -12,7 +24,7 @@ use std::path::Path;
 use vst3::Steinberg::IPluginFactory;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use libloading::{Library, Symbol};
+use libloading::Library;
 
 /// Function signature for ModuleEntry: `bool ModuleEntry (void* sharedLibraryHandle)`. The
 /// module receives the handle `dlopen` returned for it, which the SDK keeps to find the
@@ -25,19 +37,17 @@ type ModuleExitFunc = unsafe extern "C" fn() -> bool;
 /// Function signature for GetPluginFactory
 type GetPluginFactoryFunc = unsafe extern "C" fn() -> *mut IPluginFactory;
 
-/// Linux VST3 module implementation
+/// Linux VST3 module implementation.
 pub struct LinuxModule {
-    /// libloading Library handle. Never read directly, but MUST outlive the symbols below:
-    /// `module_exit`/`get_factory_fn` are transmuted to `'static` and point into this
-    /// library, so dropping it early would dangle them. Kept to own its lifetime.
-    #[allow(dead_code)]
-    library: Library,
+    /// `libloading::Library` handle. Kept in an `Option` so `Drop` can intentionally leak it via
+    /// `std::mem::forget` after calling `ModuleExit`, keeping the `.so` mapped until process exit.
+    library: Option<Library>,
     /// Path to the module
     path: std::path::PathBuf,
     /// ModuleExit function pointer (for cleanup)
-    module_exit: Symbol<'static, ModuleExitFunc>,
+    module_exit: ModuleExitFunc,
     /// GetPluginFactory function pointer
-    get_factory_fn: Symbol<'static, GetPluginFactoryFunc>,
+    get_factory_fn: GetPluginFactoryFunc,
 }
 
 /// Best-effort: read the plugin's ELF header and, if its architecture differs from the host's,
@@ -51,7 +61,7 @@ fn arch_mismatch_detail(binary: &Path) -> Option<String> {
 }
 
 impl LinuxModule {
-    /// Load a VST3 shared object using the correct Linux sequence
+    /// Load a VST3 shared object using the correct Linux sequence.
     fn load_internal(path: &Path) -> Result<Self> {
         unsafe {
             log::info!("=== Linux VST3 MODULE LOADING START ===");
@@ -87,7 +97,7 @@ impl LinuxModule {
 
             // Step 2: Get ModuleEntry function (REQUIRED)
             log::debug!("Step 2: Getting ModuleEntry function...");
-            let module_entry = library
+            let module_entry: ModuleEntryFunc = *library
                 .get::<ModuleEntryFunc>(b"ModuleEntry")
                 .map_err(|_| {
                     Error::PluginLoadFailed(
@@ -99,17 +109,22 @@ impl LinuxModule {
 
             // Step 3: Get ModuleExit function (REQUIRED)
             log::debug!("Step 3: Getting ModuleExit function...");
-            let module_exit = library.get::<ModuleExitFunc>(b"ModuleExit").map_err(|_| {
-                Error::PluginLoadFailed(
-                    "Shared object does not export the required 'ModuleExit' function".to_string(),
-                )
-            })?;
+            let module_exit: ModuleExitFunc =
+                *library.get::<ModuleExitFunc>(b"ModuleExit").map_err(|_| {
+                    Error::PluginLoadFailed(
+                        "Shared object does not export the required 'ModuleExit' function"
+                            .to_string(),
+                    )
+                })?;
             log::debug!("ModuleExit function found");
 
             // Step 4: Call ModuleEntry (MUST be called before GetPluginFactory)
             log::debug!("Step 4: Calling ModuleEntry...");
             let entry_result = module_entry(handle);
             if !entry_result {
+                // ModuleEntry already executed vendor code and may have spawned background
+                // threads; keep the mapping alive rather than calling `dlclose`.
+                std::mem::forget(library);
                 return Err(Error::PluginLoadFailed(
                     "ModuleEntry function returned false".to_string(),
                 ));
@@ -118,27 +133,28 @@ impl LinuxModule {
 
             // Step 5: Get GetPluginFactory function (REQUIRED)
             log::debug!("Step 5: Getting GetPluginFactory function...");
-            let get_factory_fn = library
-                .get::<GetPluginFactoryFunc>(b"GetPluginFactory")
-                .map_err(|e| {
-                    // Cleanup on failure
-                    let _ = module_exit();
-                    Error::PluginLoadFailed(format!("Failed to find GetPluginFactory: {}", e))
-                })?;
+            let get_factory_fn: GetPluginFactoryFunc =
+                match library.get::<GetPluginFactoryFunc>(b"GetPluginFactory") {
+                    Ok(sym) => *sym,
+                    Err(e) => {
+                        // Cleanup on failure: pair ModuleEntry with ModuleExit, and keep the .so
+                        // mapped so any threads started by ModuleEntry cannot fault on unmapped code.
+                        let _ = module_exit();
+                        std::mem::forget(library);
+                        return Err(Error::PluginLoadFailed(format!(
+                            "Failed to find GetPluginFactory: {}",
+                            e
+                        )));
+                    }
+                };
 
             log::debug!("GetPluginFactory function found");
-
-            // SAFETY: We extend the lifetime to 'static because we're storing these in the struct
-            // and will ensure they're dropped before the library is unloaded
-            let module_exit: Symbol<'static, ModuleExitFunc> = std::mem::transmute(module_exit);
-            let get_factory_fn: Symbol<'static, GetPluginFactoryFunc> =
-                std::mem::transmute(get_factory_fn);
 
             log::info!("=== Linux VST3 MODULE LOADING COMPLETE ===");
             log::info!("Shared object loaded successfully: {}", path.display());
 
             Ok(LinuxModule {
-                library,
+                library: Some(library),
                 path: path.to_path_buf(),
                 module_exit,
                 get_factory_fn,
@@ -178,10 +194,14 @@ impl Drop for LinuxModule {
                 log::warn!("ModuleExit returned false");
             }
 
-            // Step 2: Library will be automatically unloaded when dropped
-            log::debug!("Unloading shared object...");
-            // The Drop implementation of Library handles dlclose
-            log::debug!("Shared object unloaded");
+            // Step 2: Intentionally keep the shared object mapped until process exit (do not
+            // call `dlclose`). Plugins such as JUCE-based VST3s may signal worker threads in
+            // `ModuleExit` and return before those threads exit; unmapping the text segment here
+            // causes a host SIGSEGV. Reloading the same `.so` reuses the existing mapping.
+            if let Some(library) = self.library.take() {
+                log::debug!("Keeping Linux shared object mapped across unload (skipping dlclose)");
+                std::mem::forget(library);
+            }
 
             log::debug!("=== Linux VST3 MODULE CLEANUP COMPLETE ===");
         }

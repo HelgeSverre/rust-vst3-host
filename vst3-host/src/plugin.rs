@@ -405,9 +405,11 @@ impl ControlLink {
         Self { shared }
     }
 
-    /// Apply the values waiting for the edit controller and return how many. On the thread
-    /// that loaded the plugin only; anywhere else, and once the plugin is dropped, nothing.
-    /// It never takes the `Plugin`, and the audio thread never takes the lock it takes.
+    /// Apply the values waiting for the edit controller and return how many, and service a
+    /// bounded batch of pending foreground VST3 Data Exchange blocks without copying diagnostic
+    /// snapshots. On the thread that loaded the plugin only; anywhere else, and once the plugin
+    /// is dropped, nothing. It never takes the `Plugin`, and the audio thread never takes the
+    /// lock it takes.
     pub fn service(&self) -> usize {
         self.shared.service()
     }
@@ -2686,12 +2688,14 @@ impl Plugin {
             .unwrap_or_default()
     }
 
-    /// Dispatch and drain blocks sent through VST3's `IDataExchangeHandler`.
+    /// Diagnostic drain for blocks sent through VST3's `IDataExchangeHandler`.
     ///
-    /// Call this regularly on the plug-in's control/UI thread. Queues whose controller requested
-    /// background dispatch are delivered automatically, but their owned snapshots are drained
-    /// here too. Storage is bounded; when the host-side snapshot sink is full, newer snapshots
-    /// are dropped while controller delivery continues.
+    /// Ordinary foreground controller delivery already runs automatically (with bounded per-tick
+    /// work and without diagnostic copies) inside [`Self::service_host_requests`] and
+    /// [`ControlLink::service`]. Call this method on the plug-in's control/UI thread when you
+    /// also want owned copies of pending foreground blocks or buffered background snapshots for
+    /// inspection/testing. Storage is bounded; when the host-side snapshot sink is full, oldest
+    /// snapshots are dropped while controller delivery continues.
     pub fn take_data_exchange_blocks(&mut self) -> Vec<DataExchangeBlock> {
         self.internal
             .as_mut()
@@ -2767,12 +2771,13 @@ impl Plugin {
         }
     }
 
-    /// Service pending restart requests on the caller's control thread.
+    /// Service pending host requests on the caller's control thread.
     ///
     /// First delivers the component↔controller messages the plugin sent from other threads
-    /// since the last call (they wait in a bounded queue until then), so a restart the
-    /// controller raises in answer to one is included in the returned flags. Call it each UI
-    /// tick. See `docs/explanation/threading.md`.
+    /// since the last call (they wait in a bounded queue until then) and pumps a bounded batch
+    /// of foreground VST3 Data Exchange blocks without diagnostic-copy overhead, so any restart
+    /// the controller raises in answer to either is included in the returned flags. Call it each
+    /// UI tick. See `docs/explanation/threading.md`.
     ///
     /// Latency and I/O requests are applied through the required stop/deactivate/reactivate
     /// lifecycle. The returned flags still describe every request; in particular,

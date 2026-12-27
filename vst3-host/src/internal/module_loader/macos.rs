@@ -280,10 +280,11 @@ impl MacOSModule {
     }
 }
 
-// SAFETY: CFBundleRef is not automatically Send, but VST3 modules are typically loaded
-// and used on a single thread (usually the main thread), so this is safe in practice.
-// The bundle loading and unloading happens in a controlled manner.
+// SAFETY: `CFBundleRef` and resolved function pointers are immutable after construction;
+// shared `get_factory` calls are serialized by `module_loader`'s per-module lock and
+// teardown happens once under the per-path lifecycle lock when the final lease drops.
 unsafe impl Send for MacOSModule {}
+unsafe impl Sync for MacOSModule {}
 
 impl VstModule for MacOSModule {
     fn get_factory(&self) -> Result<*mut IPluginFactory> {

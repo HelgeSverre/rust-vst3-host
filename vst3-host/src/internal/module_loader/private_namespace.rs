@@ -292,8 +292,11 @@ impl PrivateNamespaceModule {
     }
 }
 
-// SAFETY: dlopen handles are thread-safe and CFBundleRef is immutable after creation
+// SAFETY: `dlopen` handle, `CFBundleRef`, and resolved function pointers are immutable after
+// construction; shared `get_factory` calls are serialized by `module_loader`'s per-module lock
+// and teardown happens once under the per-path lifecycle lock when the final lease drops.
 unsafe impl Send for PrivateNamespaceModule {}
+unsafe impl Sync for PrivateNamespaceModule {}
 
 impl VstModule for PrivateNamespaceModule {
     fn get_factory(&self) -> Result<*mut IPluginFactory> {
