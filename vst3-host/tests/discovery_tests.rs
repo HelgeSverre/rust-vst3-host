@@ -633,3 +633,44 @@ fn read_module_info_drops_malformed_compatibility_but_keeps_core_strict() {
         Err(vst3_host::Error::PluginLoadFailed(_))
     ));
 }
+
+#[test]
+fn read_module_info_skips_self_referencing_old_id_and_preserves_predecessors() {
+    const CURRENT_UID: &str = "00112233445566778899AABBCCDDEEFF";
+    const OLD_UID_1: &str = "FFEEDDCCBBAA99887766554433221100";
+    const OLD_UID_2: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    let bundle = TempVst3Bundle::new("compat-self-ref");
+    std::fs::write(
+        bundle.0.join("Contents/Resources/moduleinfo.json"),
+        format!(
+            r#"{{
+                "Name": "SelfRefPlugin",
+                "Version": "2.0.0",
+                "Classes": [
+                    {{
+                        "CID": "{CURRENT_UID}",
+                        "Category": "Audio Module Class",
+                        "Name": "SelfRefPlugin"
+                    }}
+                ],
+                "Compatibility": [
+                    {{
+                        "New": "{CURRENT_UID}",
+                        "Old": ["{CURRENT_UID}", "{OLD_UID_1}", "{OLD_UID_2}"]
+                    }}
+                ]
+            }}"#
+        ),
+    )
+    .expect("write self-ref compat");
+
+    let info = vst3_host::discovery::read_module_info(&bundle.0)
+        .expect("self-referencing old id should be skipped without failing")
+        .expect("present");
+    assert_eq!(info.compatibility.len(), 1);
+    assert_eq!(info.resolve_class_id(CURRENT_UID), Some(CURRENT_UID));
+    assert_eq!(info.resolve_class_id(OLD_UID_1), Some(CURRENT_UID));
+    assert_eq!(info.resolve_class_id(OLD_UID_2), Some(CURRENT_UID));
+    assert_eq!(info.replaced_class_ids(CURRENT_UID), [OLD_UID_1, OLD_UID_2]);
+}

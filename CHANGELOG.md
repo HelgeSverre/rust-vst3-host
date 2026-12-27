@@ -46,6 +46,8 @@ All notable changes to `vst3-host` are documented here. The format is based on
 
 ### Fixed
 
+- **Self-referencing `Compatibility` class IDs** ([#68]):
+  - Skip only the self-referencing `Old` ID (with a warning) when a plugin's `moduleinfo.json` or runtime `IPluginCompatibility` JSON lists a class's own UID in `Old`, preserving all sibling valid predecessor IDs instead of rejecting the plugin or discarding the entire compatibility entry.
 - **Concurrency, COM, focus, and isolation lifecycle hardening**:
   - Gated concurrent `ControlLink` COM calls and `CacheRebuild::build` behind an in-flight `ControlCallGate` drained by `PluginImpl::drop` before `terminate_component()` and module unload, eliminating a use-after-terminate / use-after-unload race.
   - Guarded `HostAttributeList::getString` against `size_in_bytes < 2` (preventing an out-of-bounds UTF-16 NUL write).
@@ -1073,6 +1075,7 @@ offline audio I/O, richer process isolation, metering, and a much more capable i
 [#24]: https://github.com/HelgeSverre/rust-vst3-host/pull/24
 [#25]: https://github.com/HelgeSverre/rust-vst3-host/issues/25
 [#28]: https://github.com/HelgeSverre/rust-vst3-host/pull/28
+[#68]: https://github.com/HelgeSverre/rust-vst3-host/issues/68
 [jasonstaczek]: https://github.com/jasonstaczek
 [TY17-write]: https://github.com/TY17-write
 [pchdev]: https://github.com/pchdev

@@ -609,9 +609,11 @@ fn json_kind(value: &serde_json::Value) -> &'static str {
 /// Validate optional compatibility mappings with bounded limits and narrow per-entry fallback.
 ///
 /// Size and entry-count limits remain strict errors so hostile payloads cannot bypass bounds.
-/// Individual entries with invalid JSON shapes, malformed class ids, self-references, or
-/// unexported target classes are logged and dropped without failing the rest of the bundle or
-/// discarding sibling valid mappings.
+/// Self-referencing ids in `Old` (a class listing its own UID alongside predecessors) and
+/// duplicate `Old` ids are logged and skipped individually so sibling valid predecessors are
+/// preserved. Individual entries with invalid JSON shapes, malformed class ids, or unexported
+/// target classes are logged and dropped without failing the rest of the bundle or discarding
+/// sibling valid mappings.
 fn validate_compatibility_value(
     source_label: &str,
     value: serde_json::Value,
@@ -730,11 +732,10 @@ fn validate_compatibility_value(
             };
             if old_class_id == new_class_id {
                 log::warn!(
-                    "ignoring {source_label} {prefix}: Old[{old_index}] contains its own \
-                     replacement id {new_class_id}"
+                    "{source_label} {prefix}: Old[{old_index}] lists its own replacement id \
+                     {new_class_id}; ignoring self-reference"
                 );
-                entry_valid = false;
-                break;
+                continue;
             }
             if !entry_seen.insert(old_class_id.clone()) {
                 log::warn!(
@@ -745,7 +746,7 @@ fn validate_compatibility_value(
             }
             old_class_ids.push(old_class_id);
         }
-        if entry_valid {
+        if entry_valid && !old_class_ids.is_empty() {
             compatibility.push(ClassCompatibility {
                 new_class_id,
                 old_class_ids,
@@ -1210,6 +1211,43 @@ mod tests {
         )
         .expect("write malformed core moduleinfo");
         assert!(read(&bundle.0).is_err());
+    }
+
+    /// Shipping plugins can list a class as its own predecessor alongside earlier versions.
+    /// Skip only the self-reference and keep the valid predecessors in both `moduleinfo.json`
+    /// and runtime compatibility JSON.
+    #[test]
+    fn ignores_self_referencing_old_id_and_preserves_valid_predecessors() {
+        const SECOND_OLD_UID: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let info = validate(
+            raw_module(vec![compat_entry(
+                CURRENT_UID,
+                &[CURRENT_UID, OLD_UID, SECOND_OLD_UID],
+            )]),
+            PathBuf::from("moduleinfo.json"),
+        )
+        .expect("self-referencing old id does not fail the module")
+        .expect("present");
+
+        assert_eq!(info.compatibility.len(), 1);
+        assert_eq!(info.resolve_class_id(CURRENT_UID), Some(CURRENT_UID));
+        assert_eq!(info.resolve_class_id(OLD_UID), Some(CURRENT_UID));
+        assert_eq!(info.resolve_class_id(SECOND_OLD_UID), Some(CURRENT_UID));
+        assert_eq!(
+            info.replaced_class_ids(CURRENT_UID),
+            [OLD_UID, SECOND_OLD_UID]
+        );
+
+        let runtime = format!(
+            r#"[{{"New": "{CURRENT_UID}", "Old": ["{}", "{OLD_UID}", "{SECOND_OLD_UID}"]}}]"#,
+            CURRENT_UID.to_lowercase()
+        );
+        let audio_classes = HashSet::from([CURRENT_UID.to_string()]);
+        let parsed = parse_runtime_compatibility(runtime.as_bytes(), &audio_classes)
+            .expect("self-referencing runtime compatibility preserves predecessors");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].new_class_id, CURRENT_UID);
+        assert_eq!(parsed[0].old_class_ids, [OLD_UID, SECOND_OLD_UID]);
     }
 
     #[test]

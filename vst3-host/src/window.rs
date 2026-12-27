@@ -1137,7 +1137,7 @@ impl PluginWindow {
                 if client != 0 && event.window().resource_id() == client =>
             {
                 state.client.store(0, Ordering::Release);
-                adopt_existing_xembed_client(state);
+                self.adopt_existing_xembed_client();
             }
             // XEmbed requires the embedder to track the flags field and map or unmap the
             // client accordingly.
@@ -1152,7 +1152,7 @@ impl PluginWindow {
                 if client != 0 && event.window().resource_id() == client =>
             {
                 state.client.store(0, Ordering::Release);
-                adopt_existing_xembed_client(state);
+                self.adopt_existing_xembed_client();
             }
             xcb::Event::X(xcb::x::Event::FocusIn(event))
                 if client != 0
