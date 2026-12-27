@@ -202,8 +202,9 @@ window.open()?;      // creates a native window and attaches the plugin's editor
 window.close();      // also runs on drop
 ```
 
-With the `egui-widgets` feature, `EmbeddedEditor` places the editor inside an egui window
-instead of a separate one. Guide: [Open or embed a plugin editor](docs/how-to/open-plugin-editor.md).
+With the `native-embed` feature (no `egui` required; implied by `egui-widgets`), `EmbeddedEditor`
+places the editor inside any `raw-window-handle` host window with focus, visibility, and keyboard
+ownership helpers. Guide: [Open or embed a plugin editor](docs/how-to/open-plugin-editor.md).
 
 ### Play without a lock on the audio thread
 
@@ -259,7 +260,7 @@ The [architecture guide](docs/explanation/architecture.md) covers the layering, 
 | --- | --- | --- | --- |
 | Load plugins, process audio | Exercised against third-party plugins | CI with the bundled test synth | CI with the bundled test synth |
 | `PluginWindow` (standalone editor) | Yes | Win32 | X11 (Wayland handles return an error) |
-| `EmbeddedEditor` (egui) | Yes | Implemented, not covered by CI | Implemented (X11), not covered by CI |
+| `EmbeddedEditor` (native) | Yes | Implemented, not covered by CI | Implemented (X11), not covered by CI |
 | Process isolation | Exercised | Not exercised | Not exercised |
 
 Default scan folders: macOS `/Library/Audio/Plug-Ins/VST3` and `~/Library/Audio/Plug-Ins/VST3`;
@@ -272,7 +273,8 @@ and `~/.vst3`. Details and build requirements: [Platform support](docs/reference
 | --- | --- | --- |
 | `cpal-backend` | yes | `CpalBackend`, `simple::play`, `Vst3Host::play` and `play_realtime` |
 | `process-isolation` | yes | Out-of-process hosting and the `vst3-host-helper` binary |
-| `egui-widgets` | no | `EmbeddedEditor` (requires Rust 1.92 or newer) |
+| `native-embed` | no | `EmbeddedEditor`, `EditorRect`, `EditorFocusController` via `raw-window-handle` (MSRV 1.85 compatible) |
+| `egui-widgets` | no | Optional `egui` integration (implies `native-embed`; requires Rust 1.92 or newer) |
 | `midi-input` | no | `midi_input`: bind a hardware or virtual MIDI port to a running stream |
 
 Turn off the defaults with `default-features = false` and supply your own

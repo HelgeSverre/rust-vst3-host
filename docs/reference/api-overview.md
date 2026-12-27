@@ -51,7 +51,7 @@ reach for each.
 | [`process_isolation`](https://docs.rs/vst3-host/latest/vst3_host/process_isolation/) | Low-level isolation IPC (usually reached via the builder, not directly). |
 | [`ProbeResult`](https://docs.rs/vst3-host/latest/vst3_host/host/enum.ProbeResult.html) | Result of `Vst3Host::probe_plugin` — validate a plugin (loads / crashes / times out) without risking the host. |
 | [`PluginWindow`](https://docs.rs/vst3-host/latest/vst3_host/window/struct.PluginWindow.html) | Open a plugin's native editor in a standalone window. |
-| [`EmbeddedEditor`](https://docs.rs/vst3-host/latest/vst3_host/embed/struct.EmbeddedEditor.html) / `EditorRect` | Embed a plugin editor inside a host (egui) window (feature `egui-widgets`, macOS). |
+| [`EmbeddedEditor`](https://docs.rs/vst3-host/latest/vst3_host/embed/struct.EmbeddedEditor.html) / `EditorRect` / `EditorFocusController` | Embed a plugin editor inside any `raw-window-handle` host window with focus/visibility/keyboard ownership helpers (feature `native-embed`, implied by `egui-widgets`). |
 | [`midi_input`](https://docs.rs/vst3-host/latest/vst3_host/midi_input/) | Bind a hardware/virtual MIDI input port and forward events into a running `AudioHandle` (feature `midi-input`). `list_midi_input_ports`, `connect`, `bind_to_handle`. |
 | [`Error`](https://docs.rs/vst3-host/latest/vst3_host/error/enum.Error.html) / [`Result`](https://docs.rs/vst3-host/latest/vst3_host/error/type.Result.html) | Error handling. `Result<T> = std::result::Result<T, Error>`. |
 

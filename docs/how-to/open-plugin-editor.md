@@ -42,13 +42,24 @@ If you build editors and audio together, note that the window holds the same
 `Arc<Mutex<Plugin>>` you use elsewhere — lock it to send MIDI or set parameters while the
 GUI is up.
 
-## Embed in a host window (egui)
+## Embed in a host window
 
-To put the editor *inside* a window your UI framework owns (one window, not a separate
-editor window), use
+To put the editor *inside* a window your application or UI framework already owns (one window,
+not a separate editor window), use
 [`EmbeddedEditor`](https://docs.rs/vst3-host/latest/vst3_host/embed/struct.EmbeddedEditor.html).
 It parents the plugin's view as a child of your window and tracks a rectangle you give it
-each frame. Requires the `egui-widgets` feature.
+each frame.
+
+Enable the lightweight `native-embed` feature to use `EmbeddedEditor` with any
+`raw-window-handle` 0.6 windowing stack (`winit`, `tao`, `iced`, `gpui`, native AppKit/Win32/X11)
+without pulling in `egui` (compatible with Rust 1.85):
+
+```toml
+vst3-host = { version = "...", features = ["native-embed"] }
+```
+
+If you use `egui`/`eframe`, enabling `egui-widgets` implies `native-embed` and adds `From`
+conversions between `egui::Rect` and `EditorRect`:
 
 ```toml
 vst3-host = { version = "...", features = ["egui-widgets"] }
@@ -57,37 +68,52 @@ vst3-host = { version = "...", features = ["egui-widgets"] }
 [`EmbeddedEditor::embed`](https://docs.rs/vst3-host/latest/vst3_host/embed/struct.EmbeddedEditor.html#method.embed)
 takes the plugin, the parent window's `RawWindowHandle`, and an
 [`EditorRect`](https://docs.rs/vst3-host/latest/vst3_host/embed/struct.EditorRect.html)
-(logical points, top-left origin — the egui convention):
+(logical points, top-left origin):
 
 ```rust,ignore
 use raw_window_handle::HasWindowHandle;
 use vst3_host::{EditorRect, EmbeddedEditor};
 
-// In your eframe `update`, once the window exists:
+// Once your host window exists:
 let (w, h) = plugin.lock().unwrap().get_editor_size().unwrap_or((400, 300));
 let rect = EditorRect { x: 0.0, y: 0.0, width: w as f32, height: h as f32 };
 
-let handle = frame.window_handle()?.as_raw();   // eframe::Frame
+let handle = window.window_handle()?.as_raw();
 let editor = EmbeddedEditor::embed(plugin.clone(), handle, rect)?;
 ```
 
 Each frame, reserve the editor's area in your layout and feed the resulting rectangle to
 [`set_rect`](https://docs.rs/vst3-host/latest/vst3_host/embed/struct.EmbeddedEditor.html#method.set_rect)
-so the native view follows scroll and window resize:
+so the native view follows scroll and window resize (with `egui-widgets`, `rect.into()` converts
+an `egui::Rect` directly):
 
 ```rust,ignore
 let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
-editor.set_rect(EditorRect {
-    x: rect.min.x,
-    y: rect.min.y,
-    width: rect.width(),
-    height: rect.height(),
-});
+editor.set_rect(rect.into());
 ```
 
 - **Call `embed` and `set_rect` on the UI/main thread** (where your event loop runs).
 - Dropping the `EmbeddedEditor` (or letting it go out of scope) detaches the editor and
   removes the child view.
+
+### Focus, visibility, and keyboard ownership
+
+When embedding a native plugin editor inside a DAW or host UI, use the scoped visibility,
+focus, and keyboard-routing helpers on `EmbeddedEditor` (or use `EditorFocusController` directly):
+
+- `set_visible(bool)` / `is_visible()` hide or show the native child view without tearing down
+  the plugin's `IPlugView`. Hiding revokes editor focus and returns `KeyRelease` obligations for
+  any keys still held by the editor.
+- `focus()` / `release_focus()` / `has_native_focus()` / `sync_focus()` / `bring_to_front()`
+  manage native OS focus scoped strictly to the embedded child and parent window (no global OS
+  event hooks).
+- `set_focus_policy(EditorFocusPolicy)` and `reserve_host_shortcut(code, modifiers)` let plain
+  text entry reach a focused plugin editor without swallowing host shortcuts (such as `Cmd+S` /
+  `Ctrl+Z`).
+- `route_key_down(event)` / `route_key_up(code)` track held keys per recipient, and
+  `focus()`, `release_focus()`, `set_visible(false)`, `sync_focus()`, and
+  `close_and_release_keys()` return `Vec<KeyRelease>` obligations so focus transfers or window
+  teardown never leave stuck notes or held keys.
 
 A full working example is in `vst3-host/examples/embedded_editor.rs`:
 
