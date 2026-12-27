@@ -6,6 +6,13 @@ All notable changes to `vst3-host` are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-27
+
+### Breaking Changes / Upgrade Notes
+
+- **Process isolation protocol v2:** `vst3-host` now performs a mandatory `Hello` version/capability handshake on helper startup. Downstream apps using `process-isolation` must rebuild/ship a matching `0.13.0` `vst3-host-helper` binary (or adopt the new self-hosted re-exec mode via `Vst3HostBuilder::self_hosted_helper()`).
+- **Struct/enum additions:** `Parameter` gained `pub is_list: bool`; `HostCommand::NoteOn` gained `tuning_cents: f32`; `HostCommand`, `HostResponse`, and `IsolationError` are now marked `#[non_exhaustive]` alongside `Error`.
+
 ### Added
 
 - **Linux/X11 XEmbed 0.5 & host-context `IRunLoop`** ([#26], [#34], [#35]):
@@ -1044,7 +1051,8 @@ offline audio I/O, richer process isolation, metering, and a much more capable i
 - Initial release: safe VST3 hosting — discover, load, parameters, MIDI, audio playback, state
   save/restore, and process isolation.
 
-[Unreleased]: https://github.com/HelgeSverre/rust-vst3-host/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/HelgeSverre/rust-vst3-host/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.13.0
 [0.12.0]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.12.0
 [0.11.3]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.3
 [0.11.2]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.2
@@ -1079,7 +1087,36 @@ offline audio I/O, richer process isolation, metering, and a much more capable i
 [#21]: https://github.com/HelgeSverre/rust-vst3-host/pull/21
 [#24]: https://github.com/HelgeSverre/rust-vst3-host/pull/24
 [#25]: https://github.com/HelgeSverre/rust-vst3-host/issues/25
+[#26]: https://github.com/HelgeSverre/rust-vst3-host/issues/26
+[#27]: https://github.com/HelgeSverre/rust-vst3-host/issues/27
 [#28]: https://github.com/HelgeSverre/rust-vst3-host/pull/28
+[#29]: https://github.com/HelgeSverre/rust-vst3-host/issues/29
+[#30]: https://github.com/HelgeSverre/rust-vst3-host/issues/30
+[#31]: https://github.com/HelgeSverre/rust-vst3-host/issues/31
+[#32]: https://github.com/HelgeSverre/rust-vst3-host/issues/32
+[#33]: https://github.com/HelgeSverre/rust-vst3-host/issues/33
+[#34]: https://github.com/HelgeSverre/rust-vst3-host/issues/34
+[#35]: https://github.com/HelgeSverre/rust-vst3-host/issues/35
+[#36]: https://github.com/HelgeSverre/rust-vst3-host/issues/36
+[#37]: https://github.com/HelgeSverre/rust-vst3-host/issues/37
+[#38]: https://github.com/HelgeSverre/rust-vst3-host/issues/38
+[#39]: https://github.com/HelgeSverre/rust-vst3-host/issues/39
+[#40]: https://github.com/HelgeSverre/rust-vst3-host/issues/40
+[#41]: https://github.com/HelgeSverre/rust-vst3-host/issues/41
+[#42]: https://github.com/HelgeSverre/rust-vst3-host/issues/42
+[#43]: https://github.com/HelgeSverre/rust-vst3-host/issues/43
+[#44]: https://github.com/HelgeSverre/rust-vst3-host/issues/44
+[#45]: https://github.com/HelgeSverre/rust-vst3-host/issues/45
+[#46]: https://github.com/HelgeSverre/rust-vst3-host/issues/46
+[#47]: https://github.com/HelgeSverre/rust-vst3-host/issues/47
+[#48]: https://github.com/HelgeSverre/rust-vst3-host/issues/48
+[#49]: https://github.com/HelgeSverre/rust-vst3-host/issues/49
+[#50]: https://github.com/HelgeSverre/rust-vst3-host/issues/50
+[#51]: https://github.com/HelgeSverre/rust-vst3-host/issues/51
+[#52]: https://github.com/HelgeSverre/rust-vst3-host/issues/52
+[#53]: https://github.com/HelgeSverre/rust-vst3-host/issues/53
+[#54]: https://github.com/HelgeSverre/rust-vst3-host/issues/54
+[#55]: https://github.com/HelgeSverre/rust-vst3-host/issues/55
 [#68]: https://github.com/HelgeSverre/rust-vst3-host/issues/68
 [jasonstaczek]: https://github.com/jasonstaczek
 [TY17-write]: https://github.com/TY17-write

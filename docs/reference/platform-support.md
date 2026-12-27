@@ -3,7 +3,7 @@
 | Platform | Loading & audio | Plugin editor window | Notes |
 | --- | --- | --- | --- |
 | macOS | Working, exercised against real third-party plugins and the bundled TestSynth | Standalone window + native embedded (`PluginWindow`, `EmbeddedEditor`) + isolated helper editor | Primary development platform. |
-| Windows | Builds + tested in CI with the bundled TestSynth (incl. x86/x64/ARM64/ARM64EC/ARM64X PE selection) | Standalone window exercised in CI (per-monitor DPI chrome + bounded `WM_TIMER` servicing); embedded & isolated helper editors implemented | Loading uses the Win32 module path with shared canonical-path leases. |
+| Windows | Builds + tested in CI and on Windows Server 2022 with the bundled TestSynth/TestEffect (incl. x86/x64/ARM64/ARM64EC/ARM64X PE selection & EcoQoS opt-out) | Standalone window exercised in CI (per-monitor DPI chrome + bounded `WM_TIMER` servicing); isolated helper editor + SHM RT IPC verified on Windows Server 2022; embedded editor implemented (`AttachThreadInput` cross-thread support) | Loading uses the Win32 module path with shared canonical-path leases. |
 | Linux | Builds + tested in CI with the bundled TestSynth (keeps unloaded `.so` modules mapped to avoid plugin-thread exit segfaults) | X11/XCB standalone window with XEmbed 0.5 + host-context `IRunLoop` + buffered X11 servicing + isolated helper editor exercised under Xvfb; embedding implemented | Native editor support requires X11/XCB; Wayland handles are unsupported. |
 
 CI builds and tests all three platforms. It builds the repository's TestSynth VST3 fixture
@@ -17,8 +17,8 @@ platform.
   experimental. Wayland window handles return an error.
 - **Process isolation** (sidecar `vst3-host-helper` or opt-in self-reexec mode, protocol v2
   handshake, isolated standalone editors, and opt-in bounded shared-memory realtime audio
-  transport via `realtime_ipc`) is exercised on macOS and Linux (under Xvfb); the Windows
-  helper desktop loop and shared-memory mapping are implemented and cross-compile verified.
+  transport via `realtime_ipc`) is exercised end-to-end on macOS, Linux (under Xvfb), and
+  Windows Server 2022 (including helper crash recovery and output-MIDI parity).
 
 > **Windows/Linux third-party plugins.** CI opens the bundled TestSynth editor through the
 > Win32 and X11/XCB standalone-window paths. Broader real-world plugin coverage is still
