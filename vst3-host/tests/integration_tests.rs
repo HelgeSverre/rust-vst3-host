@@ -60,30 +60,36 @@ fn hardware_audio_enabled() -> bool {
 
 /// Helper to find a test plugin
 fn find_test_plugin() -> Option<PluginInfo> {
-    // Prefer the bundled Dexed (free, no license) and read it with the *lightweight*
+    // Prefer our in-repo test plugin or bundled Dexed (free, no license) via the lightweight
     // metadata path. `discover_plugins()` instantiates EVERY installed plugin, and some
     // licensed system plugins abort the whole test binary with an uncatchable C++ exception
-    // during their license check — so only fall back to discovery if the bundle is missing.
-    let bundled = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_plugins/Dexed.vst3");
-    if std::path::Path::new(bundled).exists() {
-        if let Ok(info) = vst3_host::simple::get_plugin_info(bundled) {
-            println!(
-                "Using bundled test plugin: {} by {}",
-                info.name, info.vendor
-            );
-            return Some(info);
+    // during their license check — so only fall back to safe discovery if neither is present.
+    for bundled in [
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test_plugins/TestSynth.vst3"
+        ),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../test_plugins/Dexed.vst3"),
+    ] {
+        if std::path::Path::new(bundled).exists() {
+            if let Ok(info) = vst3_host::simple::get_plugin_info(bundled) {
+                println!(
+                    "Using bundled test plugin: {} by {}",
+                    info.name, info.vendor
+                );
+                return Some(info);
+            }
         }
     }
 
-    // Try to find common free VST3 plugins
-    let test_plugins = [
-        "Vital",            // Vital synthesizer
-        "Surge XT Effects", // Surge XT Effects
-        "Surge XT",         // Surge XT synthesizer
-        "Dexed",            // Dexed FM synthesizer
-        "TAL-NoiseMaker",   // TAL NoiseMaker
-        "OB-Xd",            // OB-Xd synthesizer
-    ];
+    if let Ok(env_path) = std::env::var("VST3_TEST_PLUGIN") {
+        if std::path::Path::new(&env_path).exists() {
+            if let Ok(info) = vst3_host::simple::get_plugin_info(&env_path) {
+                println!("Using VST3_TEST_PLUGIN: {} by {}", info.name, info.vendor);
+                return Some(info);
+            }
+        }
+    }
 
     let host = Vst3Host::new().ok()?;
     // Out-of-process: an in-process scan instantiates every installed plugin, and a licensed one
@@ -95,15 +101,6 @@ fn find_test_plugin() -> Option<PluginInfo> {
         .map(|d| d.info)
         .collect();
 
-    // Try to find one of our preferred test plugins
-    for test_name in &test_plugins {
-        if let Some(plugin) = plugins.iter().find(|p| p.name.contains(test_name)) {
-            println!("Found test plugin: {} by {}", plugin.name, plugin.vendor);
-            return Some(plugin.clone());
-        }
-    }
-
-    // Return any plugin if none of the test plugins are found
     if let Some(plugin) = plugins.into_iter().next() {
         println!(
             "Using available plugin: {} by {}",
@@ -807,38 +804,37 @@ fn test_parameter_automation_changes_audio() {
 
 /// Track D: MIDI a plugin emits is captured across the process-isolation boundary.
 ///
-/// Needs a MIDI-*emitting* plugin (arpeggiator/sequencer that produces output without GUI
-/// configuration). The bundled Dexed does not emit, and common installed sequencers
-/// (HY-MPS3, TranceEngine) emit nothing until a pattern is programmed in their GUI — so on
-/// most machines this can only assert the boundary doesn't *fabricate or drop* MIDI relative
-/// to the in-process path (parity), which it does by running the same capture code. If a
-/// real emitter is present it additionally asserts events actually cross. The wire format
-/// itself is covered deterministically by `process_isolation::wire_tests`.
+/// Exercises MIDI output parity across process isolation using the in-repo `TestEffect` class,
+/// which deterministically echoes incoming NoteOn/NoteOff events transposed up one octave onto
+/// `outputEvents`. Both in-process and isolated runs must yield the exact same non-empty events.
 #[cfg(feature = "process-isolation")]
 #[test]
-#[ignore = "Requires the helper binary; a real emitter only if one is installed"]
+#[ignore = "Requires test_plugins/TestSynth.vst3 (just test-plugin) and the helper binary"]
 fn test_isolation_output_midi_parity() {
+    const TEST_EFFECT_UID: &str = "5445535453594E544546464500000001";
     let _plugin_guard = plugin_guard();
-    // Drive the SAME plugin in-process and isolated with identical input; the isolated
-    // output MIDI must equal the in-process output MIDI (the boundary must be transparent).
-    let candidates = [
-        "/Library/Audio/Plug-Ins/VST3/HY-MPS3 free.vst3",
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../test_plugins/Dexed.vst3"),
-    ];
-    let Some(path) = candidates.iter().find(|p| std::path::Path::new(p).exists()) else {
-        println!("No candidate plugin installed, skipping");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../test_plugins/TestSynth.vst3"
+    );
+    if !std::path::Path::new(path).exists() {
+        println!("TestSynth.vst3 not found at {path} — run `just test-plugin`, skipping");
         return;
-    };
+    }
 
     fn drive(host: &mut Vst3Host, path: &str) -> Vec<MidiEvent> {
-        let mut plugin = load_isolated_retry(host, path);
+        let mut plugin = host
+            .load_plugin_class(path, TEST_EFFECT_UID)
+            .expect("load TestEffect class");
         plugin.start_processing().expect("start");
         for note in [60, 64, 67] {
-            let _ = plugin.send_midi_note(note, 100, MidiChannel::Ch1);
+            plugin
+                .send_midi_note(note, 100, MidiChannel::Ch1)
+                .expect("send note");
         }
         let mut out = Vec::new();
-        for _ in 0..200 {
-            let mut buffers = AudioBuffers::new(0, 2, 512, 48000.0);
+        for _ in 0..4 {
+            let mut buffers = AudioBuffers::new(2, 2, 512, 48000.0);
             plugin.process_audio(&mut buffers).expect("process");
             out.extend(plugin.take_output_midi());
         }
@@ -857,18 +853,30 @@ fn test_isolation_output_midi_parity() {
     let iso_events = drive(&mut iso, path);
 
     assert_eq!(
+        in_events.len(),
+        3,
+        "TestEffect should deterministically echo 3 transposed NoteOn events: {in_events:?}"
+    );
+    assert_eq!(
         in_events, iso_events,
         "isolated output MIDI must match in-process for the same input"
     );
+    for (event, expected_note) in in_events.iter().zip([72u8, 76, 79]) {
+        assert!(
+            matches!(
+                event,
+                MidiEvent::NoteOn {
+                    channel: MidiChannel::Ch1,
+                    note,
+                    ..
+                } if *note == expected_note
+            ),
+            "expected transposed NoteOn {expected_note}, got {event:?}"
+        );
+    }
     println!(
-        "Output-MIDI parity holds across the boundary ({} event(s)){}",
-        in_events.len(),
-        if in_events.is_empty() {
-            " — note: this plugin emits nothing without configuration, so the cross-boundary \
-             data path is exercised but not observed carrying events"
-        } else {
-            ""
-        }
+        "Output-MIDI parity holds across the boundary ({} echoed event(s))",
+        in_events.len()
     );
 }
 
@@ -1017,63 +1025,46 @@ fn test_isolation_dead_helper_errors_fast() {
 }
 
 #[test]
-#[ignore = "Requires free VST3 synths to be installed"]
-fn test_specific_free_plugins() {
+#[ignore = "Requires test_plugins/ (e.g. `just test-plugin`) or VST3_TEST_PLUGIN"]
+fn test_bundled_plugins_basic_lifecycle() {
     let _plugin_guard = plugin_guard();
-    // `mut` for the `load_plugin` calls further down; the scan itself only needs `&self`.
     let mut host = Vst3Host::new().expect("Failed to create host");
-    // Out-of-process (see `find_test_plugin`): an in-process scan can abort the test binary.
-    let plugins: Vec<PluginInfo> = host
-        .discover_plugins_safe()
-        .plugins
-        .into_iter()
-        .map(|d| d.info)
-        .collect();
-
-    // Check for specific free plugins
-    let free_plugins = [
-        ("Vital", "Matt Tytel"),
-        ("Surge XT", "Surge Synth Team"),
-        ("Dexed", "Digital Suburban"),
-        ("OB-Xd", "discoDSP"),
+    let mut candidates = vec![
+        std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test_plugins/TestSynth.vst3"
+        )),
+        std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test_plugins/Dexed.vst3"
+        )),
     ];
+    if let Ok(env_path) = std::env::var("VST3_TEST_PLUGIN") {
+        candidates.push(std::path::PathBuf::from(env_path));
+    }
 
-    for (name, _vendor) in &free_plugins {
-        if let Some(plugin) = plugins.iter().find(|p| p.name.contains(name)) {
-            println!(
-                "Found {}: {} by {} v{}",
-                name, plugin.name, plugin.vendor, plugin.version
-            );
-
-            // Try to load it
-            match host.load_plugin(&plugin.path) {
-                Ok(mut loaded) => {
-                    println!("  - Successfully loaded");
-                    println!(
-                        "  - Audio I/O: {}x{}",
-                        plugin.audio_inputs, plugin.audio_outputs
-                    );
-                    println!(
-                        "  - MIDI: {}",
-                        if plugin.has_midi_input { "Yes" } else { "No" }
-                    );
-                    println!(
-                        "  - Parameters: {}",
-                        loaded.get_parameters().unwrap_or_default().len()
-                    );
-
-                    // Test basic operations
-                    if loaded.start_processing().is_ok() {
-                        println!("  - Processing started successfully");
-                        loaded.stop_processing().ok();
-                    }
-                }
-                Err(e) => {
-                    println!("  - Failed to load: {}", e);
-                }
-            }
-            println!();
-        }
+    let mut tested = 0usize;
+    for path in candidates.into_iter().filter(|p| p.exists()) {
+        let mut loaded = host
+            .load_plugin(&path)
+            .unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
+        let info = loaded.info().clone();
+        println!(
+            "Loaded {} by {} v{} ({}x{}, MIDI in={}, params={})",
+            info.name,
+            info.vendor,
+            info.version,
+            info.audio_inputs,
+            info.audio_outputs,
+            info.has_midi_input,
+            loaded.get_parameters().unwrap_or_default().len()
+        );
+        loaded.start_processing().expect("start processing");
+        loaded.stop_processing().expect("stop processing");
+        tested += 1;
+    }
+    if tested == 0 {
+        println!("No bundled test plugins present, skipping");
     }
 }
 

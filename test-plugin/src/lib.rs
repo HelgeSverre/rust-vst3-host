@@ -64,6 +64,8 @@ use vst3::{uid, Class, ComRef, ComWrapper, Steinberg::Vst::*, Steinberg::*};
 const PLUGIN_NAME: &str = "VST3 Host Test Synth";
 /// Display name of the single-component audio class (factory class index 3).
 const SINGLE_PLUGIN_NAME: &str = "VST3 Host Test Synth (Single)";
+/// Display name of the single-component stereo effect + MIDI echo class (factory class index 4).
+const EFFECT_PLUGIN_NAME: &str = "VST3 Host Test Effect";
 
 /// Advertised latency/tail (samples). Nonzero on purpose — host tests assert these exact
 /// values to prove the accessors really reach the plugin (in-process and over IPC).
@@ -2518,6 +2520,345 @@ impl IEditControllerTrait for TestSynthSingle {
     }
 }
 
+/// Single-component stereo audio effect + MIDI echo class (factory class index 4).
+///
+/// Gives the host test suite a deterministic, cross-platform stereo audio-input effect and
+/// MIDI-output emitter without depending on any third-party system plugins:
+/// - 1 stereo audio input bus + 1 stereo audio output bus, scaled by parameter 0 (`Gain`, default 0.5).
+/// - 1 MIDI event input bus + 1 MIDI event output bus; incoming NoteOn/NoteOff events are echoed
+///   to `outputEvents` transposed up by one octave (+12 semitones, clamped to 127).
+struct TestEffect {
+    gain_bits: AtomicU32,
+}
+
+impl Class for TestEffect {
+    type Interfaces = (IComponent, IAudioProcessor, IEditController);
+}
+
+impl TestEffect {
+    const CID: TUID = uid(0x54455354, 0x53594E54, 0x45464645, 0x00000001);
+    const GAIN_PARAM_ID: u32 = 0;
+    const DEFAULT_GAIN: f32 = 0.5;
+
+    fn new() -> Self {
+        Self {
+            gain_bits: AtomicU32::new(Self::DEFAULT_GAIN.to_bits()),
+        }
+    }
+
+    fn gain(&self) -> f32 {
+        f32::from_bits(self.gain_bits.load(Ordering::Acquire))
+    }
+
+    fn set_gain(&self, value: f64) {
+        let clamped = (value.clamp(0.0, 1.0)) as f32;
+        self.gain_bits.store(clamped.to_bits(), Ordering::Release);
+    }
+}
+
+impl IPluginBaseTrait for TestEffect {
+    unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+        kResultOk
+    }
+    unsafe fn terminate(&self) -> tresult {
+        kResultOk
+    }
+}
+
+impl IComponentTrait for TestEffect {
+    unsafe fn getControllerClassId(&self, _class_id: *mut TUID) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
+        kResultOk
+    }
+    unsafe fn getBusCount(&self, media_type: MediaType, dir: BusDirection) -> i32 {
+        match (media_type as MediaTypes, dir as BusDirections) {
+            (MediaTypes_::kAudio, BusDirections_::kInput | BusDirections_::kOutput) => 1,
+            (MediaTypes_::kEvent, BusDirections_::kInput | BusDirections_::kOutput) => 1,
+            _ => 0,
+        }
+    }
+    unsafe fn getBusInfo(
+        &self,
+        media_type: MediaType,
+        dir: BusDirection,
+        index: i32,
+        bus: *mut BusInfo,
+    ) -> tresult {
+        if index != 0 {
+            return kInvalidArgument;
+        }
+        let (channels, name) = match (media_type as MediaTypes, dir as BusDirections) {
+            (MediaTypes_::kAudio, BusDirections_::kInput) => (2, "Input"),
+            (MediaTypes_::kAudio, BusDirections_::kOutput) => (2, "Output"),
+            (MediaTypes_::kEvent, BusDirections_::kInput) => (16, "Event In"),
+            (MediaTypes_::kEvent, BusDirections_::kOutput) => (16, "Event Out"),
+            _ => return kInvalidArgument,
+        };
+        let bus = &mut *bus;
+        bus.mediaType = media_type;
+        bus.direction = dir;
+        bus.channelCount = channels;
+        copy_wstring(name, &mut bus.name);
+        bus.busType = BusTypes_::kMain as BusType;
+        bus.flags = BusInfo_::BusFlags_::kDefaultActive as u32;
+        kResultOk
+    }
+    unsafe fn getRoutingInfo(&self, _i: *mut RoutingInfo, _o: *mut RoutingInfo) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn activateBus(&self, _m: MediaType, _d: BusDirection, _i: i32, _s: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn setActive(&self, _state: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn setState(&self, stream: *mut IBStream) -> tresult {
+        let mut buf = [0u8; 4];
+        let Some(stream) = ComRef::from_raw(stream) else {
+            return kResultFalse;
+        };
+        let mut read = 0i32;
+        if stream.read(buf.as_mut_ptr() as *mut c_void, 4, &mut read) != kResultOk || read != 4 {
+            return kResultFalse;
+        }
+        let value = f32::from_le_bytes(buf);
+        if value.is_finite() {
+            self.set_gain(f64::from(value));
+            kResultOk
+        } else {
+            kResultFalse
+        }
+    }
+    unsafe fn getState(&self, stream: *mut IBStream) -> tresult {
+        let bytes = self.gain().to_le_bytes();
+        if stream_write_all(stream, &bytes) {
+            kResultOk
+        } else {
+            kResultFalse
+        }
+    }
+}
+
+impl IAudioProcessorTrait for TestEffect {
+    unsafe fn setBusArrangements(
+        &self,
+        inputs: *mut SpeakerArrangement,
+        num_ins: i32,
+        outputs: *mut SpeakerArrangement,
+        num_outs: i32,
+    ) -> tresult {
+        if num_ins != 1
+            || num_outs != 1
+            || inputs.is_null()
+            || outputs.is_null()
+            || *inputs != SpeakerArr::kStereo
+            || *outputs != SpeakerArr::kStereo
+        {
+            return kResultFalse;
+        }
+        kResultTrue
+    }
+    unsafe fn getBusArrangement(
+        &self,
+        dir: BusDirection,
+        index: i32,
+        arr: *mut SpeakerArrangement,
+    ) -> tresult {
+        if index == 0
+            && matches!(
+                dir as BusDirections,
+                BusDirections_::kInput | BusDirections_::kOutput
+            )
+        {
+            *arr = SpeakerArr::kStereo;
+            kResultOk
+        } else {
+            kInvalidArgument
+        }
+    }
+    unsafe fn canProcessSampleSize(&self, size: i32) -> tresult {
+        match size as SymbolicSampleSizes {
+            SymbolicSampleSizes_::kSample32 => kResultOk,
+            _ => kNotImplemented,
+        }
+    }
+    unsafe fn getLatencySamples(&self) -> u32 {
+        0
+    }
+    unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+        kResultOk
+    }
+    unsafe fn setProcessing(&self, _state: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn process(&self, data: *mut ProcessData) -> tresult {
+        let data = &*data;
+
+        if let Some(changes) = ComRef::from_raw(data.inputParameterChanges) {
+            for i in 0..changes.getParameterCount() {
+                let Some(queue) = ComRef::from_raw(changes.getParameterData(i)) else {
+                    continue;
+                };
+                if queue.getParameterId() != Self::GAIN_PARAM_ID {
+                    continue;
+                }
+                let points = queue.getPointCount();
+                if points > 0 {
+                    let mut offset = 0i32;
+                    let mut value = 0.0f64;
+                    if queue.getPoint(points - 1, &mut offset, &mut value) == kResultOk {
+                        self.set_gain(value);
+                    }
+                }
+            }
+        }
+
+        // Echo NoteOn/NoteOff events transposed up one octave onto outputEvents.
+        if let (Some(in_events), Some(out_events)) = (
+            ComRef::from_raw(data.inputEvents),
+            ComRef::from_raw(data.outputEvents),
+        ) {
+            let count = in_events.getEventCount();
+            for i in 0..count {
+                let mut ev: Event = std::mem::zeroed();
+                if in_events.getEvent(i, &mut ev) != kResultOk {
+                    continue;
+                }
+                match ev.r#type as u32 {
+                    t if t == Event_::EventTypes_::kNoteOnEvent as u32 => {
+                        let mut echoed = ev;
+                        echoed.busIndex = 0;
+                        echoed.__field0.noteOn.pitch = (echoed.__field0.noteOn.pitch + 12).min(127);
+                        let _ = out_events.addEvent(&mut echoed);
+                    }
+                    t if t == Event_::EventTypes_::kNoteOffEvent as u32 => {
+                        let mut echoed = ev;
+                        echoed.busIndex = 0;
+                        echoed.__field0.noteOff.pitch =
+                            (echoed.__field0.noteOff.pitch + 12).min(127);
+                        let _ = out_events.addEvent(&mut echoed);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let num_samples = data.numSamples.max(0) as usize;
+        if num_samples == 0 || data.numOutputs < 1 || data.outputs.is_null() {
+            return kResultOk;
+        }
+        let gain = self.gain();
+        let out_bus = &*data.outputs;
+        let out_channels = out_bus.numChannels.max(0) as usize;
+        if out_channels == 0 || out_bus.__field0.channelBuffers32.is_null() {
+            return kResultOk;
+        }
+        let out_ptrs = slice::from_raw_parts(out_bus.__field0.channelBuffers32, out_channels);
+
+        let in_ptrs: &[*mut f32] = if data.numInputs >= 1 && !data.inputs.is_null() {
+            let in_bus = &*data.inputs;
+            let in_channels = in_bus.numChannels.max(0) as usize;
+            if in_channels > 0 && !in_bus.__field0.channelBuffers32.is_null() {
+                slice::from_raw_parts(in_bus.__field0.channelBuffers32, in_channels)
+            } else {
+                &[]
+            }
+        } else {
+            &[]
+        };
+
+        for (ch, &out_ptr) in out_ptrs.iter().enumerate() {
+            if out_ptr.is_null() {
+                continue;
+            }
+            if let Some(&in_ptr) = in_ptrs.get(ch) {
+                if !in_ptr.is_null() {
+                    for i in 0..num_samples {
+                        *out_ptr.add(i) = *in_ptr.add(i) * gain;
+                    }
+                    continue;
+                }
+            }
+            for i in 0..num_samples {
+                *out_ptr.add(i) = 0.0;
+            }
+        }
+        kResultOk
+    }
+    unsafe fn getTailSamples(&self) -> u32 {
+        0
+    }
+}
+
+impl IEditControllerTrait for TestEffect {
+    unsafe fn setComponentState(&self, _stream: *mut IBStream) -> tresult {
+        kResultOk
+    }
+    unsafe fn setState(&self, _stream: *mut IBStream) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn getState(&self, _stream: *mut IBStream) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn getParameterCount(&self) -> i32 {
+        1
+    }
+    unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
+        if index != 0 {
+            return kInvalidArgument;
+        }
+        let info = &mut *info;
+        *info = std::mem::zeroed();
+        info.id = Self::GAIN_PARAM_ID;
+        copy_wstring("Gain", &mut info.title);
+        copy_wstring("Gain", &mut info.shortTitle);
+        copy_wstring("", &mut info.units);
+        info.stepCount = 0;
+        info.defaultNormalizedValue = f64::from(Self::DEFAULT_GAIN);
+        info.unitId = 0;
+        info.flags = ParameterInfo_::ParameterFlags_::kCanAutomate as i32;
+        kResultOk
+    }
+    unsafe fn getParamStringByValue(&self, id: u32, v: f64, s: *mut String128) -> tresult {
+        if id != Self::GAIN_PARAM_ID {
+            return kNotImplemented;
+        }
+        copy_wstring(&format!("{:.2}", v), &mut *s);
+        kResultOk
+    }
+    unsafe fn getParamValueByString(&self, _id: u32, _s: *mut TChar, _v: *mut f64) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn normalizedParamToPlain(&self, _id: u32, v: f64) -> f64 {
+        v
+    }
+    unsafe fn plainParamToNormalized(&self, _id: u32, v: f64) -> f64 {
+        v
+    }
+    unsafe fn getParamNormalized(&self, id: u32) -> f64 {
+        if id == Self::GAIN_PARAM_ID {
+            f64::from(self.gain())
+        } else {
+            0.0
+        }
+    }
+    unsafe fn setParamNormalized(&self, id: u32, v: f64) -> tresult {
+        if id != Self::GAIN_PARAM_ID {
+            return kResultFalse;
+        }
+        self.set_gain(v);
+        kResultOk
+    }
+    unsafe fn setComponentHandler(&self, _h: *mut IComponentHandler) -> tresult {
+        kResultOk
+    }
+    unsafe fn createView(&self, _name: *const c_char) -> *mut IPlugView {
+        ptr::null_mut()
+    }
+}
+
 struct TestSynthCompatibility;
 
 impl TestSynthCompatibility {
@@ -2530,12 +2871,14 @@ impl Class for TestSynthCompatibility {
 
 impl IPluginCompatibilityTrait for TestSynthCompatibility {
     unsafe fn getCompatibilityJSON(&self, stream: *mut IBStream) -> tresult {
-        // Array form is required by IPluginCompatibility. Comments and trailing commas prove
-        // the host takes the same bounded JSON5 path as moduleinfo.json.
+        // Array form is required by IPluginCompatibility. Comments, trailing commas, and a
+        // self-referencing entry in Old[0] alongside a valid predecessor prove the host takes
+        // the same bounded JSON5 + self-reference-skipping path as moduleinfo.json.
         let json = br#"[
             {
                 "New": "5445535453594E5450524F4300000001",
                 "Old": [
+                    "5445535453594E5450524F4300000001",
                     "4F4C44504C5547494E43494400000001",
                 ],
             },
@@ -2567,7 +2910,7 @@ impl IPluginFactoryTrait for Factory {
         kResultOk
     }
     unsafe fn countClasses(&self) -> i32 {
-        4
+        5
     }
     unsafe fn getClassInfo(&self, index: i32, info: *mut PClassInfo) -> tresult {
         let info = &mut *info;
@@ -2593,13 +2936,20 @@ impl IPluginFactoryTrait for Factory {
                 copy_cstring("TestSynth Compatibility", &mut info.name);
                 kResultOk
             }
-            // The single-component variant deliberately comes last: a host that asks for no
+            // Secondary audio classes deliberately come after index 0: a host that asks for no
             // particular class must still get the dual-object synth at index 0.
             3 => {
                 info.cid = TestSynthSingle::CID;
                 info.cardinality = PClassInfo_::ClassCardinality_::kManyInstances as i32;
                 copy_cstring("Audio Module Class", &mut info.category);
                 copy_cstring(SINGLE_PLUGIN_NAME, &mut info.name);
+                kResultOk
+            }
+            4 => {
+                info.cid = TestEffect::CID;
+                info.cardinality = PClassInfo_::ClassCardinality_::kManyInstances as i32;
+                copy_cstring("Audio Module Class", &mut info.category);
+                copy_cstring(EFFECT_PLUGIN_NAME, &mut info.name);
                 kResultOk
             }
             _ => kInvalidArgument,
@@ -2627,6 +2977,11 @@ impl IPluginFactoryTrait for Factory {
             ),
             TestSynthSingle::CID => Some(
                 ComWrapper::new(TestSynthSingle::new())
+                    .to_com_ptr::<FUnknown>()
+                    .unwrap(),
+            ),
+            TestEffect::CID => Some(
+                ComWrapper::new(TestEffect::new())
                     .to_com_ptr::<FUnknown>()
                     .unwrap(),
             ),

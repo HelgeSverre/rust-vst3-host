@@ -1575,24 +1575,15 @@ fn test_render_to_wav_produces_audio() {
     println!("rendered {} bytes, peak {peak:.3}", bytes.len());
 }
 
-/// Offline effect-input path: feed a loud signal through an effect plugin and confirm the
-/// input reaches the plugin's DSP — output with signal must exceed output with silence.
-/// This verifies the audio-input plumbing (used by `play_with_input`) without a live device.
+/// Offline effect-input path: feed a loud signal through the in-repo `TestEffect` class and
+/// confirm the input reaches the plugin's DSP — output with signal must exceed output with
+/// silence. This verifies the audio-input plumbing (used by `play_with_input`) without a live
+/// device or any third-party plugin.
 #[test]
-#[ignore = "Requires an effect VST3 (Surge XT Effects / Valhalla) installed"]
+#[ignore = "Requires the bundled TestSynth (just test-plugin)"]
 fn test_effect_processes_audio_input() {
     let _guard = plugin_guard();
-    // Effects are free system plugins; load by known path (not discovery) to stay safe.
-    let candidates = [
-        "/Library/Audio/Plug-Ins/VST3/Surge XT Effects.vst3",
-        "/Library/Audio/Plug-Ins/VST3/ValhallaSupermassive.vst3",
-    ];
-    let Some(path) = candidates
-        .iter()
-        .find(|p| std::path::Path::new(p).exists())
-        .copied()
-    else {
-        println!("No effect plugin installed, skipping");
+    let Some(path) = test_synth_path() else {
         return;
     };
 
@@ -1601,7 +1592,9 @@ fn test_effect_processes_audio_input() {
         .block_size(512)
         .build()
         .expect("build host");
-    let mut plugin = host.load_plugin(path).expect("load effect");
+    let mut plugin = host
+        .load_plugin_class(path, EFFECT_CLASS_UID)
+        .expect("load TestEffect class");
     assert!(
         plugin.info().audio_inputs > 0,
         "expected an effect with audio inputs"
@@ -2397,11 +2390,12 @@ fn ragged_channel_lengths_do_not_panic() {
 // is a power of two, so the decoding below is exact and needs no tolerance.
 // ---------------------------------------------------------------------------
 
-/// The two audio classes TestSynth's factory exports, in factory order. Canonical
+/// The three audio classes TestSynth's factory exports, in factory order. Canonical
 /// (separator-free) FUID text: identical on every platform, because the host un-swaps the
 /// Windows COM byte order when it formats a class id.
 const DUAL_CLASS_UID: &str = "5445535453594E5450524F4300000001";
 const SINGLE_CLASS_UID: &str = "5445535453594E5453494E4700000001";
+const EFFECT_CLASS_UID: &str = "5445535453594E544546464500000001";
 
 const EDITOR_ATTACHED_PARAM_ID: u32 = 1000;
 const EDITOR_WIDTH_PARAM_ID: u32 = 1001;
@@ -2512,8 +2506,8 @@ fn test_testsynth_factory_audio_classes_load_by_uid() {
     println!("TestSynth audio classes: {discovered:?}");
     assert_eq!(
         discovered,
-        vec![DUAL_CLASS_UID, SINGLE_CLASS_UID],
-        "discovery must enumerate both audio classes, dual-object one first"
+        vec![DUAL_CLASS_UID, SINGLE_CLASS_UID, EFFECT_CLASS_UID],
+        "discovery must enumerate all three audio classes, dual-object one first"
     );
 
     for class in &audio_classes {
