@@ -1,13 +1,15 @@
 //! Internal COM interface implementations for VST3
 
+use crate::host::ConnectionPolicy;
 use crate::midi::{PluginEvent, PluginEventData, MAX_EVENT_PAYLOAD_BYTES, MAX_EVENT_TEXT_UNITS};
 use crate::plugin::StateContext;
+use crossbeam_queue::ArrayQueue;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::{self, ThreadId};
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface, Steinberg::Vst::*, Steinberg::*};
 
@@ -335,10 +337,122 @@ pub fn create_host_application() -> ComWrapper<HostApplication> {
 /// emit thousands of lines a second.
 const DROP_LOG_INTERVAL: u64 = 256;
 
-/// How many off-thread messages one direction holds for the control thread. A plugin that
-/// sends meter data every block fills this between two pumps; the oldest are dropped, so
-/// memory stays bounded even if the host never pumps.
+/// How many off-thread messages one direction holds for the control thread.
 const MAX_QUEUED_MESSAGES: usize = 256;
+
+/// Maximum total snapshotted payload bytes queued per direction across all pending off-thread
+/// messages. Bounds memory even when a plugin emits large binary payloads without the host
+/// pumping `service_host_requests`.
+const MAX_QUEUED_MESSAGE_BYTES: usize = 512 * 1024;
+
+/// Maximum payload bytes copied for a single off-thread message snapshot. Prevents a single
+/// huge binary attribute from stalling a realtime callback or monopolizing the queue budget.
+const MAX_MESSAGE_SNAPSHOT_BYTES: usize = 64 * 1024;
+
+/// Maximum attribute entries copied for a single off-thread message snapshot, bounding
+/// iteration and allocation work on the sending thread.
+const MAX_MESSAGE_ATTRIBUTES: usize = 64;
+
+/// Maximum byte length of a snapshotted message ID (excluding NUL terminator).
+const MAX_MESSAGE_ID_BYTES: usize = 256;
+
+/// Steady-state byte capacity kept when recycling delivered snapshot buffers on the control
+/// thread, so one-off large messages do not pin 64 KiB in every spare slot indefinitely.
+const MAX_SPARE_SNAPSHOT_CAPACITY: usize = 4 * 1024;
+
+/// Diagnostic counters for off-thread `IConnectionPoint::notify` handling.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionMessageStats {
+    /// Off-thread messages accepted into the bounded control-thread queue.
+    pub queued: u64,
+    /// Queued off-thread messages delivered to the destination on the control thread.
+    pub delivered: u64,
+    /// Off-thread messages rejected because they were not host-created (`IAttributeList`
+    /// cannot enumerate keys on plugin-owned `IMessage` implementations).
+    pub dropped_unsupported: u64,
+    /// Off-thread messages rejected because a non-waiting `try_lock` observed contention,
+    /// avoiding blocking a realtime thread.
+    pub dropped_contended: u64,
+    /// Off-thread messages rejected because their ID, attribute count, or total payload
+    /// exceeded the snapshot bounds.
+    pub dropped_oversized: u64,
+    /// Off-thread messages rejected because the queue hit [`MAX_QUEUED_MESSAGES`] or
+    /// [`MAX_QUEUED_MESSAGE_BYTES`].
+    pub dropped_full: u64,
+    /// Off-thread messages rejected after the connection was closed/disconnected.
+    pub dropped_closed: u64,
+    /// Already-queued off-thread messages discarded when the connection closed before pump.
+    pub discarded_on_close: u64,
+}
+
+impl ConnectionMessageStats {
+    /// Total rejected off-thread messages across all failure categories.
+    pub fn total_dropped(&self) -> u64 {
+        self.dropped_unsupported
+            .saturating_add(self.dropped_contended)
+            .saturating_add(self.dropped_oversized)
+            .saturating_add(self.dropped_full)
+            .saturating_add(self.dropped_closed)
+    }
+
+    fn saturating_add(self, other: Self) -> Self {
+        Self {
+            queued: self.queued.saturating_add(other.queued),
+            delivered: self.delivered.saturating_add(other.delivered),
+            dropped_unsupported: self
+                .dropped_unsupported
+                .saturating_add(other.dropped_unsupported),
+            dropped_contended: self
+                .dropped_contended
+                .saturating_add(other.dropped_contended),
+            dropped_oversized: self
+                .dropped_oversized
+                .saturating_add(other.dropped_oversized),
+            dropped_full: self.dropped_full.saturating_add(other.dropped_full),
+            dropped_closed: self.dropped_closed.saturating_add(other.dropped_closed),
+            discarded_on_close: self
+                .discarded_on_close
+                .saturating_add(other.discarded_on_close),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ConnectionMessageCounters {
+    queued: AtomicU64,
+    delivered: AtomicU64,
+    dropped_unsupported: AtomicU64,
+    dropped_contended: AtomicU64,
+    dropped_oversized: AtomicU64,
+    dropped_full: AtomicU64,
+    dropped_closed: AtomicU64,
+    discarded_on_close: AtomicU64,
+}
+
+impl ConnectionMessageCounters {
+    fn snapshot(&self) -> ConnectionMessageStats {
+        ConnectionMessageStats {
+            queued: self.queued.load(Ordering::Relaxed),
+            delivered: self.delivered.load(Ordering::Relaxed),
+            dropped_unsupported: self.dropped_unsupported.load(Ordering::Relaxed),
+            dropped_contended: self.dropped_contended.load(Ordering::Relaxed),
+            dropped_oversized: self.dropped_oversized.load(Ordering::Relaxed),
+            dropped_full: self.dropped_full.load(Ordering::Relaxed),
+            dropped_closed: self.dropped_closed.load(Ordering::Relaxed),
+            discarded_on_close: self.discarded_on_close.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Non-waiting mutex acquisition that recovers poisoned locks (matching host conventions)
+/// while returning `None` immediately on contention so realtime callbacks never stall.
+fn try_lock_or_recover<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poison)) => Some(poison.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
 
 /// Host-side connection point which prevents processor-thread messages from invoking the
 /// controller directly.
@@ -354,25 +468,42 @@ const MAX_QUEUED_MESSAGES: usize = 256;
 /// # Messages sent from another thread
 ///
 /// VST3 requires `notify` on the UI thread, but plugins send from their processor thread or a
-/// worker of their own (LSP Plugins reports its latency that way). Such a message is copied —
-/// its id and attributes, so a plugin reusing the message object for its next send does no
-/// harm — and queued; [`ConnectionPair::deliver_queued`] hands the copies to the destination
-/// on the control thread, from `service_host_requests`. `notify` returns `kResultOk` for a
-/// queued message.
+/// worker of their own (LSP Plugins reports its latency that way). Such a message is copied
+/// into a compact, flat snapshot — its id and attributes, so a plugin reusing or mutating the
+/// message object for its next send does no harm — and pushed into a lock-free bounded queue;
+/// [`ConnectionPair::deliver_queued`] reconstructs and delivers the copies on the control
+/// thread, from `service_host_requests`, recycling the snapshot buffers for steady-state
+/// reuse. `notify` returns `kResultOk` for a queued message.
 ///
-/// A message is **dropped** instead, counted ([`ConnectionPair::dropped_message_count`]) and
-/// logged rate-limited, when
+/// The off-thread path never waits on a mutex (`try_lock` only) and validates size limits
+/// before copying. A message is **rejected** (`kResultFalse`), counted
+/// ([`ConnectionPair::dropped_message_count`], [`ConnectionPair::stats`]), and logged
+/// rate-limited when:
 /// - it is an `IMessage` the plugin implemented itself: `IAttributeList` cannot enumerate its
-///   keys, so only a message from the host's own `createInstance` can be copied
-///   (`notify` returns `kResultFalse`);
-/// - the queue already holds [`MAX_QUEUED_MESSAGES`]: the oldest queued copy is dropped.
+///   keys, so only a message from the host's own `createInstance` can be copied;
+/// - a non-waiting `try_lock` hits contention on the message registry or message contents;
+/// - the message exceeds [`MAX_MESSAGE_ID_BYTES`], [`MAX_MESSAGE_ATTRIBUTES`], or
+///   [`MAX_MESSAGE_SNAPSHOT_BYTES`];
+/// - the queue already holds [`MAX_QUEUED_MESSAGES`] or would exceed
+///   [`MAX_QUEUED_MESSAGE_BYTES`];
+/// - the connection has already been disconnected.
 pub struct ConnectionProxy {
     destination: Mutex<Option<ComPtr<IConnectionPoint>>>,
     control_thread: ThreadId,
-    /// Off-thread messages waiting for [`Self::deliver_queued`], oldest first.
-    queued: Mutex<std::collections::VecDeque<MessageSnapshot>>,
-    /// Messages lost: off-thread ones that could not be copied, or pushed out of a full queue.
+    /// Cleared on disconnect so off-thread producers stop queueing and delivery stops
+    /// immediately even if disconnect is triggered re-entrantly during `notify`.
+    active: AtomicBool,
+    /// Lock-free bounded FIFO of off-thread snapshots waiting for [`Self::deliver_queued`].
+    pending: ArrayQueue<MessageSnapshot>,
+    /// Total accounted payload bytes currently held inside `pending`.
+    pending_bytes: AtomicUsize,
+    /// Recycled snapshot storage returned by the control thread to minimize steady-state
+    /// allocations on off-thread sends.
+    spare: ArrayQueue<MessageSnapshot>,
+    /// Aggregate count of rejected off-thread messages (kept in sync with `counters`).
     dropped: AtomicU64,
+    /// Detailed per-reason counters.
+    counters: ConnectionMessageCounters,
     /// Which direction this proxy carries, for the drop log ("component→controller").
     direction: &'static str,
 }
@@ -386,25 +517,98 @@ impl ConnectionProxy {
         Self {
             destination: Mutex::new(Some(destination)),
             control_thread,
-            queued: Mutex::new(std::collections::VecDeque::new()),
+            active: AtomicBool::new(true),
+            pending: ArrayQueue::new(MAX_QUEUED_MESSAGES),
+            pending_bytes: AtomicUsize::new(0),
+            spare: ArrayQueue::new(MAX_QUEUED_MESSAGES),
             dropped: AtomicU64::new(0),
+            counters: ConnectionMessageCounters::default(),
             direction,
         }
     }
 
+    /// Pre-allocate recycled snapshot slots so hard-realtime callbacks can snapshot
+    /// off-thread messages without allocating on the first burst.
+    #[cfg(test)]
+    fn reserve_off_thread_snapshots(&self, count: usize, bytes_per_snapshot: usize) {
+        let count = count.min(MAX_QUEUED_MESSAGES);
+        let bytes = bytes_per_snapshot.min(MAX_MESSAGE_SNAPSHOT_BYTES);
+        for _ in 0..count {
+            if self
+                .spare
+                .push(MessageSnapshot::with_capacity(
+                    MAX_MESSAGE_ATTRIBUTES,
+                    bytes,
+                ))
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
     fn clear(&self) {
+        // SeqCst pairs with the post-push fence/load in `enqueue` so a concurrent off-thread
+        // push is either observed and drained here or observes `active == false` and drains
+        // itself.
+        self.active.store(false, Ordering::SeqCst);
         self.destination
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .take();
-        self.queued
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clear();
+        self.discard_pending(true);
+    }
+
+    fn discard_pending(&self, shrink_for_reuse: bool) {
+        while let Some(snapshot) = self.pending.pop() {
+            self.pending_bytes
+                .fetch_sub(snapshot.payload_bytes, Ordering::AcqRel);
+            self.counters
+                .discarded_on_close
+                .fetch_add(1, Ordering::Relaxed);
+            if shrink_for_reuse {
+                self.recycle_snapshot_control_thread(snapshot);
+            } else {
+                self.recycle_snapshot_off_thread(snapshot);
+            }
+        }
+    }
+
+    fn recycle_snapshot_control_thread(&self, mut snapshot: MessageSnapshot) {
+        snapshot.clear_for_reuse();
+        let _ = self.spare.push(snapshot);
+    }
+
+    fn recycle_snapshot_off_thread(&self, mut snapshot: MessageSnapshot) {
+        snapshot.clear_keeping_capacity();
+        let _ = self.spare.push(snapshot);
+    }
+
+    /// Reserve `bytes` against [`MAX_QUEUED_MESSAGE_BYTES`], returning `true` on success.
+    fn try_reserve_pending_bytes(&self, bytes: usize) -> bool {
+        let mut current = self.pending_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current
+                .checked_add(bytes)
+                .filter(|next| *next <= MAX_QUEUED_MESSAGE_BYTES)
+            else {
+                return false;
+            };
+            match self.pending_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     /// Count a lost message and log the first one plus every [`DROP_LOG_INTERVAL`]-th one.
-    fn record_drop(&self, reason: &str) {
+    fn record_drop(&self, category: &AtomicU64, reason: &str) -> tresult {
+        category.fetch_add(1, Ordering::Relaxed);
         let count = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
         if count == 1 || count % DROP_LOG_INTERVAL == 0 {
             log::warn!(
@@ -413,6 +617,7 @@ impl ConnectionProxy {
                 self.direction
             );
         }
+        kResultFalse
     }
 
     /// How many messages this proxy has lost (see the type docs for when).
@@ -420,34 +625,91 @@ impl ConnectionProxy {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Copy an off-thread message into the queue.
+    fn stats(&self) -> ConnectionMessageStats {
+        self.counters.snapshot()
+    }
+
+    #[cfg(test)]
+    fn pending_bytes(&self) -> usize {
+        self.pending_bytes.load(Ordering::Acquire)
+    }
+
+    /// Copy an off-thread message into the bounded lock-free queue without blocking.
     fn enqueue(&self, message: *mut IMessage) -> tresult {
-        let Some(snapshot) = snapshot_host_message(message) else {
-            self.record_drop(
-                "the plugin sent it off the UI thread as an IMessage it implemented itself, \
-                 which the host cannot copy for later delivery",
+        if !self.active.load(Ordering::Acquire) {
+            return self.record_drop(
+                &self.counters.dropped_closed,
+                "the connection has already been disconnected",
             );
-            return kResultFalse;
-        };
-        let overflowed = {
-            let mut queued = self
-                .queued
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            queued.push_back(snapshot);
-            if queued.len() > MAX_QUEUED_MESSAGES {
-                queued.pop_front();
-                true
-            } else {
-                false
-            }
-        };
-        if overflowed {
-            self.record_drop(
+        }
+        if self.pending.is_full() {
+            return self.record_drop(
+                &self.counters.dropped_full,
                 "the off-thread message queue is full; is the host calling \
                  service_host_requests on the control thread?",
             );
         }
+
+        let target = self.spare.pop().unwrap_or_default();
+        let snapshot = match try_snapshot_host_message(message, target, |bytes| {
+            self.try_reserve_pending_bytes(bytes)
+        }) {
+            Ok(snapshot) => snapshot,
+            Err((rejection, unused)) => {
+                self.recycle_snapshot_off_thread(unused);
+                return match rejection {
+                    SnapshotRejection::Unsupported => self.record_drop(
+                        &self.counters.dropped_unsupported,
+                        "the plugin sent it off the UI thread as an IMessage it implemented \
+                         itself, which the host cannot copy for later delivery",
+                    ),
+                    SnapshotRejection::Contended => self.record_drop(
+                        &self.counters.dropped_contended,
+                        "non-waiting snapshot lock was contended on a realtime/worker thread",
+                    ),
+                    SnapshotRejection::Oversized => self.record_drop(
+                        &self.counters.dropped_oversized,
+                        "the off-thread message exceeded the snapshot payload or attribute cap",
+                    ),
+                    SnapshotRejection::QueueBytesFull => self.record_drop(
+                        &self.counters.dropped_full,
+                        "the off-thread message byte budget is full; is the host calling \
+                         service_host_requests on the control thread?",
+                    ),
+                };
+            }
+        };
+
+        let bytes = snapshot.payload_bytes;
+        if !self.active.load(Ordering::Acquire) {
+            self.pending_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            self.recycle_snapshot_off_thread(snapshot);
+            return self.record_drop(
+                &self.counters.dropped_closed,
+                "the connection closed while snapshotting the message",
+            );
+        }
+        if let Err(snapshot) = self.pending.push(snapshot) {
+            self.pending_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            self.recycle_snapshot_off_thread(snapshot);
+            return self.record_drop(
+                &self.counters.dropped_full,
+                "the off-thread message queue filled concurrently",
+            );
+        }
+
+        // Dekker barrier pairing with `clear()`'s `active.store(false, SeqCst)` +
+        // `discard_pending()` so a late push cannot remain stranded in `pending` after close.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if !self.active.load(Ordering::Acquire) {
+            self.discard_pending(false);
+            return self.record_drop(
+                &self.counters.dropped_closed,
+                "the connection closed before the queued message could be delivered",
+            );
+        }
+
+        self.counters.queued.fetch_add(1, Ordering::Relaxed);
         kResultOk
     }
 
@@ -473,27 +735,40 @@ impl ConnectionProxy {
         if thread::current().id() != self.control_thread {
             return 0;
         }
-        let pending = self
-            .queued
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .len();
+        let pending = self.pending.len();
         let mut delivered = 0;
         for _ in 0..pending {
-            // Pop one at a time, without the lock held across plugin code.
-            let Some(snapshot) = self
-                .queued
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .pop_front()
-            else {
+            let Some(snapshot) = self.pending.pop() else {
                 break;
             };
-            let message = create_host_message_from(snapshot);
+            self.pending_bytes
+                .fetch_sub(snapshot.payload_bytes, Ordering::AcqRel);
+            if !self.active.load(Ordering::Acquire) {
+                self.counters
+                    .discarded_on_close
+                    .fetch_add(1, Ordering::Relaxed);
+                self.recycle_snapshot_control_thread(snapshot);
+                continue;
+            }
+            let destination = self
+                .destination
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone();
+            let Some(destination) = destination else {
+                self.counters
+                    .discarded_on_close
+                    .fetch_add(1, Ordering::Relaxed);
+                self.recycle_snapshot_control_thread(snapshot);
+                continue;
+            };
+            let message = create_host_message_from(&snapshot);
+            self.recycle_snapshot_control_thread(snapshot);
             if let Some(message) = message.to_com_ptr::<IMessage>() {
                 unsafe {
-                    self.forward(message.as_ptr());
+                    destination.notify(message.as_ptr());
                 }
+                self.counters.delivered.fetch_add(1, Ordering::Relaxed);
                 delivered += 1;
             }
         }
@@ -527,104 +802,197 @@ impl IConnectionPointTrait for ConnectionProxy {
     }
 }
 
-/// The two proxy connections between a separate component and edit controller.
+enum ConnectionMode {
+    Proxy {
+        component_to_controller: ComWrapper<ConnectionProxy>,
+        controller_to_component: ComWrapper<ConnectionProxy>,
+    },
+    /// Endpoints connected directly (`component.connect(controller)` and
+    /// `controller.connect(component)`), opted into via [`ConnectionPolicy::Direct`].
+    Direct,
+}
+
+/// The connection between a separate component and edit controller.
 ///
-/// Both directions are gated to the thread that called [`Self::connect`] — see
-/// [`ConnectionProxy`] for what that means and what is dropped.
+/// By default ([`ConnectionPolicy::Proxy`]), both directions are gated through host
+/// [`ConnectionProxy`] objects bound to the thread that called [`Self::connect`].
+/// [`ConnectionPolicy::Direct`] connects the plugin's endpoints directly for bridges or
+/// plugins (such as dual-component plugins under `yabridge`) whose `IConnectionPoint::connect`
+/// runs C++ `dynamic_cast` on the peer pointer and crashes on Rust COM vtables without C++
+/// RTTI.
 pub struct ConnectionPair {
     component: ComPtr<IConnectionPoint>,
     controller: ComPtr<IConnectionPoint>,
-    component_to_controller: ComWrapper<ConnectionProxy>,
-    controller_to_component: ComWrapper<ConnectionProxy>,
+    mode: ConnectionMode,
     component_connected: AtomicBool,
     controller_connected: AtomicBool,
 }
 
 impl ConnectionPair {
-    /// Connect both directions, rolling the first direction back if the second fails.
+    /// Connect both directions using the default [`ConnectionPolicy::Proxy`], rolling the
+    /// first direction back if the second fails.
+    #[cfg(test)]
     pub unsafe fn connect(
         component: ComPtr<IConnectionPoint>,
         controller: ComPtr<IConnectionPoint>,
     ) -> Option<Self> {
-        let control_thread = thread::current().id();
-        let component_to_controller = ComWrapper::new(ConnectionProxy::new(
-            controller.clone(),
-            control_thread,
-            "component→controller",
-        ));
-        let controller_to_component = ComWrapper::new(ConnectionProxy::new(
-            component.clone(),
-            control_thread,
-            "controller→component",
-        ));
-        let component_proxy = component_to_controller.to_com_ptr::<IConnectionPoint>()?;
-        let controller_proxy = controller_to_component.to_com_ptr::<IConnectionPoint>()?;
-
-        let component_result = component.connect(component_proxy.as_ptr());
-        if component_result != kResultOk && component_result != kResultTrue {
-            log::warn!("component refused host connection proxy: {component_result:#x}");
-            return None;
-        }
-
-        let controller_result = controller.connect(controller_proxy.as_ptr());
-        if controller_result != kResultOk && controller_result != kResultTrue {
-            component.disconnect(component_proxy.as_ptr());
-            log::warn!(
-                "controller refused host connection proxy; rolled component connection back: \
-                 {controller_result:#x}"
-            );
-            return None;
-        }
-
-        Some(Self {
-            component,
-            controller,
-            component_to_controller,
-            controller_to_component,
-            component_connected: AtomicBool::new(true),
-            controller_connected: AtomicBool::new(true),
-        })
+        Self::connect_with_policy(component, controller, ConnectionPolicy::Proxy)
     }
 
-    /// Messages both directions have lost: off-thread ones the host could not copy, or ones
-    /// pushed out of a full queue (see [`ConnectionProxy`]).
+    /// Connect both directions according to `policy`, rolling the first direction back if the
+    /// second fails.
+    pub unsafe fn connect_with_policy(
+        component: ComPtr<IConnectionPoint>,
+        controller: ComPtr<IConnectionPoint>,
+        policy: ConnectionPolicy,
+    ) -> Option<Self> {
+        match policy {
+            ConnectionPolicy::Proxy => {
+                let control_thread = thread::current().id();
+                let component_to_controller = ComWrapper::new(ConnectionProxy::new(
+                    controller.clone(),
+                    control_thread,
+                    "component→controller",
+                ));
+                let controller_to_component = ComWrapper::new(ConnectionProxy::new(
+                    component.clone(),
+                    control_thread,
+                    "controller→component",
+                ));
+                let component_proxy = component_to_controller.to_com_ptr::<IConnectionPoint>()?;
+                let controller_proxy = controller_to_component.to_com_ptr::<IConnectionPoint>()?;
+
+                let component_result = component.connect(component_proxy.as_ptr());
+                if component_result != kResultOk && component_result != kResultTrue {
+                    log::warn!("component refused host connection proxy: {component_result:#x}");
+                    return None;
+                }
+
+                let controller_result = controller.connect(controller_proxy.as_ptr());
+                if controller_result != kResultOk && controller_result != kResultTrue {
+                    component.disconnect(component_proxy.as_ptr());
+                    log::warn!(
+                        "controller refused host connection proxy; rolled component connection \
+                         back: {controller_result:#x}"
+                    );
+                    return None;
+                }
+
+                Some(Self {
+                    component,
+                    controller,
+                    mode: ConnectionMode::Proxy {
+                        component_to_controller,
+                        controller_to_component,
+                    },
+                    component_connected: AtomicBool::new(true),
+                    controller_connected: AtomicBool::new(true),
+                })
+            }
+            ConnectionPolicy::Direct => {
+                let component_result = component.connect(controller.as_ptr());
+                if component_result != kResultOk && component_result != kResultTrue {
+                    log::warn!(
+                        "component refused direct controller connection: {component_result:#x}"
+                    );
+                    return None;
+                }
+
+                let controller_result = controller.connect(component.as_ptr());
+                if controller_result != kResultOk && controller_result != kResultTrue {
+                    component.disconnect(controller.as_ptr());
+                    log::warn!(
+                        "controller refused direct component connection; rolled component \
+                         connection back: {controller_result:#x}"
+                    );
+                    return None;
+                }
+
+                Some(Self {
+                    component,
+                    controller,
+                    mode: ConnectionMode::Direct,
+                    component_connected: AtomicBool::new(true),
+                    controller_connected: AtomicBool::new(true),
+                })
+            }
+        }
+    }
+
+    /// Messages both directions have lost: off-thread ones that were unsupported, contended,
+    /// oversized, refused by a full queue/byte budget, or sent after close.
     ///
-    /// Useful for answering "why is this plugin's meter frozen?" without a debugger.
+    /// Always `0` for [`ConnectionPolicy::Direct`].
     pub fn dropped_message_count(&self) -> u64 {
-        self.component_to_controller
-            .dropped_message_count()
-            .saturating_add(self.controller_to_component.dropped_message_count())
+        match &self.mode {
+            ConnectionMode::Proxy {
+                component_to_controller,
+                controller_to_component,
+            } => component_to_controller
+                .dropped_message_count()
+                .saturating_add(controller_to_component.dropped_message_count()),
+            ConnectionMode::Direct => 0,
+        }
+    }
+
+    /// Combined off-thread message statistics across both directions.
+    pub fn stats(&self) -> ConnectionMessageStats {
+        match &self.mode {
+            ConnectionMode::Proxy {
+                component_to_controller,
+                controller_to_component,
+            } => component_to_controller
+                .stats()
+                .saturating_add(controller_to_component.stats()),
+            ConnectionMode::Direct => ConnectionMessageStats::default(),
+        }
     }
 
     /// Deliver the messages the plugin sent off the control thread, in both directions;
-    /// returns how many. Call on the control thread (the thread [`Self::connect`] ran on);
-    /// anywhere else it does nothing.
+    /// returns how many. Call on the control thread (the thread [`Self::connect_with_policy`]
+    /// ran on); anywhere else it does nothing. Always `0` for [`ConnectionPolicy::Direct`].
     pub fn deliver_queued(&self) -> usize {
-        self.component_to_controller
-            .deliver_queued()
-            .saturating_add(self.controller_to_component.deliver_queued())
+        match &self.mode {
+            ConnectionMode::Proxy {
+                component_to_controller,
+                controller_to_component,
+            } => component_to_controller
+                .deliver_queued()
+                .saturating_add(controller_to_component.deliver_queued()),
+            ConnectionMode::Direct => 0,
+        }
     }
 
-    /// Disconnect both plugin endpoints. Safe to call more than once.
+    /// Disconnect both plugin endpoints, passing back the exact peer pointer each endpoint
+    /// was connected to. Safe to call more than once.
     pub unsafe fn disconnect(&self) {
-        if self.component_connected.swap(false, Ordering::AcqRel) {
-            if let Some(proxy) = self
-                .component_to_controller
-                .as_com_ref::<IConnectionPoint>()
-            {
-                self.component.disconnect(proxy.as_ptr());
+        match &self.mode {
+            ConnectionMode::Proxy {
+                component_to_controller,
+                controller_to_component,
+            } => {
+                if self.component_connected.swap(false, Ordering::AcqRel) {
+                    if let Some(proxy) = component_to_controller.as_com_ref::<IConnectionPoint>() {
+                        self.component.disconnect(proxy.as_ptr());
+                    }
+                }
+                if self.controller_connected.swap(false, Ordering::AcqRel) {
+                    if let Some(proxy) = controller_to_component.as_com_ref::<IConnectionPoint>() {
+                        self.controller.disconnect(proxy.as_ptr());
+                    }
+                }
+                component_to_controller.clear();
+                controller_to_component.clear();
+            }
+            ConnectionMode::Direct => {
+                if self.component_connected.swap(false, Ordering::AcqRel) {
+                    self.component.disconnect(self.controller.as_ptr());
+                }
+                if self.controller_connected.swap(false, Ordering::AcqRel) {
+                    self.controller.disconnect(self.component.as_ptr());
+                }
             }
         }
-        if self.controller_connected.swap(false, Ordering::AcqRel) {
-            if let Some(proxy) = self
-                .controller_to_component
-                .as_com_ref::<IConnectionPoint>()
-            {
-                self.controller.disconnect(proxy.as_ptr());
-            }
-        }
-        self.component_to_controller.clear();
-        self.controller_to_component.clear();
     }
 }
 
@@ -632,11 +1000,19 @@ impl Drop for ConnectionPair {
     fn drop(&mut self) {
         // A closing summary, so the drops are visible even to a host that never polls the
         // counter. The per-drop log is rate-limited and easy to miss in a long session.
-        let dropped = self.dropped_message_count();
+        let stats = self.stats();
+        let dropped = stats.total_dropped().max(self.dropped_message_count());
         if dropped > 0 {
             log::warn!(
                 "ConnectionPair: {dropped} component↔controller message(s) were dropped over \
-                 this plugin's lifetime"
+                 this plugin's lifetime (unsupported={}, contended={}, oversized={}, full={}, \
+                 closed={}, discarded_on_close={})",
+                stats.dropped_unsupported,
+                stats.dropped_contended,
+                stats.dropped_oversized,
+                stats.dropped_full,
+                stats.dropped_closed,
+                stats.discarded_on_close,
             );
         }
         unsafe {
@@ -796,40 +1172,281 @@ struct MessageData {
     attributes: ComWrapper<HostAttributeList>,
 }
 
-/// An owned copy of a [`HostMessage`]'s id and attributes, taken when a message has to
-/// outlive the `notify` call that carried it. It holds no COM pointer, so it can cross threads.
-#[derive(Debug, Clone, PartialEq)]
-struct MessageSnapshot {
-    id: Option<std::ffi::CString>,
-    attributes: HashMap<String, AttrValue>,
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SnapshotValue {
+    Int(i64),
+    Float(f64),
+    /// Byte slice in `MessageSnapshot::bytes` storing native-endian `u16` code units.
+    Str {
+        offset: usize,
+        len: usize,
+    },
+    /// Byte slice in `MessageSnapshot::bytes` storing raw binary data.
+    Bin {
+        offset: usize,
+        len: usize,
+    },
 }
 
-/// Every live [`HostMessage`], keyed by the address of its `IMessage` interface.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SnapshotAttr {
+    key_offset: usize,
+    key_len: usize,
+    value: SnapshotValue,
+}
+
+/// Compact, owned snapshot of a [`HostMessage`]'s id and attributes, stored in a single flat
+/// byte arena so off-thread queuing avoids per-attribute heap allocations and can recycle
+/// buffers across sends. Holds no COM pointers, so it crosses threads safely.
+#[derive(Debug, Default)]
+struct MessageSnapshot {
+    has_id: bool,
+    id_len: usize,
+    attrs: Vec<SnapshotAttr>,
+    bytes: Vec<u8>,
+    payload_bytes: usize,
+}
+
+impl MessageSnapshot {
+    #[cfg(test)]
+    fn with_capacity(attr_capacity: usize, byte_capacity: usize) -> Self {
+        Self {
+            has_id: false,
+            id_len: 0,
+            attrs: Vec::with_capacity(attr_capacity),
+            bytes: Vec::with_capacity(byte_capacity),
+            payload_bytes: 0,
+        }
+    }
+
+    fn clear_keeping_capacity(&mut self) {
+        self.has_id = false;
+        self.id_len = 0;
+        self.attrs.clear();
+        self.bytes.clear();
+        self.payload_bytes = 0;
+    }
+
+    fn clear_for_reuse(&mut self) {
+        self.clear_keeping_capacity();
+        if self.bytes.capacity() > MAX_SPARE_SNAPSHOT_CAPACITY {
+            self.bytes.shrink_to(MAX_SPARE_SNAPSHOT_CAPACITY);
+        }
+        if self.attrs.capacity() > MAX_MESSAGE_ATTRIBUTES {
+            self.attrs.shrink_to(MAX_MESSAGE_ATTRIBUTES);
+        }
+    }
+
+    fn fill_from(
+        &mut self,
+        id: Option<&std::ffi::CString>,
+        attrs: &HashMap<String, AttrValue>,
+        payload_bytes: usize,
+        raw_bytes: usize,
+    ) {
+        self.clear_keeping_capacity();
+        if self.attrs.capacity() < attrs.len() {
+            self.attrs.reserve(attrs.len() - self.attrs.len());
+        }
+        if self.bytes.capacity() < raw_bytes {
+            self.bytes.reserve(raw_bytes - self.bytes.len());
+        }
+        if let Some(id) = id {
+            let id_bytes = id.as_bytes();
+            self.has_id = true;
+            self.id_len = id_bytes.len();
+            self.bytes.extend_from_slice(id_bytes);
+        }
+        for (key, value) in attrs {
+            let key_offset = self.bytes.len();
+            self.bytes.extend_from_slice(key.as_bytes());
+            let value = match value {
+                AttrValue::Int(v) => SnapshotValue::Int(*v),
+                AttrValue::Float(v) => SnapshotValue::Float(*v),
+                AttrValue::Str(units) => {
+                    let offset = self.bytes.len();
+                    for &unit in units {
+                        self.bytes.extend_from_slice(&unit.to_ne_bytes());
+                    }
+                    SnapshotValue::Str {
+                        offset,
+                        len: units.len() * 2,
+                    }
+                }
+                AttrValue::Bin(data) => {
+                    let offset = self.bytes.len();
+                    self.bytes.extend_from_slice(data);
+                    SnapshotValue::Bin {
+                        offset,
+                        len: data.len(),
+                    }
+                }
+            };
+            self.attrs.push(SnapshotAttr {
+                key_offset,
+                key_len: key.len(),
+                value,
+            });
+        }
+        self.payload_bytes = payload_bytes;
+    }
+}
+
+enum SnapshotRejection {
+    Unsupported,
+    Contended,
+    Oversized,
+    QueueBytesFull,
+}
+
+/// Validate bounds and compute `(accounted_payload_bytes, raw_arena_bytes)` before copying or
+/// allocating anything. Returns `None` if any snapshot bound is exceeded.
+fn measure_snapshot(
+    id: Option<&std::ffi::CString>,
+    attrs: &HashMap<String, AttrValue>,
+) -> Option<(usize, usize)> {
+    let id_len = id.map_or(0, |s| s.as_bytes().len());
+    if id_len > MAX_MESSAGE_ID_BYTES || attrs.len() > MAX_MESSAGE_ATTRIBUTES {
+        return None;
+    }
+    let mut payload_bytes = id_len;
+    let mut raw_bytes = id_len;
+    for (key, value) in attrs {
+        let (val_accounted, val_raw) = match value {
+            AttrValue::Int(_) | AttrValue::Float(_) => (8, 0),
+            AttrValue::Str(units) => {
+                let len = units.len().checked_mul(2)?;
+                (len, len)
+            }
+            AttrValue::Bin(data) => (data.len(), data.len()),
+        };
+        payload_bytes = payload_bytes
+            .checked_add(key.len())?
+            .checked_add(val_accounted)?;
+        raw_bytes = raw_bytes.checked_add(key.len())?.checked_add(val_raw)?;
+        if payload_bytes > MAX_MESSAGE_SNAPSHOT_BYTES {
+            return None;
+        }
+    }
+    Some((payload_bytes, raw_bytes))
+}
+
+/// Private host-internal COM interface implemented only by [`HostMessage`].
 ///
-/// `IAttributeList` cannot enumerate its keys, so a message can only be copied when it is one
-/// of ours. A pointer a plugin hands to `notify` is looked up here to find out.
-fn host_messages() -> &'static Mutex<HashMap<usize, std::sync::Weak<MessageData>>> {
-    static REGISTRY: std::sync::OnceLock<Mutex<HashMap<usize, std::sync::Weak<MessageData>>>> =
-        std::sync::OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+/// Using a private IID with COM `queryInterface` lets off-thread `ConnectionProxy::notify`
+/// identify host-created messages and obtain `&MessageData` in O(1) with zero global locks
+/// and zero cross-plugin contention, while cleanly rejecting foreign `IMessage`
+/// implementations (`queryInterface` returns `kNoInterface`).
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct IHostMessageInternal {
+    vtbl: *const IHostMessageInternalVtbl,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct IHostMessageInternalVtbl {
+    base: FUnknownVtbl,
+    message_data:
+        unsafe extern "system" fn(this: *mut IHostMessageInternal) -> *const std::ffi::c_void,
+}
+
+unsafe impl vst3::com_scrape_types::Inherits<FUnknown> for IHostMessageInternal {}
+
+impl vst3::com_scrape_types::Unknown for IHostMessageInternal {
+    #[inline]
+    unsafe fn query_interface(
+        this: *mut Self,
+        iid: &vst3::com_scrape_types::Guid,
+    ) -> Option<*mut std::ffi::c_void> {
+        let mut obj = ptr::null_mut();
+        let res = ((*(*this).vtbl).base.queryInterface)(
+            this as *mut FUnknown,
+            iid.as_ptr() as *const TUID,
+            &mut obj,
+        );
+        (res == kResultOk).then_some(obj)
+    }
+
+    #[inline]
+    unsafe fn add_ref(this: *mut Self) -> usize {
+        ((*(*this).vtbl).base.addRef)(this as *mut FUnknown) as usize
+    }
+
+    #[inline]
+    unsafe fn release(this: *mut Self) -> usize {
+        ((*(*this).vtbl).base.release)(this as *mut FUnknown) as usize
+    }
+}
+
+unsafe impl Interface for IHostMessageInternal {
+    type Vtbl = IHostMessageInternalVtbl;
+    // Host-internal UUID; never published to plugins.
+    const IID: vst3::com_scrape_types::Guid = [
+        0x7a, 0x3f, 0xc2, 0x91, 0x4e, 0x18, 0x4b, 0x0d, 0x9c, 0x65, 0x2a, 0xe1, 0x87, 0x54, 0xd3,
+        0x0b,
+    ];
+
+    #[inline]
+    fn inherits(iid: &vst3::com_scrape_types::Guid) -> bool {
+        iid == &Self::IID || FUnknown::inherits(iid)
+    }
+}
+
+trait HostMessageInternalTrait {
+    fn message_data(&self) -> *const std::ffi::c_void;
+}
+
+impl IHostMessageInternal {
+    const fn make_vtbl<C, W, const OFFSET: isize>() -> IHostMessageInternalVtbl
+    where
+        C: HostMessageInternalTrait + Class,
+        W: vst3::com_scrape_types::Wrapper<C>,
+    {
+        unsafe extern "system" fn message_data<C, W, const OFFSET: isize>(
+            this: *mut IHostMessageInternal,
+        ) -> *const std::ffi::c_void
+        where
+            C: HostMessageInternalTrait + Class,
+            W: vst3::com_scrape_types::Wrapper<C>,
+        {
+            let header_ptr =
+                (this as *mut u8).offset(-OFFSET) as *mut vst3::com_scrape_types::Header<C>;
+            let ptr = <W as vst3::com_scrape_types::Wrapper<C>>::data_from_header(header_ptr);
+            (*ptr).message_data()
+        }
+
+        IHostMessageInternalVtbl {
+            base: FUnknown::make_vtbl::<C, W, OFFSET>(),
+            message_data: message_data::<C, W, OFFSET>,
+        }
+    }
+}
+
+unsafe impl<C, W, const OFFSET: isize> vst3::com_scrape_types::Construct<C, W, OFFSET>
+    for IHostMessageInternal
+where
+    C: HostMessageInternalTrait + Class,
+    W: vst3::com_scrape_types::Wrapper<C>,
+{
+    const OBJ: Self = IHostMessageInternal {
+        vtbl: &Self::make_vtbl::<C, W, OFFSET>(),
+    };
 }
 
 /// Host implementation of `IMessage` (an id + an attribute list), used for
 /// component<->controller communication that plugins allocate via the host.
 pub struct HostMessage {
-    data: Arc<MessageData>,
-    /// The registry key, set by [`create_host_message`]; unset for an unregistered message.
-    address: std::sync::OnceLock<usize>,
+    data: MessageData,
 }
 
 impl Default for HostMessage {
     fn default() -> Self {
         Self {
-            data: Arc::new(MessageData {
+            data: MessageData {
                 id: Mutex::new(None),
                 attributes: create_host_attribute_list(),
-            }),
-            address: std::sync::OnceLock::new(),
+            },
         }
     }
 }
@@ -839,54 +1456,85 @@ impl HostMessage {
         Self::default()
     }
 
-    fn from_snapshot(snapshot: MessageSnapshot) -> Self {
+    fn from_snapshot(snapshot: &MessageSnapshot) -> Self {
         let message = Self::default();
-        *message
-            .data
-            .id
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = snapshot.id;
+        if snapshot.has_id {
+            if let Ok(id) = std::ffi::CString::new(&snapshot.bytes[..snapshot.id_len]) {
+                *message
+                    .data
+                    .id
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = Some(id);
+            }
+        }
+        let mut map = HashMap::with_capacity(snapshot.attrs.len());
+        for attr in &snapshot.attrs {
+            let Ok(key) = std::str::from_utf8(
+                &snapshot.bytes[attr.key_offset..attr.key_offset + attr.key_len],
+            ) else {
+                continue;
+            };
+            let value = match attr.value {
+                SnapshotValue::Int(v) => AttrValue::Int(v),
+                SnapshotValue::Float(v) => AttrValue::Float(v),
+                SnapshotValue::Str { offset, len } => {
+                    let units = snapshot.bytes[offset..offset + len]
+                        .chunks_exact(2)
+                        .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]))
+                        .collect();
+                    AttrValue::Str(units)
+                }
+                SnapshotValue::Bin { offset, len } => {
+                    AttrValue::Bin(snapshot.bytes[offset..offset + len].to_vec())
+                }
+            };
+            map.insert(key.to_owned(), value);
+        }
         *message
             .data
             .attributes
             .attrs
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = snapshot.attributes;
+            .unwrap_or_else(|poison| poison.into_inner()) = map;
         message
     }
 }
 
 impl MessageData {
-    fn snapshot(&self) -> MessageSnapshot {
-        MessageSnapshot {
-            id: self
-                .id
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .clone(),
-            attributes: self
-                .attributes
-                .attrs
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .clone(),
+    fn try_snapshot_into<F>(
+        &self,
+        mut target: MessageSnapshot,
+        reserve_budget: F,
+    ) -> Result<MessageSnapshot, (SnapshotRejection, MessageSnapshot)>
+    where
+        F: FnOnce(usize) -> bool,
+    {
+        let Some(id_guard) = try_lock_or_recover(&self.id) else {
+            return Err((SnapshotRejection::Contended, target));
+        };
+        let Some(attrs_guard) = try_lock_or_recover(&self.attributes.attrs) else {
+            return Err((SnapshotRejection::Contended, target));
+        };
+        let Some((payload_bytes, raw_bytes)) = measure_snapshot(id_guard.as_ref(), &attrs_guard)
+        else {
+            return Err((SnapshotRejection::Oversized, target));
+        };
+        if !reserve_budget(payload_bytes) {
+            return Err((SnapshotRejection::QueueBytesFull, target));
         }
-    }
-}
-
-impl Drop for HostMessage {
-    fn drop(&mut self) {
-        if let Some(address) = self.address.get() {
-            host_messages()
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .remove(address);
-        }
+        target.fill_from(id_guard.as_ref(), &attrs_guard, payload_bytes, raw_bytes);
+        Ok(target)
     }
 }
 
 impl Class for HostMessage {
-    type Interfaces = (IMessage,);
+    type Interfaces = (IMessage, IHostMessageInternal);
+}
+
+impl HostMessageInternalTrait for HostMessage {
+    fn message_data(&self) -> *const std::ffi::c_void {
+        (&self.data as *const MessageData).cast()
+    }
 }
 
 impl IMessageTrait for HostMessage {
@@ -918,41 +1566,42 @@ impl IMessageTrait for HostMessage {
     }
 }
 
-/// Register a wrapped message so [`snapshot_host_message`] can recognise it.
-fn register_host_message(message: ComWrapper<HostMessage>) -> ComWrapper<HostMessage> {
-    if let Some(interface) = message.as_com_ref::<IMessage>() {
-        let address = interface.as_ptr() as usize;
-        if message.address.set(address).is_ok() {
-            host_messages()
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .insert(address, Arc::downgrade(&message.data));
-        }
-    }
-    message
-}
-
 /// Create a host message.
 pub fn create_host_message() -> ComWrapper<HostMessage> {
-    register_host_message(ComWrapper::new(HostMessage::new()))
+    ComWrapper::new(HostMessage::new())
 }
 
 /// Recreate a message from a snapshot, for delivery on the control thread.
-fn create_host_message_from(snapshot: MessageSnapshot) -> ComWrapper<HostMessage> {
-    register_host_message(ComWrapper::new(HostMessage::from_snapshot(snapshot)))
+fn create_host_message_from(snapshot: &MessageSnapshot) -> ComWrapper<HostMessage> {
+    ComWrapper::new(HostMessage::from_snapshot(snapshot))
 }
 
-/// Copy `message` if it is a live [`HostMessage`]; `None` for an `IMessage` the plugin
-/// implemented itself.
-fn snapshot_host_message(message: *mut IMessage) -> Option<MessageSnapshot> {
-    // Look up and copy under the registry lock: a message's `Drop` takes the same lock to
-    // unregister, so the entry cannot be freed and its address reused in between. The caller
-    // holds a reference to `message` for the whole `notify` call anyway.
-    let registry = host_messages()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    let data = registry.get(&(message as usize))?.upgrade()?;
-    Some(data.snapshot())
+/// Non-waiting bounded copy of `message` if it is a live [`HostMessage`].
+///
+/// Identifies host-created messages via the private [`IHostMessageInternal`] COM interface
+/// (zero global locks, zero cross-plugin contention), then snapshots `id` and `attributes`
+/// using `try_lock` so realtime callbacks never stall on contention.
+fn try_snapshot_host_message<F>(
+    message: *mut IMessage,
+    target: MessageSnapshot,
+    reserve_budget: F,
+) -> Result<MessageSnapshot, (SnapshotRejection, MessageSnapshot)>
+where
+    F: FnOnce(usize) -> bool,
+{
+    // SAFETY: `message` comes from `IConnectionPoint::notify`; `ComRef::from_raw` checks for
+    // null and `cast` queries our private IID, returning `None` for any foreign `IMessage`.
+    // The returned `ComPtr` holds a COM reference for the entire snapshot call.
+    let Some(msg_ref) = (unsafe { ComRef::<IMessage>::from_raw(message) }) else {
+        return Err((SnapshotRejection::Unsupported, target));
+    };
+    let Some(internal) = msg_ref.cast::<IHostMessageInternal>() else {
+        return Err((SnapshotRejection::Unsupported, target));
+    };
+    let data = unsafe {
+        &*((((*(*internal.as_ptr()).vtbl).message_data)(internal.as_ptr())) as *const MessageData)
+    };
+    data.try_snapshot_into(target, reserve_budget)
 }
 
 // Host-side in-memory `IBStream`. Plugins serialize their state into a stream the host
@@ -1048,64 +1697,6 @@ impl<'a> StreamMetadata<'a> {
     }
 }
 
-#[cfg(test)]
-mod stream_state_type_tests {
-    use super::*;
-
-    /// Read one of `vst3`'s `CString` constants (a NUL-terminated `*const c_char`).
-    fn sdk_constant(value: *const std::os::raw::c_char) -> &'static str {
-        // SAFETY: the argument is a `'static` NUL-terminated literal generated by `vst3`.
-        unsafe { CStr::from_ptr(value) }
-            .to_str()
-            .expect("SDK state-type constants are ASCII")
-    }
-
-    #[test]
-    fn state_type_values_match_the_sdk_constants() {
-        use vst3::Steinberg::Vst::StateType;
-
-        assert_eq!(
-            StreamStateType::Project.attribute_value(),
-            sdk_constant(StateType::kProject),
-        );
-        assert_eq!(
-            StreamStateType::TrackPreset.attribute_value(),
-            sdk_constant(StateType::kTrackPreset),
-        );
-        // The one defined value this host does not produce; asserted so that adding it later
-        // starts from the SDK spelling rather than a guess.
-        assert_eq!(sdk_constant(StateType::kDefault), "Default");
-    }
-
-    #[test]
-    fn the_attribute_is_published_under_the_sdk_key() {
-        assert_eq!(sdk_constant(PresetAttributes::kStateType), "StateType");
-        assert_eq!(
-            sdk_constant(PresetAttributes::kFilePathStringType),
-            "FilePathString"
-        );
-    }
-
-    /// A project restore and a preset load must not look alike to the plugin: `kProject` is
-    /// "restored from a project loading", and everything else is what the SDK's
-    /// `Helpers::isProjectState` reports as "coming from a preset".
-    #[test]
-    fn a_state_context_picks_the_matching_state_type() {
-        assert_eq!(
-            StreamStateType::from(&StateContext::Project),
-            StreamStateType::Project
-        );
-        assert_eq!(
-            StreamStateType::from(&StateContext::preset()),
-            StreamStateType::TrackPreset
-        );
-        assert_eq!(
-            StreamStateType::from(&StateContext::preset_from_path("/tmp/Lead.vstpreset")),
-            StreamStateType::TrackPreset
-        );
-    }
-}
-
 /// Host implementation of `IBStream` over an in-memory buffer.
 pub struct MemoryStream {
     inner: Mutex<MemBuf>,
@@ -1160,6 +1751,9 @@ impl MemoryStream {
     /// [`MAX_STREAM_BYTES`] (or overflow `usize`), leaving the stream untouched.
     fn write_at_cursor(&self, src: &[u8]) -> Option<usize> {
         let mut b = self.inner.lock().ok()?;
+        if src.is_empty() {
+            return (b.pos <= MAX_STREAM_BYTES).then_some(0);
+        }
         let end = b.pos.checked_add(src.len())?;
         if end > MAX_STREAM_BYTES {
             return None;
@@ -1173,16 +1767,33 @@ impl MemoryStream {
         Some(src.len())
     }
 
-    fn read_at_cursor(&self, n: usize) -> Vec<u8> {
-        if let Ok(mut b) = self.inner.lock() {
-            let start = b.pos.min(b.data.len());
-            let end = (start + n).min(b.data.len());
-            let out = b.data[start..end].to_vec();
-            b.pos = end;
-            out
-        } else {
-            Vec::new()
+    /// Copy up to `dst.len()` bytes starting at the cursor directly into `dst`, returning the
+    /// number of bytes read. If the cursor was seeked past the end of the buffer, it is
+    /// clamped to `data.len()` and `0` is returned (matching `Steinberg::MemoryStream::read`).
+    fn read_into_slice(&self, dst: &mut [u8]) -> usize {
+        let Ok(mut b) = self.inner.lock() else {
+            return 0;
+        };
+        if dst.is_empty() {
+            return 0;
         }
+        if b.pos >= b.data.len() {
+            b.pos = b.data.len();
+            return 0;
+        }
+        let end = b.pos.saturating_add(dst.len()).min(b.data.len());
+        let count = end - b.pos;
+        dst[..count].copy_from_slice(&b.data[b.pos..end]);
+        b.pos = end;
+        count
+    }
+
+    #[cfg(test)]
+    fn read_at_cursor(&self, n: usize) -> Vec<u8> {
+        let mut out = vec![0u8; n];
+        let count = self.read_into_slice(&mut out);
+        out.truncate(count);
+        out
     }
 
     /// Move the cursor and return its new absolute position. A position before the start is
@@ -1218,19 +1829,48 @@ impl Class for MemoryStream {
 }
 
 impl IBStreamTrait for MemoryStream {
+    /// Read up to `num_bytes` from the current cursor into `buffer`.
+    ///
+    /// # Return semantics (VST3 SDK contract)
+    ///
+    /// Matches Steinberg's reference streams (`Steinberg::MemoryStream::read` in
+    /// `public.sdk/source/common/memorystream.cpp`, plus `BufferStream::read` and
+    /// `ReadOnlyBStream::read` in `vstpresetfile.cpp`) and major VST3 hosts (JUCE, Ardour):
+    /// - **Full read** (`0 < count == num_bytes`): copies `count` bytes, advances cursor,
+    ///   stores `*num_bytes_read = count`, returns `kResultOk`.
+    /// - **Nonzero short read** (`0 < count < num_bytes`): copies all remaining bytes,
+    ///   advances cursor to EOF, stores `*num_bytes_read = count`, returns `kResultOk`.
+    /// - **Zero-byte EOF** (`pos >= len`, `num_bytes > 0`): clamps cursor to `len`, leaves
+    ///   `buffer` untouched, stores `*num_bytes_read = 0`, returns `kResultOk`. Standard VST3
+    ///   chunk readers (`copyStream`, JUCE `readFromUnknownStream`, `IBStreamer`) terminate on
+    ///   `num_bytes_read == 0`; returning `kResultFalse` at EOF would falsely fail compliant
+    ///   readers that treat any non-`kResultOk` return as an I/O error on empty or
+    ///   exact-chunk-multiple streams.
+    /// - **Zero-length request** (`num_bytes == 0`): leaves cursor and `buffer` untouched,
+    ///   stores `*num_bytes_read = 0`, returns `kResultOk`.
+    /// - **Invalid arguments** (`num_bytes < 0`, or `num_bytes > 0` with null `buffer`):
+    ///   stores `*num_bytes_read = 0` (when non-null), leaves cursor untouched, returns
+    ///   `kResultFalse`.
     unsafe fn read(
         &self,
         buffer: *mut std::ffi::c_void,
         num_bytes: i32,
         num_bytes_read: *mut i32,
     ) -> tresult {
-        if buffer.is_null() || num_bytes < 0 {
+        if num_bytes < 0 || (num_bytes > 0 && buffer.is_null()) {
+            if !num_bytes_read.is_null() {
+                *num_bytes_read = 0;
+            }
             return kResultFalse;
         }
-        let bytes = self.read_at_cursor(num_bytes as usize);
-        ptr::copy_nonoverlapping(bytes.as_ptr(), buffer as *mut u8, bytes.len());
+        let count = if num_bytes == 0 {
+            0
+        } else {
+            let dst = std::slice::from_raw_parts_mut(buffer as *mut u8, num_bytes as usize);
+            self.read_into_slice(dst)
+        };
         if !num_bytes_read.is_null() {
-            *num_bytes_read = bytes.len() as i32;
+            *num_bytes_read = count as i32;
         }
         kResultOk
     }
@@ -1241,10 +1881,17 @@ impl IBStreamTrait for MemoryStream {
         num_bytes: i32,
         num_bytes_written: *mut i32,
     ) -> tresult {
-        if buffer.is_null() || num_bytes < 0 {
+        if num_bytes < 0 || (num_bytes > 0 && buffer.is_null()) {
+            if !num_bytes_written.is_null() {
+                *num_bytes_written = 0;
+            }
             return kResultFalse;
         }
-        let src = std::slice::from_raw_parts(buffer as *const u8, num_bytes as usize);
+        let src = if num_bytes == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(buffer as *const u8, num_bytes as usize)
+        };
         // A refused write reports zero bytes written and kOutOfMemory: the plugin's own error
         // path is the only correct answer here, since panicking (or aborting on a capacity
         // overflow) would unwind out of a C++ call.
@@ -3885,28 +4532,400 @@ mod connection_proxy_tests {
     }
 
     #[test]
-    fn a_full_queue_drops_the_oldest_message_and_counts_it() {
+    fn a_full_queue_rejects_excess_messages_and_counts_them() {
         let (proxy, destination) = proxy_with_destination();
         let message = message(c"meter", 0);
-        for value in 0..(MAX_QUEUED_MESSAGES as i64 + 2) {
+        for value in 0..MAX_QUEUED_MESSAGES as i64 {
             unsafe {
                 set(&message, c"meter", value);
             }
-            notify_off_thread(&proxy, message.as_ptr());
+            assert_eq!(notify_off_thread(&proxy, message.as_ptr()), kResultOk);
+        }
+        // Further off-thread sends are rejected immediately without blocking or dropping
+        // queued entries on the sending thread.
+        for value in MAX_QUEUED_MESSAGES as i64..(MAX_QUEUED_MESSAGES as i64 + 2) {
+            unsafe {
+                set(&message, c"meter", value);
+            }
+            assert_eq!(notify_off_thread(&proxy, message.as_ptr()), kResultFalse);
         }
 
+        let stats = proxy.stats();
+        assert_eq!(stats.queued, MAX_QUEUED_MESSAGES as u64);
+        assert_eq!(stats.dropped_full, 2);
         assert_eq!(proxy.dropped_message_count(), 2);
         assert_eq!(proxy.deliver_queued(), MAX_QUEUED_MESSAGES);
+        assert_eq!(proxy.pending_bytes(), 0);
         let received = destination.received();
-        assert_eq!(received.first(), Some(&("meter".to_string(), Some(2))));
+        assert_eq!(received.first(), Some(&("meter".to_string(), Some(0))));
         assert_eq!(
             received.last(),
-            Some(&("meter".to_string(), Some(MAX_QUEUED_MESSAGES as i64 + 1)))
+            Some(&("meter".to_string(), Some(MAX_QUEUED_MESSAGES as i64 - 1)))
+        );
+
+        // Draining frees capacity for subsequent sends.
+        unsafe {
+            set(&message, c"meter", 999);
+        }
+        assert_eq!(notify_off_thread(&proxy, message.as_ptr()), kResultOk);
+        assert_eq!(proxy.deliver_queued(), 1);
+        assert_eq!(
+            destination.received().last(),
+            Some(&("meter".to_string(), Some(999)))
         );
     }
 
+    #[test]
+    fn total_queued_payload_bytes_are_bounded() {
+        let (proxy, destination) = proxy_with_destination();
+        let msg = create_host_message().to_com_ptr::<IMessage>().unwrap();
+        let chunk_len = 60 * 1024usize;
+        let payload = vec![0xABu8; chunk_len];
+        unsafe {
+            msg.setMessageID(c"bin".as_ptr());
+            ComRef::from_raw(msg.getAttributes()).unwrap().setBinary(
+                c"blob".as_ptr(),
+                payload.as_ptr().cast(),
+                payload.len() as u32,
+            );
+        }
+
+        let per_message_bytes = "bin".len() + "blob".len() + chunk_len;
+        let expected_fit = MAX_QUEUED_MESSAGE_BYTES / per_message_bytes;
+        assert!(expected_fit > 0 && expected_fit < MAX_QUEUED_MESSAGES);
+
+        for _ in 0..expected_fit {
+            assert_eq!(notify_off_thread(&proxy, msg.as_ptr()), kResultOk);
+        }
+        assert_eq!(notify_off_thread(&proxy, msg.as_ptr()), kResultFalse);
+        assert_eq!(proxy.stats().dropped_full, 1);
+        assert_eq!(proxy.pending_bytes(), expected_fit * per_message_bytes);
+
+        assert_eq!(proxy.deliver_queued(), expected_fit);
+        assert_eq!(proxy.pending_bytes(), 0);
+        assert_eq!(destination.received().len(), expected_fit);
+    }
+
+    #[test]
+    fn oversized_off_thread_messages_are_rejected_without_queuing() {
+        let (proxy, destination) = proxy_with_destination();
+
+        // 1. Binary payload larger than MAX_MESSAGE_SNAPSHOT_BYTES.
+        let big_bin = create_host_message().to_com_ptr::<IMessage>().unwrap();
+        let oversized = vec![1u8; MAX_MESSAGE_SNAPSHOT_BYTES + 1];
+        unsafe {
+            big_bin.setMessageID(c"big".as_ptr());
+            ComRef::from_raw(big_bin.getAttributes())
+                .unwrap()
+                .setBinary(
+                    c"b".as_ptr(),
+                    oversized.as_ptr().cast(),
+                    oversized.len() as u32,
+                );
+        }
+        assert_eq!(notify_off_thread(&proxy, big_bin.as_ptr()), kResultFalse);
+
+        // 2. Message ID longer than MAX_MESSAGE_ID_BYTES.
+        let long_id = create_host_message().to_com_ptr::<IMessage>().unwrap();
+        let id = std::ffi::CString::new(vec![b'a'; MAX_MESSAGE_ID_BYTES + 1]).unwrap();
+        unsafe {
+            long_id.setMessageID(id.as_ptr());
+        }
+        assert_eq!(notify_off_thread(&proxy, long_id.as_ptr()), kResultFalse);
+
+        // 3. Attribute count greater than MAX_MESSAGE_ATTRIBUTES.
+        let many_attrs = create_host_message().to_com_ptr::<IMessage>().unwrap();
+        unsafe {
+            many_attrs.setMessageID(c"many".as_ptr());
+            let attrs = ComRef::from_raw(many_attrs.getAttributes()).unwrap();
+            for i in 0..=MAX_MESSAGE_ATTRIBUTES {
+                let key = std::ffi::CString::new(format!("k{i}")).unwrap();
+                attrs.setInt(key.as_ptr(), i as i64);
+            }
+        }
+        assert_eq!(notify_off_thread(&proxy, many_attrs.as_ptr()), kResultFalse);
+
+        let stats = proxy.stats();
+        assert_eq!(stats.dropped_oversized, 3);
+        assert_eq!(stats.queued, 0);
+        assert_eq!(proxy.pending_bytes(), 0);
+        assert_eq!(proxy.deliver_queued(), 0);
+        assert!(destination.received().is_empty());
+    }
+
+    #[test]
+    fn mutation_after_off_thread_send_preserves_all_attribute_types() {
+        #[derive(Debug, PartialEq)]
+        struct CapturedMessage {
+            id: String,
+            int_val: i64,
+            float_val: f64,
+            str_val: String,
+            bin_val: Vec<u8>,
+        }
+        #[derive(Default)]
+        struct FullRecorder {
+            captured: Mutex<Vec<CapturedMessage>>,
+        }
+        impl Class for FullRecorder {
+            type Interfaces = (IConnectionPoint,);
+        }
+        impl IConnectionPointTrait for FullRecorder {
+            unsafe fn connect(&self, _other: *mut IConnectionPoint) -> tresult {
+                kResultOk
+            }
+            unsafe fn disconnect(&self, _other: *mut IConnectionPoint) -> tresult {
+                kResultOk
+            }
+            unsafe fn notify(&self, message: *mut IMessage) -> tresult {
+                let msg = ComRef::from_raw(message).unwrap();
+                let id = CStr::from_ptr(msg.getMessageID())
+                    .to_string_lossy()
+                    .into_owned();
+                let attrs = ComRef::from_raw(msg.getAttributes()).unwrap();
+                let mut i = 0i64;
+                let mut f = 0.0f64;
+                let mut s = [0u16; 32];
+                let mut bin_ptr: *const std::ffi::c_void = ptr::null();
+                let mut bin_len = 0u32;
+                assert_eq!(attrs.getInt(c"i".as_ptr(), &mut i), kResultOk);
+                assert_eq!(attrs.getFloat(c"f".as_ptr(), &mut f), kResultOk);
+                assert_eq!(
+                    attrs.getString(
+                        c"s".as_ptr(),
+                        s.as_mut_ptr(),
+                        std::mem::size_of_val(&s) as u32
+                    ),
+                    kResultOk
+                );
+                assert_eq!(
+                    attrs.getBinary(c"b".as_ptr(), &mut bin_ptr, &mut bin_len),
+                    kResultOk
+                );
+                let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+                let text = String::from_utf16_lossy(&s[..end]);
+                let bin =
+                    std::slice::from_raw_parts(bin_ptr as *const u8, bin_len as usize).to_vec();
+                self.captured.lock().unwrap().push(CapturedMessage {
+                    id,
+                    int_val: i,
+                    float_val: f,
+                    str_val: text,
+                    bin_val: bin,
+                });
+                kResultOk
+            }
+        }
+
+        let dest = ComWrapper::new(FullRecorder::default());
+        let proxy = ConnectionProxy::new(
+            dest.to_com_ptr::<IConnectionPoint>().unwrap(),
+            thread::current().id(),
+            "test",
+        );
+
+        let msg = create_host_message().to_com_ptr::<IMessage>().unwrap();
+        let first_str: Vec<u16> = "hello\0".encode_utf16().collect();
+        let second_str: Vec<u16> = "mutated\0".encode_utf16().collect();
+        let first_bin = [1u8, 2, 3, 4];
+        let second_bin = [9u8, 8, 7];
+        unsafe {
+            msg.setMessageID(c"initial".as_ptr());
+            let attrs = ComRef::from_raw(msg.getAttributes()).unwrap();
+            attrs.setInt(c"i".as_ptr(), 42);
+            attrs.setFloat(c"f".as_ptr(), 3.25);
+            attrs.setString(c"s".as_ptr(), first_str.as_ptr());
+            attrs.setBinary(
+                c"b".as_ptr(),
+                first_bin.as_ptr().cast(),
+                first_bin.len() as u32,
+            );
+        }
+        assert_eq!(notify_off_thread(&proxy, msg.as_ptr()), kResultOk);
+
+        // Mutate every field and drop the message before the control thread pumps.
+        unsafe {
+            msg.setMessageID(c"changed".as_ptr());
+            let attrs = ComRef::from_raw(msg.getAttributes()).unwrap();
+            attrs.setInt(c"i".as_ptr(), -1);
+            attrs.setFloat(c"f".as_ptr(), -9.5);
+            attrs.setString(c"s".as_ptr(), second_str.as_ptr());
+            attrs.setBinary(
+                c"b".as_ptr(),
+                second_bin.as_ptr().cast(),
+                second_bin.len() as u32,
+            );
+        }
+        drop(msg);
+
+        assert_eq!(proxy.deliver_queued(), 1);
+        let captured = dest.captured.lock().unwrap();
+        assert_eq!(
+            *captured,
+            vec![CapturedMessage {
+                id: "initial".to_string(),
+                int_val: 42,
+                float_val: 3.25,
+                str_val: "hello".to_string(),
+                bin_val: vec![1, 2, 3, 4],
+            }]
+        );
+    }
+
+    #[test]
+    fn contended_message_locks_are_rejected_without_blocking() {
+        let (proxy, destination) = proxy_with_destination();
+        let wrapper = create_host_message();
+        let ptr = wrapper.as_com_ref::<IMessage>().unwrap().as_ptr();
+
+        // Contend on `id` lock.
+        {
+            let _id_guard = wrapper.data.id.lock().unwrap();
+            assert_eq!(notify_off_thread(&proxy, ptr), kResultFalse);
+        }
+        // Contend on `attributes` lock.
+        {
+            let _attrs_guard = wrapper.data.attributes.attrs.lock().unwrap();
+            assert_eq!(notify_off_thread(&proxy, ptr), kResultFalse);
+        }
+
+        let stats = proxy.stats();
+        assert_eq!(stats.dropped_contended, 2);
+        assert_eq!(stats.queued, 0);
+        assert_eq!(proxy.deliver_queued(), 0);
+        assert!(destination.received().is_empty());
+
+        // Once contention clears, sending succeeds.
+        assert_eq!(notify_off_thread(&proxy, ptr), kResultOk);
+        assert_eq!(proxy.deliver_queued(), 1);
+    }
+
+    #[test]
+    fn disconnect_during_delivery_stops_remaining_messages_without_deadlock() {
+        struct DisconnectingEndpoint {
+            pair: Mutex<Option<Arc<ConnectionPair>>>,
+            received: Mutex<Vec<String>>,
+        }
+        impl Class for DisconnectingEndpoint {
+            type Interfaces = (IConnectionPoint,);
+        }
+        impl IConnectionPointTrait for DisconnectingEndpoint {
+            unsafe fn connect(&self, _other: *mut IConnectionPoint) -> tresult {
+                kResultOk
+            }
+            unsafe fn disconnect(&self, _other: *mut IConnectionPoint) -> tresult {
+                kResultOk
+            }
+            unsafe fn notify(&self, message: *mut IMessage) -> tresult {
+                let msg = ComRef::from_raw(message).unwrap();
+                let id = CStr::from_ptr(msg.getMessageID())
+                    .to_string_lossy()
+                    .into_owned();
+                self.received.lock().unwrap().push(id);
+                // Re-entrantly disconnect while the first message is being delivered.
+                if let Some(pair) = self.pair.lock().unwrap().clone() {
+                    pair.disconnect();
+                }
+                kResultOk
+            }
+        }
+
+        struct CapturingPeer {
+            connected: Mutex<Option<usize>>,
+        }
+        impl Class for CapturingPeer {
+            type Interfaces = (IConnectionPoint,);
+        }
+        impl IConnectionPointTrait for CapturingPeer {
+            unsafe fn connect(&self, other: *mut IConnectionPoint) -> tresult {
+                *self.connected.lock().unwrap() = Some(other as usize);
+                kResultOk
+            }
+            unsafe fn disconnect(&self, _other: *mut IConnectionPoint) -> tresult {
+                *self.connected.lock().unwrap() = None;
+                kResultOk
+            }
+            unsafe fn notify(&self, _message: *mut IMessage) -> tresult {
+                kResultOk
+            }
+        }
+
+        let comp = ComWrapper::new(CapturingPeer {
+            connected: Mutex::new(None),
+        });
+        let ctrl = ComWrapper::new(DisconnectingEndpoint {
+            pair: Mutex::new(None),
+            received: Mutex::new(Vec::new()),
+        });
+        let pair = Arc::new(
+            unsafe {
+                ConnectionPair::connect(
+                    comp.to_com_ptr::<IConnectionPoint>().unwrap(),
+                    ctrl.to_com_ptr::<IConnectionPoint>().unwrap(),
+                )
+            }
+            .expect("connect"),
+        );
+        *ctrl.pair.lock().unwrap() = Some(pair.clone());
+
+        let proxy_ptr = comp.connected.lock().unwrap().expect("proxy connected");
+        for (id, value) in [(c"first", 1), (c"second", 2), (c"third", 3)] {
+            let msg = message(id, value);
+            let msg_addr = msg.as_ptr() as usize;
+            let res = thread::scope(|scope| {
+                scope
+                    .spawn(move || unsafe {
+                        ComRef::<IConnectionPoint>::from_raw(proxy_ptr as *mut IConnectionPoint)
+                            .unwrap()
+                            .notify(msg_addr as *mut IMessage)
+                    })
+                    .join()
+                    .unwrap()
+            });
+            assert_eq!(res, kResultOk);
+        }
+
+        assert_eq!(pair.deliver_queued(), 1);
+        assert_eq!(*ctrl.received.lock().unwrap(), vec!["first".to_string()]);
+        let stats = pair.stats();
+        assert_eq!(stats.delivered, 1);
+        assert_eq!(stats.discarded_on_close, 2);
+
+        // Sending after disconnect is rejected as closed.
+        let late = message(c"late", 4);
+        let late_addr = late.as_ptr() as usize;
+        let res = thread::scope(|scope| {
+            scope
+                .spawn(move || unsafe {
+                    ComRef::<IConnectionPoint>::from_raw(proxy_ptr as *mut IConnectionPoint)
+                        .unwrap()
+                        .notify(late_addr as *mut IMessage)
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(res, kResultFalse);
+        assert_eq!(pair.stats().dropped_closed, 1);
+        *ctrl.pair.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn steady_state_delivery_recycles_snapshot_buffers() {
+        let (proxy, destination) = proxy_with_destination();
+        proxy.reserve_off_thread_snapshots(2, 128);
+        assert_eq!(proxy.spare.len(), 2);
+
+        let msg = message(c"tick", 7);
+        assert_eq!(notify_off_thread(&proxy, msg.as_ptr()), kResultOk);
+        assert_eq!(proxy.spare.len(), 1);
+        assert_eq!(proxy.deliver_queued(), 1);
+        assert_eq!(proxy.spare.len(), 2);
+        assert_eq!(destination.received().len(), 1);
+    }
+
     /// `IAttributeList` cannot list its keys, so a message the host did not create cannot be
-    /// copied. It is dropped, and the drop is countable.
+    /// copied. It is dropped, and the drop is countable. On the control thread it still
+    /// forwards synchronously.
     #[test]
     fn an_off_thread_foreign_message_is_dropped_and_counted() {
         let (proxy, destination) = proxy_with_destination();
@@ -3915,9 +4934,214 @@ mod connection_proxy_tests {
             .unwrap();
 
         assert_eq!(notify_off_thread(&proxy, foreign.as_ptr()), kResultFalse);
+        assert_eq!(proxy.stats().dropped_unsupported, 1);
         assert_eq!(proxy.dropped_message_count(), 1);
         assert_eq!(proxy.deliver_queued(), 0);
         assert!(destination.received().is_empty());
+    }
+
+    #[test]
+    fn on_thread_foreign_message_forwards_directly() {
+        #[derive(Default)]
+        struct IdRecorder {
+            ids: Mutex<Vec<String>>,
+        }
+        impl Class for IdRecorder {
+            type Interfaces = (IConnectionPoint,);
+        }
+        impl IConnectionPointTrait for IdRecorder {
+            unsafe fn connect(&self, _other: *mut IConnectionPoint) -> tresult {
+                kResultOk
+            }
+            unsafe fn disconnect(&self, _other: *mut IConnectionPoint) -> tresult {
+                kResultOk
+            }
+            unsafe fn notify(&self, message: *mut IMessage) -> tresult {
+                let id = CStr::from_ptr(ComRef::from_raw(message).unwrap().getMessageID())
+                    .to_string_lossy()
+                    .into_owned();
+                self.ids.lock().unwrap().push(id);
+                kResultOk
+            }
+        }
+        let dest = ComWrapper::new(IdRecorder::default());
+        let proxy = ConnectionProxy::new(
+            dest.to_com_ptr::<IConnectionPoint>().unwrap(),
+            thread::current().id(),
+            "test",
+        );
+        let foreign = ComWrapper::new(ForeignMessage)
+            .to_com_ptr::<IMessage>()
+            .unwrap();
+        assert_eq!(unsafe { proxy.notify(foreign.as_ptr()) }, kResultOk);
+        assert_eq!(*dest.ids.lock().unwrap(), vec!["foreign".to_string()]);
+        assert_eq!(proxy.dropped_message_count(), 0);
+    }
+
+    /// Endpoint stub that records connect/disconnect peers and optionally refuses `connect`.
+    struct TrackingEndpoint {
+        refuse_connect: AtomicBool,
+        connected_peers: Mutex<Vec<usize>>,
+        disconnected_peers: Mutex<Vec<usize>>,
+        received_threads: Mutex<Vec<ThreadId>>,
+    }
+
+    impl TrackingEndpoint {
+        fn new(refuse_connect: bool) -> Self {
+            Self {
+                refuse_connect: AtomicBool::new(refuse_connect),
+                connected_peers: Mutex::new(Vec::new()),
+                disconnected_peers: Mutex::new(Vec::new()),
+                received_threads: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Class for TrackingEndpoint {
+        type Interfaces = (IConnectionPoint,);
+    }
+
+    impl IConnectionPointTrait for TrackingEndpoint {
+        unsafe fn connect(&self, other: *mut IConnectionPoint) -> tresult {
+            if self.refuse_connect.load(Ordering::Acquire) {
+                return kResultFalse;
+            }
+            self.connected_peers.lock().unwrap().push(other as usize);
+            kResultOk
+        }
+
+        unsafe fn disconnect(&self, other: *mut IConnectionPoint) -> tresult {
+            self.disconnected_peers.lock().unwrap().push(other as usize);
+            kResultOk
+        }
+
+        unsafe fn notify(&self, _message: *mut IMessage) -> tresult {
+            self.received_threads
+                .lock()
+                .unwrap()
+                .push(thread::current().id());
+            kResultOk
+        }
+    }
+
+    #[test]
+    fn proxy_policy_uses_host_proxies_and_disconnects_matching_pointers() {
+        let comp = ComWrapper::new(TrackingEndpoint::new(false));
+        let ctrl = ComWrapper::new(TrackingEndpoint::new(false));
+        let comp_ptr = comp.to_com_ptr::<IConnectionPoint>().unwrap();
+        let ctrl_ptr = ctrl.to_com_ptr::<IConnectionPoint>().unwrap();
+
+        let pair = unsafe {
+            ConnectionPair::connect_with_policy(
+                comp_ptr.clone(),
+                ctrl_ptr.clone(),
+                ConnectionPolicy::Proxy,
+            )
+        }
+        .expect("proxy connect");
+
+        let comp_peer = comp.connected_peers.lock().unwrap()[0];
+        let ctrl_peer = ctrl.connected_peers.lock().unwrap()[0];
+        assert_ne!(comp_peer, ctrl_ptr.as_ptr() as usize);
+        assert_ne!(ctrl_peer, comp_ptr.as_ptr() as usize);
+
+        // Off-thread notify through component's peer queues for the control thread.
+        let control_thread = thread::current().id();
+        let msg = message(c"ping", 1);
+        let msg_addr = msg.as_ptr() as usize;
+        thread::scope(|scope| {
+            scope
+                .spawn(move || unsafe {
+                    assert_eq!(
+                        ComRef::<IConnectionPoint>::from_raw(comp_peer as *mut IConnectionPoint)
+                            .unwrap()
+                            .notify(msg_addr as *mut IMessage),
+                        kResultOk
+                    );
+                })
+                .join()
+                .unwrap();
+        });
+        assert!(ctrl.received_threads.lock().unwrap().is_empty());
+        assert_eq!(pair.deliver_queued(), 1);
+        assert_eq!(*ctrl.received_threads.lock().unwrap(), vec![control_thread]);
+
+        // Disconnect is idempotent and passes back the exact proxy pointers.
+        unsafe {
+            pair.disconnect();
+            pair.disconnect();
+        }
+        drop(pair);
+        assert_eq!(*comp.disconnected_peers.lock().unwrap(), vec![comp_peer]);
+        assert_eq!(*ctrl.disconnected_peers.lock().unwrap(), vec![ctrl_peer]);
+    }
+
+    #[test]
+    fn direct_policy_connects_endpoints_directly_without_rust_proxies() {
+        let comp = ComWrapper::new(TrackingEndpoint::new(false));
+        let ctrl = ComWrapper::new(TrackingEndpoint::new(false));
+        let comp_ptr = comp.to_com_ptr::<IConnectionPoint>().unwrap();
+        let ctrl_ptr = ctrl.to_com_ptr::<IConnectionPoint>().unwrap();
+
+        let pair = unsafe {
+            ConnectionPair::connect_with_policy(
+                comp_ptr.clone(),
+                ctrl_ptr.clone(),
+                ConnectionPolicy::Direct,
+            )
+        }
+        .expect("direct connect");
+
+        // Neither endpoint receives a Rust ConnectionProxy — each receives its plugin peer.
+        assert_eq!(
+            *comp.connected_peers.lock().unwrap(),
+            vec![ctrl_ptr.as_ptr() as usize]
+        );
+        assert_eq!(
+            *ctrl.connected_peers.lock().unwrap(),
+            vec![comp_ptr.as_ptr() as usize]
+        );
+        assert_eq!(pair.deliver_queued(), 0);
+        assert_eq!(pair.dropped_message_count(), 0);
+        assert_eq!(pair.stats(), ConnectionMessageStats::default());
+
+        // Disconnect is idempotent and passes back the exact direct peer pointers.
+        unsafe {
+            pair.disconnect();
+            pair.disconnect();
+        }
+        drop(pair);
+        assert_eq!(
+            *comp.disconnected_peers.lock().unwrap(),
+            vec![ctrl_ptr.as_ptr() as usize]
+        );
+        assert_eq!(
+            *ctrl.disconnected_peers.lock().unwrap(),
+            vec![comp_ptr.as_ptr() as usize]
+        );
+    }
+
+    #[test]
+    fn both_policies_roll_back_component_connection_when_controller_refuses() {
+        for policy in [ConnectionPolicy::Proxy, ConnectionPolicy::Direct] {
+            let comp = ComWrapper::new(TrackingEndpoint::new(false));
+            let ctrl = ComWrapper::new(TrackingEndpoint::new(true));
+            let comp_ptr = comp.to_com_ptr::<IConnectionPoint>().unwrap();
+            let ctrl_ptr = ctrl.to_com_ptr::<IConnectionPoint>().unwrap();
+
+            let pair = unsafe {
+                ConnectionPair::connect_with_policy(comp_ptr.clone(), ctrl_ptr.clone(), policy)
+            };
+            assert!(pair.is_none());
+            let connected = comp.connected_peers.lock().unwrap().clone();
+            assert_eq!(connected.len(), 1);
+            assert_eq!(
+                *comp.disconnected_peers.lock().unwrap(),
+                connected,
+                "rollback for {policy:?} must disconnect the exact peer connected earlier"
+            );
+            assert!(ctrl.disconnected_peers.lock().unwrap().is_empty());
+        }
     }
 
     /// Only lost messages increment the counter: a forwarded or queued message and a malformed
@@ -3937,12 +5161,14 @@ mod connection_proxy_tests {
     }
 
     #[test]
-    fn a_dropped_host_message_leaves_the_registry() {
-        let message = create_host_message();
-        let address = message.as_com_ref::<IMessage>().unwrap().as_ptr() as usize;
-        assert!(host_messages().lock().unwrap().contains_key(&address));
-        drop(message);
-        assert!(!host_messages().lock().unwrap().contains_key(&address));
+    fn host_message_exposes_internal_interface_while_foreign_message_does_not() {
+        let host = create_host_message().to_com_ptr::<IMessage>().unwrap();
+        assert!(host.cast::<IHostMessageInternal>().is_some());
+
+        let foreign = ComWrapper::new(ForeignMessage)
+            .to_com_ptr::<IMessage>()
+            .unwrap();
+        assert!(foreign.cast::<IHostMessageInternal>().is_none());
     }
 }
 
@@ -4583,6 +5809,64 @@ mod parameter_changes_tests {
 }
 
 #[cfg(test)]
+mod stream_state_type_tests {
+    use super::*;
+
+    /// Read one of `vst3`'s `CString` constants (a NUL-terminated `*const c_char`).
+    fn sdk_constant(value: *const std::os::raw::c_char) -> &'static str {
+        // SAFETY: the argument is a `'static` NUL-terminated literal generated by `vst3`.
+        unsafe { CStr::from_ptr(value) }
+            .to_str()
+            .expect("SDK state-type constants are ASCII")
+    }
+
+    #[test]
+    fn state_type_values_match_the_sdk_constants() {
+        use vst3::Steinberg::Vst::StateType;
+
+        assert_eq!(
+            StreamStateType::Project.attribute_value(),
+            sdk_constant(StateType::kProject),
+        );
+        assert_eq!(
+            StreamStateType::TrackPreset.attribute_value(),
+            sdk_constant(StateType::kTrackPreset),
+        );
+        // The one defined value this host does not produce; asserted so that adding it later
+        // starts from the SDK spelling rather than a guess.
+        assert_eq!(sdk_constant(StateType::kDefault), "Default");
+    }
+
+    #[test]
+    fn the_attribute_is_published_under_the_sdk_key() {
+        assert_eq!(sdk_constant(PresetAttributes::kStateType), "StateType");
+        assert_eq!(
+            sdk_constant(PresetAttributes::kFilePathStringType),
+            "FilePathString"
+        );
+    }
+
+    /// A project restore and a preset load must not look alike to the plugin: `kProject` is
+    /// "restored from a project loading", and everything else is what the SDK's
+    /// `Helpers::isProjectState` reports as "coming from a preset".
+    #[test]
+    fn a_state_context_picks_the_matching_state_type() {
+        assert_eq!(
+            StreamStateType::from(&StateContext::Project),
+            StreamStateType::Project
+        );
+        assert_eq!(
+            StreamStateType::from(&StateContext::preset()),
+            StreamStateType::TrackPreset
+        );
+        assert_eq!(
+            StreamStateType::from(&StateContext::preset_from_path("/tmp/Lead.vstpreset")),
+            StreamStateType::TrackPreset
+        );
+    }
+}
+
+#[cfg(test)]
 mod memory_stream_tests {
     use super::*;
 
@@ -4775,5 +6059,220 @@ mod memory_stream_tests {
             Some("Project")
         );
         assert_eq!(read_attribute(&project, c"FilePathString"), None);
+    }
+
+    #[test]
+    fn com_read_covers_full_short_eof_zero_length_and_invalid_cases() {
+        let stream = ComWrapper::new(MemoryStream::new(vec![10, 20, 30, 40, 50]));
+        let stream = stream.to_com_ptr::<IBStream>().unwrap();
+
+        unsafe {
+            // 1. Full read.
+            let mut buf = [0xEEu8; 4];
+            let mut read = -1i32;
+            assert_eq!(
+                stream.read(buf.as_mut_ptr().cast(), 3, &mut read),
+                kResultOk
+            );
+            assert_eq!(read, 3);
+            assert_eq!(&buf, &[10, 20, 30, 0xEE]);
+
+            // 2. Zero-length request leaves cursor and buffer untouched (including null buffer).
+            read = -1;
+            assert_eq!(
+                stream.read(buf.as_mut_ptr().cast(), 0, &mut read),
+                kResultOk
+            );
+            assert_eq!(read, 0);
+            read = -1;
+            assert_eq!(stream.read(ptr::null_mut(), 0, &mut read), kResultOk);
+            assert_eq!(read, 0);
+            let mut pos = -1i64;
+            assert_eq!(stream.tell(&mut pos), kResultOk);
+            assert_eq!(pos, 3);
+
+            // 3. Nonzero short read succeeds with the exact remaining count.
+            buf.fill(0xCC);
+            read = -1;
+            assert_eq!(
+                stream.read(buf.as_mut_ptr().cast(), 4, &mut read),
+                kResultOk
+            );
+            assert_eq!(read, 2);
+            assert_eq!(&buf, &[40, 50, 0xCC, 0xCC]);
+
+            // 4. Zero-byte EOF returns kResultOk with 0 bytes read and leaves buffer untouched
+            //    (matching Steinberg's MemoryStream / BufferStream / ReadOnlyBStream).
+            buf.fill(0xAA);
+            read = -1;
+            assert_eq!(
+                stream.read(buf.as_mut_ptr().cast(), 4, &mut read),
+                kResultOk
+            );
+            assert_eq!(read, 0);
+            assert_eq!(&buf, &[0xAA, 0xAA, 0xAA, 0xAA]);
+
+            // 5. Null `num_bytes_read` is allowed.
+            assert_eq!(
+                stream.read(buf.as_mut_ptr().cast(), 4, ptr::null_mut()),
+                kResultOk
+            );
+
+            // 6. Invalid requests fail and zero `num_bytes_read` without moving the cursor.
+            read = 99;
+            assert_eq!(stream.read(ptr::null_mut(), 4, &mut read), kResultFalse);
+            assert_eq!(read, 0);
+            read = 99;
+            assert_eq!(
+                stream.read(buf.as_mut_ptr().cast(), -1, &mut read),
+                kResultFalse
+            );
+            assert_eq!(read, 0);
+            assert_eq!(
+                stream.read(ptr::null_mut(), -1, ptr::null_mut()),
+                kResultFalse
+            );
+            assert_eq!(stream.tell(&mut pos), kResultOk);
+            assert_eq!(pos, 5);
+        }
+    }
+
+    #[test]
+    fn com_seek_and_read_boundaries_match_steinberg_memory_stream() {
+        let stream = ComWrapper::new(MemoryStream::new(vec![1, 2, 3, 4]));
+        let stream = stream.to_com_ptr::<IBStream>().unwrap();
+
+        unsafe {
+            // Seek past EOF, then read: returns kResultOk + 0 bytes and clamps cursor to len.
+            let mut pos = -1i64;
+            assert_eq!(stream.seek(10, 0, &mut pos), kResultOk);
+            assert_eq!(pos, 10);
+            let mut buf = [0xFFu8; 4];
+            let mut read = -1i32;
+            assert_eq!(
+                stream.read(buf.as_mut_ptr().cast(), 4, &mut read),
+                kResultOk
+            );
+            assert_eq!(read, 0);
+            assert_eq!(buf, [0xFF; 4]);
+            assert_eq!(stream.tell(&mut pos), kResultOk);
+            assert_eq!(pos, 4);
+
+            // Seek back from SEEK_END and read the tail.
+            assert_eq!(stream.seek(-2, SEEK_END as i32, &mut pos), kResultOk);
+            assert_eq!(pos, 2);
+            assert_eq!(
+                stream.read(buf.as_mut_ptr().cast(), 4, &mut read),
+                kResultOk
+            );
+            assert_eq!(read, 2);
+            assert_eq!(&buf[..2], &[3, 4]);
+
+            // Negative seek past start clamps to 0.
+            assert_eq!(stream.seek(-100, SEEK_CUR as i32, &mut pos), kResultOk);
+            assert_eq!(pos, 0);
+            assert_eq!(
+                stream.read(buf.as_mut_ptr().cast(), 4, &mut read),
+                kResultOk
+            );
+            assert_eq!(read, 4);
+            assert_eq!(buf, [1, 2, 3, 4]);
+        }
+    }
+
+    /// Pin compatibility with the two standard VST3 plugin state-reader patterns across
+    /// empty, partial-chunk, and exact-chunk-multiple payloads:
+    /// 1. Steinberg `copyStream` / JUCE `readFromUnknownStream` (`status == kResultOk && n > 0`)
+    /// 2. Strict error-checking readers (`if status != kResultOk { err } if n == 0 { break }`)
+    ///
+    /// Returning `kResultFalse` at EOF would break pattern (2) on empty and exact-multiple
+    /// streams; returning `kResultOk` with `num_bytes_read == 0` satisfies both.
+    #[test]
+    fn chunk_readers_handle_empty_partial_and_exact_multiple_streams() {
+        const CHUNK: usize = 8;
+        let cases: &[Vec<u8>] = &[
+            Vec::new(),
+            vec![1, 2, 3],
+            (0..CHUNK as u8).collect(),
+            (0..(CHUNK * 2) as u8).collect(),
+            (0..(CHUNK * 2 + 5) as u8).collect(),
+        ];
+
+        for expected in cases {
+            // Pattern 1: Steinberg copyStream / JUCE readFromUnknownStream.
+            let stream = ComWrapper::new(MemoryStream::new(expected.clone()))
+                .to_com_ptr::<IBStream>()
+                .unwrap();
+            let mut out = Vec::new();
+            let mut buf = [0u8; CHUNK];
+            loop {
+                let mut read = 0i32;
+                let status =
+                    unsafe { stream.read(buf.as_mut_ptr().cast(), CHUNK as i32, &mut read) };
+                if status != kResultOk || read <= 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..read as usize]);
+            }
+            assert_eq!(&out, expected);
+
+            // Pattern 2: Strict error-checking chunk loop (treats non-kResultOk as I/O error).
+            let stream = ComWrapper::new(MemoryStream::new(expected.clone()))
+                .to_com_ptr::<IBStream>()
+                .unwrap();
+            let mut strict_out = Vec::new();
+            loop {
+                let mut read = 0i32;
+                let status =
+                    unsafe { stream.read(buf.as_mut_ptr().cast(), CHUNK as i32, &mut read) };
+                assert_eq!(
+                    status, kResultOk,
+                    "EOF must return kResultOk with 0 bytes for strict chunk readers"
+                );
+                if read == 0 {
+                    break;
+                }
+                strict_out.extend_from_slice(&buf[..read as usize]);
+            }
+            assert_eq!(&strict_out, expected);
+        }
+    }
+
+    /// `IBStreamer::readRaw` ignores `tresult` and checks whether `numBytesRead == size`.
+    #[test]
+    fn ibstreamer_style_typed_reads_detect_truncation_at_eof() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        bytes.extend_from_slice(&[0xAA, 0xBB]); // truncated second u32
+        let stream = ComWrapper::new(MemoryStream::new(bytes))
+            .to_com_ptr::<IBStream>()
+            .unwrap();
+
+        unsafe {
+            let mut word = [0u8; 4];
+            let mut read = 0i32;
+            assert_eq!(
+                stream.read(word.as_mut_ptr().cast(), 4, &mut read),
+                kResultOk
+            );
+            assert_eq!(read, 4);
+            assert_eq!(u32::from_le_bytes(word), 0x1234_5678);
+
+            // Short read reports 2 != 4 -> IBStreamer treats as unexpected EOF.
+            read = -1;
+            assert_eq!(
+                stream.read(word.as_mut_ptr().cast(), 4, &mut read),
+                kResultOk
+            );
+            assert_eq!(read, 2);
+
+            // Subsequent read at EOF reports 0 != 4.
+            read = -1;
+            assert_eq!(
+                stream.read(word.as_mut_ptr().cast(), 4, &mut read),
+                kResultOk
+            );
+            assert_eq!(read, 0);
+        }
     }
 }
