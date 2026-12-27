@@ -2,26 +2,235 @@
 //!
 //! This module provides functionality to run VST3 plugins in separate processes
 //! for improved stability and crash protection.
+//!
+//! ## Protocol compatibility policy
+//!
+//! Releases up to `0.12.0` spoke an unversioned JSON line protocol (implicitly version 1)
+//! without a startup handshake. Starting with [`PROCESS_ISOLATION_PROTOCOL_VERSION`] (`2`),
+//! every freshly spawned helper must complete a mandatory [`HostCommand::Hello`] /
+//! [`HostResponse::Hello`] handshake before any plugin command is accepted:
+//!
+//! - Host and helper must agree on the exact [`PROCESS_ISOLATION_PROTOCOL_VERSION`].
+//! - The helper must advertise every bit in [`PROCESS_ISOLATION_REQUIRED_CAPABILITIES`].
+//!   Additional optional capability bits advertised by a helper are accepted.
+//! - A legacy (pre-v2) helper that does not recognize `Hello` replies with an ordinary
+//!   `Error` (or exits); the host rejects it deterministically with
+//!   [`IsolationError::ProtocolMismatch`] and terminates the child immediately.
+//! - A legacy host that skips `Hello` receives a standard `HostResponse::Error` from the
+//!   v2 helper and the helper exits immediately without loading any plugin.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// Version of the JSON request/response protocol spoken by the isolation helper.
+///
+/// Releases through `0.12.0` used an unversioned wire protocol (implicitly version 1).
+/// Version `2` requires a mandatory [`HostCommand::Hello`] / [`HostResponse::Hello`]
+/// startup handshake and introduces typed [`HostResponse::TransientOverload`] and
+/// [`HostResponse::UnsupportedCommand`] replies.
+pub const PROCESS_ISOLATION_PROTOCOL_VERSION: u32 = 2;
+
+/// Helper supports the mandatory startup `Hello` version/capability handshake.
+pub const PROCESS_ISOLATION_CAP_HANDSHAKE: u32 = 1 << 0;
+
+/// Helper emits typed `TransientOverload` and `UnsupportedCommand` replies separately from
+/// generic `Error` and terminal helper failures.
+pub const PROCESS_ISOLATION_CAP_TYPED_ERRORS: u32 = 1 << 1;
+
+/// Minimum capability mask this host requires from any helper speaking
+/// [`PROCESS_ISOLATION_PROTOCOL_VERSION`].
+pub const PROCESS_ISOLATION_REQUIRED_CAPABILITIES: u32 =
+    PROCESS_ISOLATION_CAP_HANDSHAKE | PROCESS_ISOLATION_CAP_TYPED_ERRORS;
+
+/// Capability mask advertised by the built-in helper runtime in this release.
+pub const PROCESS_ISOLATION_CAPABILITIES: u32 = PROCESS_ISOLATION_REQUIRED_CAPABILITIES;
+
+/// Default fixed private CLI argument used when a packaged host re-executes its own signed
+/// binary as an isolated VST3 helper process.
+pub const DEFAULT_SELF_HOSTED_HELPER_ARG: &str = "--vst3-host-helper";
+
+/// Default byte cap when capturing helper `stderr` diagnostics with
+/// [`HelperStderrMode::CaptureBounded`].
+pub const DEFAULT_DIAGNOSTIC_STDERR_BYTES: usize = 8 * 1024;
+
+/// Hard upper limit on captured helper `stderr` bytes so even an oversized configuration
+/// cannot cause unbounded host memory growth.
+const MAX_DIAGNOSTIC_STDERR_BYTES: usize = 256 * 1024;
+
+/// Default capacity of [`DeferredCommandQueue`].
+const DEFAULT_DEFERRED_COMMAND_CAPACITY: usize = 256;
 
 /// Default time to wait for a helper response before treating the plugin as hung.
 pub(crate) const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Default deadline for the slow class of commands ([`is_slow_command`]).
+/// Default deadline for the slow class of commands (plugin loading, state save/restore, and
+/// program/unit data transfers).
 ///
 /// Loading a plugin binary or serializing a large state blob legitimately takes far longer
 /// than a process block, so those commands get their own (longer) deadline: the short
 /// per-block deadline exists to catch a plugin hung inside `process()`, and applying it to a
 /// cold-cache module load would SIGKILL a helper that is merely slow.
-pub(crate) const DEFAULT_SLOW_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_SLOW_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Monotonic identifier assigned to each spawned helper process instance (and incremented on
+/// terminal helper faults and replacements).
+///
+/// Deferred operations captured against an earlier generation must never be replayed into a
+/// newly recovered helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HelperGeneration(u64);
+
+impl HelperGeneration {
+    /// Create a generation token from a raw monotonic counter.
+    pub(crate) const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Return the underlying monotonic generation number.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// Allocate the next globally unique helper generation.
+    pub(crate) fn allocate() -> Self {
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT_GENERATION.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl fmt::Display for HelperGeneration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "gen#{}", self.0)
+    }
+}
+
+/// How the host locates and launches the isolated plugin helper process.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum HelperLaunchMode {
+    /// Launch the standalone `vst3-host-helper` sidecar binary (default).
+    ///
+    /// Uses an explicit helper path if configured, otherwise `VST3_HOST_HELPER_PATH`,
+    /// otherwise searches beside the current executable and standard Cargo target locations.
+    #[default]
+    Sidecar,
+    /// Re-execute a packaged host binary (by default `std::env::current_exe()`) with fixed
+    /// private arguments so signed/sandboxed apps avoid shipping or locating a separate
+    /// sidecar binary.
+    ///
+    /// The host's `main()` must check [`maybe_run_helper_from_args`] (or
+    /// [`maybe_run_helper_with_args`]) before starting any GUI or normal app services.
+    SelfHosted {
+        /// Executable to re-execute. `None` resolves `std::env::current_exe()` at spawn time.
+        executable: Option<PathBuf>,
+        /// Fixed private arguments passed to the child process (must be non-empty).
+        args: Vec<OsString>,
+    },
+}
+
+/// How helper process `stderr` diagnostic output is handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HelperStderrMode {
+    /// Inherit the host process's `stderr` directly (default).
+    #[default]
+    Inherit,
+    /// Discard helper `stderr` output.
+    Null,
+    /// Pipe helper `stderr` into an in-memory rolling buffer capped at `max_bytes`
+    /// (clamped to an internal ceiling).
+    ///
+    /// Captured bytes are available via [`PluginHostProcess::diagnostic_stderr`] and are
+    /// never injected verbatim into protocol replies or error strings by default, avoiding
+    /// accidental leakage of sensitive plugin diagnostics (user paths, license details, etc.).
+    CaptureBounded {
+        /// Maximum number of recent bytes retained in memory.
+        max_bytes: usize,
+    },
+}
+
+/// Configuration for spawning an isolated VST3 helper process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperProcessConfig {
+    /// How the helper binary is chosen and invoked.
+    pub launch_mode: HelperLaunchMode,
+    /// Explicit sidecar binary path override (ignored in [`HelperLaunchMode::SelfHosted`]).
+    pub helper_path: Option<PathBuf>,
+    /// Per-command response deadline for ordinary and audio-processing commands.
+    pub response_timeout: Duration,
+    /// Deadline for slow commands (plugin load, state save/restore, program/unit data).
+    pub slow_command_timeout: Duration,
+    /// How helper `stderr` diagnostic output is handled.
+    pub stderr_mode: HelperStderrMode,
+}
+
+impl Default for HelperProcessConfig {
+    fn default() -> Self {
+        Self {
+            launch_mode: HelperLaunchMode::Sidecar,
+            helper_path: None,
+            response_timeout: DEFAULT_RESPONSE_TIMEOUT,
+            slow_command_timeout: DEFAULT_SLOW_COMMAND_TIMEOUT,
+            stderr_mode: HelperStderrMode::Inherit,
+        }
+    }
+}
+
+impl HelperProcessConfig {
+    /// Configure a sidecar helper launch using an optional explicit path override.
+    pub fn sidecar(helper_path: Option<PathBuf>, response_timeout: Duration) -> Self {
+        Self {
+            launch_mode: HelperLaunchMode::Sidecar,
+            helper_path,
+            response_timeout,
+            slow_command_timeout: DEFAULT_SLOW_COMMAND_TIMEOUT.max(response_timeout),
+            stderr_mode: HelperStderrMode::Inherit,
+        }
+    }
+
+    /// Configure a self-hosted helper launch that re-executes `executable` (or
+    /// `std::env::current_exe()` when `None`) with fixed private `args`.
+    pub fn self_hosted<I, S>(
+        executable: Option<PathBuf>,
+        args: I,
+        response_timeout: Duration,
+    ) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        Self {
+            launch_mode: HelperLaunchMode::SelfHosted {
+                executable,
+                args: args.into_iter().map(Into::into).collect(),
+            },
+            helper_path: None,
+            response_timeout,
+            slow_command_timeout: DEFAULT_SLOW_COMMAND_TIMEOUT.max(response_timeout),
+            stderr_mode: HelperStderrMode::Inherit,
+        }
+    }
+
+    /// Set the deadline for slow commands (load/state/program/unit data).
+    pub fn with_slow_command_timeout(mut self, timeout: Duration) -> Self {
+        self.slow_command_timeout = timeout;
+        self
+    }
+
+    /// Configure how helper `stderr` diagnostics are handled.
+    pub fn with_stderr_mode(mut self, mode: HelperStderrMode) -> Self {
+        self.stderr_mode = mode;
+        self
+    }
+}
 
 /// Maximum bytes accepted for a single line on the protocol stream. Longer lines are
 /// discarded rather than buffered, so a helper (or a plugin sharing its stdout) that never
@@ -433,6 +642,17 @@ fn clamped_bus_count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, 
 /// can never drift apart.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum HostCommand {
+    /// Negotiate the helper protocol version and capabilities before any plugin command.
+    ///
+    /// This must be the first command sent to a freshly spawned helper. A helper rejects
+    /// legacy hosts that skip it with an ordinary [`HostResponse::Error`] (which older hosts
+    /// can decode) and exits without executing any plugin command.
+    Hello {
+        /// Host protocol version ([`PROCESS_ISOLATION_PROTOCOL_VERSION`]).
+        protocol_version: u32,
+        /// Capability bits required by the host ([`PROCESS_ISOLATION_REQUIRED_CAPABILITIES`]).
+        required_capabilities: u32,
+    },
     /// Query cached MIDI controller assignments.
     MidiControllerAssignments {
         /// Input or output mapping direction.
@@ -864,6 +1084,33 @@ pub enum HostCommand {
 /// Responses from the isolated plugin process
 #[derive(Debug, Serialize, Deserialize)]
 pub enum HostResponse {
+    /// Successful reply to [`HostCommand::Hello`].
+    Hello {
+        /// Protocol version spoken by the helper.
+        protocol_version: u32,
+        /// Capability bitmask advertised by the helper.
+        capabilities: u32,
+    },
+    /// Typed transient overload or backpressure error.
+    ///
+    /// Distinct from terminal helper failures ([`Self::Crashed`], timeout, disconnect): the
+    /// helper process is still alive and healthy, and callers may retry or defer without
+    /// replacing the helper.
+    TransientOverload {
+        /// Human-readable reason for the transient rejection.
+        message: String,
+        /// Optional advisory retry delay in milliseconds.
+        #[serde(default)]
+        retry_after_ms: Option<u32>,
+    },
+    /// Explicit refusal for a command that this helper does not recognize or support on the
+    /// current platform/configuration.
+    UnsupportedCommand {
+        /// Name of the unsupported command variant.
+        command: String,
+        /// Human-readable explanation.
+        message: String,
+    },
     /// Reply to MidiControllerAssignments.
     MidiControllerAssignments {
         /// Returned assignments.
@@ -1166,9 +1413,12 @@ impl Write for ProtocolChannel {
 /// Manages a plugin running in an isolated process.
 ///
 /// Responses are read on a background thread and delivered over a channel, so
-/// [`Self::send_command`] can wait with a deadline: a hung plugin yields a timeout
-/// error (and the child is killed) instead of blocking the host forever, and a
-/// crashed helper surfaces as a disconnect error rather than a silent wedge.
+/// [`Self::send_command`] / [`Self::send_command_typed`] can wait with a deadline: a hung
+/// plugin yields a timeout error (and the child is killed) instead of blocking the host
+/// forever, and a crashed helper surfaces as a disconnect error rather than a silent wedge.
+///
+/// Every fresh helper completes a mandatory [`HostCommand::Hello`] handshake before any
+/// plugin command is accepted, and receives a unique monotonic [`HelperGeneration`].
 pub struct PluginHostProcess {
     process: Option<Child>,
     stdin: Option<ChildStdin>,
@@ -1179,6 +1429,12 @@ pub struct PluginHostProcess {
     /// Set by the reader thread when it is about to exit, so shutdown can join it only when
     /// the join is known to be instant.
     reader_finished: Arc<AtomicBool>,
+    /// Optional background reader for bounded `stderr` capture.
+    stderr_reader: Option<JoinHandle<()>>,
+    /// Set by the `stderr` reader thread when it is about to exit.
+    stderr_finished: Arc<AtomicBool>,
+    /// Rolling diagnostic buffer when [`HelperStderrMode::CaptureBounded`] is configured.
+    stderr_buffer: Arc<Mutex<VecDeque<u8>>>,
     /// Lines queued but not yet taken by [`Self::send_command`]; bounds the reader's buffer.
     queued: Arc<AtomicUsize>,
     /// Lines the reader refused because the queue was full or the line was oversized.
@@ -1191,10 +1447,21 @@ pub struct PluginHostProcess {
     slow_timeout: Duration,
     /// Set once the child has been killed/exited so we stop trying to talk to it.
     dead: bool,
+    /// Monotonic generation assigned to this helper instance.
+    generation: HelperGeneration,
+    /// Protocol version negotiated during startup handshake.
+    negotiated_version: u32,
+    /// Capability bitmask negotiated during startup handshake.
+    negotiated_capabilities: u32,
     /// The helper binary this child was spawned from, kept so [`Self::send_command`] can put a
-    /// fresh one in its place when a load kills it. Resolved once by [`Self::new`], so a
-    /// respawn cannot pick a different binary than the original search did.
-    helper_path: std::path::PathBuf,
+    /// fresh one in its place when a load kills it. Resolved once at spawn time, so a respawn
+    /// cannot pick a different binary than the original search did.
+    helper_path: PathBuf,
+    /// Fixed arguments passed to the helper executable (empty for sidecar mode; private
+    /// dispatch arguments for self-hosted re-exec mode).
+    helper_args: Vec<OsString>,
+    /// Stderr handling policy preserved across respawns.
+    stderr_mode: HelperStderrMode,
 }
 
 /// How many times a `LoadPlugin` that killed the helper is replayed against a freshly spawned
@@ -1218,20 +1485,20 @@ const LOAD_CRASH_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
 /// Why one host↔helper exchange failed.
 ///
-/// The variants exist to tell "the helper died while handling *this* command" — the only case
-/// worth replaying against a fresh child — from a timeout, a helper that was already gone, or
-/// a local transport failure. Each carries the message the public API reports, unchanged:
-/// [`crate::internal::isolated_plugin_impl`] classifies those strings into
-/// [`crate::Error::PluginCrashed`] / [`crate::Error::PluginTimeout`].
+/// Distinguishes terminal helper death (`AlreadyDead`, `DiedDuringCommand`, `TimedOut`) from
+/// local serialization failures and malformed protocol replies.
 enum ExchangeError {
     /// The helper was already known dead; nothing was sent.
     AlreadyDead(String),
     /// The helper crashed or exited while this command was in flight.
     DiedDuringCommand(String),
     /// No answer within the deadline; the child has been killed.
-    TimedOut(String),
+    TimedOut { timeout: Duration, message: String },
+    /// The helper emitted a syntactically valid JSON object that could not be decoded as a
+    /// [`HostResponse`].
+    MalformedReply(String),
     /// The command could not be encoded (never reached the helper).
-    Encoding(String),
+    Encoding(serde_json::Error),
 }
 
 impl From<ExchangeError> for String {
@@ -1239,8 +1506,21 @@ impl From<ExchangeError> for String {
         match error {
             ExchangeError::AlreadyDead(message)
             | ExchangeError::DiedDuringCommand(message)
-            | ExchangeError::TimedOut(message)
-            | ExchangeError::Encoding(message) => message,
+            | ExchangeError::TimedOut { message, .. }
+            | ExchangeError::MalformedReply(message) => message,
+            ExchangeError::Encoding(err) => format!("Failed to serialize command: {err}"),
+        }
+    }
+}
+
+impl From<ExchangeError> for IsolationError {
+    fn from(error: ExchangeError) -> Self {
+        match error {
+            ExchangeError::AlreadyDead(_) => IsolationError::NotRunning,
+            ExchangeError::DiedDuringCommand(message) => IsolationError::Crashed(message),
+            ExchangeError::TimedOut { timeout, .. } => IsolationError::Timeout(timeout),
+            ExchangeError::MalformedReply(message) => IsolationError::MalformedReply(message),
+            ExchangeError::Encoding(err) => IsolationError::Serialization(err),
         }
     }
 }
@@ -1295,57 +1575,211 @@ fn read_bounded_line(reader: &mut impl BufRead, max: usize) -> ReadLine {
     }
 }
 
+/// Drain helper `stderr` into a bounded ring buffer so the child never blocks on a full pipe
+/// and host memory stays strictly capped.
+fn drain_bounded_stderr(
+    mut stderr: ChildStderr,
+    buffer: Arc<Mutex<VecDeque<u8>>>,
+    max_bytes: usize,
+    finished: Arc<AtomicBool>,
+) {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stderr.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if max_bytes == 0 {
+                    continue;
+                }
+                if let Ok(mut guard) = buffer.lock() {
+                    let slice = if read >= max_bytes {
+                        guard.clear();
+                        &chunk[read - max_bytes..read]
+                    } else {
+                        let excess = (guard.len() + read).saturating_sub(max_bytes);
+                        if excess > 0 {
+                            guard.drain(..excess);
+                        }
+                        &chunk[..read]
+                    };
+                    guard.extend(slice.iter().copied());
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    finished.store(true, Ordering::Release);
+}
+
 /// Find the helper for the executable in `exe_dir`, under either of its native filenames.
-fn find_helper_binary(exe_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+fn find_helper_binary(exe_dir: &Path) -> Option<PathBuf> {
     let helper_names = ["vst3-host-helper", "vst3-inspector-helper"]
         .map(|name| format!("{name}{}", std::env::consts::EXE_SUFFIX));
     crate::discovery::find_sibling_binary(exe_dir, &helper_names)
 }
 
-impl PluginHostProcess {
-    /// Create a new isolated plugin host process
-    pub fn new(
-        helper_override: Option<std::path::PathBuf>,
-        timeout: Duration,
-    ) -> Result<Self, String> {
-        // An explicit helper path (builder option or the VST3_HOST_HELPER_PATH env var) wins
-        // over the heuristic search below — and a missing one is reported clearly here.
-        let override_path = helper_override
-            .or_else(|| std::env::var_os("VST3_HOST_HELPER_PATH").map(std::path::PathBuf::from));
-        if let Some(p) = override_path {
-            if !p.exists() {
-                return Err(format!(
-                    "Configured helper path does not exist: {}",
-                    p.display()
+/// Resolve the executable path and fixed arguments for `config`.
+fn resolve_launch_target(
+    config: &HelperProcessConfig,
+) -> IsolationResult<(PathBuf, Vec<OsString>)> {
+    match &config.launch_mode {
+        HelperLaunchMode::Sidecar => {
+            // An explicit helper path (builder option or the VST3_HOST_HELPER_PATH env var) wins
+            // over the heuristic search below — and a missing one is reported clearly here.
+            let override_path = config
+                .helper_path
+                .clone()
+                .or_else(|| std::env::var_os("VST3_HOST_HELPER_PATH").map(PathBuf::from));
+            if let Some(p) = override_path {
+                if !p.exists() {
+                    return Err(IsolationError::Plugin(format!(
+                        "Configured helper path does not exist: {}",
+                        p.display()
+                    )));
+                }
+                return Ok((p, Vec::new()));
+            }
+
+            let exe_path = std::env::current_exe().map_err(IsolationError::Io)?;
+            let exe_dir = exe_path
+                .parent()
+                .ok_or_else(|| IsolationError::Plugin("Failed to get exe directory".to_string()))?;
+
+            let helper_path = find_helper_binary(exe_dir).ok_or_else(|| {
+                IsolationError::Plugin(format!(
+                    "Helper executable not found. Searched in {:?} and parent directories. Make sure to build with --bins flag.",
+                    exe_dir
+                ))
+            })?;
+
+            Ok((helper_path, Vec::new()))
+        }
+        HelperLaunchMode::SelfHosted { executable, args } => {
+            if args.is_empty() || args.iter().any(|arg| arg.is_empty()) {
+                return Err(IsolationError::Plugin(
+                    "Self-hosted helper mode requires at least one non-empty private argument"
+                        .to_string(),
                 ));
             }
-            return Self::spawn(p, timeout);
+            let exe_path = match executable {
+                Some(path) => {
+                    if !path.exists() {
+                        return Err(IsolationError::Plugin(format!(
+                            "Self-hosted helper executable does not exist: {}",
+                            path.display()
+                        )));
+                    }
+                    path.clone()
+                }
+                None => std::env::current_exe().map_err(IsolationError::Io)?,
+            };
+            Ok((exe_path, args.clone()))
         }
+    }
+}
 
-        // Get the path to our helper executable
-        let exe_path =
-            std::env::current_exe().map_err(|e| format!("Failed to get current exe: {}", e))?;
-
-        let exe_dir = exe_path.parent().ok_or("Failed to get exe directory")?;
-
-        let helper_path = find_helper_binary(exe_dir)
-            .ok_or_else(|| format!("Helper executable not found. Searched in {:?} and parent directories. Make sure to build with --bins flag.", exe_dir))?;
-
-        Self::spawn(helper_path, timeout)
+impl PluginHostProcess {
+    /// Create a new isolated plugin host process using the default sidecar launch mode.
+    pub fn new(helper_override: Option<PathBuf>, timeout: Duration) -> Result<Self, String> {
+        Self::with_config(HelperProcessConfig::sidecar(helper_override, timeout))
+            .map_err(|e| e.to_string())
     }
 
-    /// Spawn the helper at `helper_path` and wire up the response reader thread.
-    fn spawn(helper_path: std::path::PathBuf, timeout: Duration) -> Result<Self, String> {
-        let mut child = crate::discovery::spawn_retrying_busy(
-            Command::new(&helper_path)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit()),
-        )
-        .map_err(|e| format!("Failed to spawn helper process: {}", e))?;
+    /// Spawn a packaged host executable (or `std::env::current_exe()` when `executable` is
+    /// `None`) in its private self-hosted helper mode.
+    ///
+    /// `args` must contain at least one non-empty argument so the child enters helper mode
+    /// instead of starting a second GUI instance.
+    pub fn new_self_hosted<I, S>(
+        executable: Option<PathBuf>,
+        args: I,
+        timeout: Duration,
+    ) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        Self::with_config(HelperProcessConfig::self_hosted(executable, args, timeout))
+            .map_err(|e| e.to_string())
+    }
 
-        let stdin = child.stdin.take().ok_or("Failed to get stdin")?;
-        let stdout = child.stdout.take().ok_or("Failed to get stdout")?;
+    /// Create and negotiate a new isolated plugin host process with full configuration
+    /// (launch mode, timeouts, and stderr diagnostics).
+    pub fn with_config(config: HelperProcessConfig) -> IsolationResult<Self> {
+        let (helper_path, helper_args) = resolve_launch_target(&config)?;
+        Self::spawn(
+            helper_path,
+            helper_args,
+            config.response_timeout,
+            config.slow_command_timeout,
+            config.stderr_mode,
+        )
+    }
+
+    /// Spawn the helper at `helper_path` with `helper_args`, wire up I/O threads, and run the
+    /// mandatory protocol version/capability handshake.
+    fn spawn(
+        helper_path: PathBuf,
+        helper_args: Vec<OsString>,
+        timeout: Duration,
+        slow_timeout: Duration,
+        stderr_mode: HelperStderrMode,
+    ) -> IsolationResult<Self> {
+        let mut command = Command::new(&helper_path);
+        command.args(&helper_args);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        match stderr_mode {
+            HelperStderrMode::Inherit => {
+                command.stderr(Stdio::inherit());
+            }
+            HelperStderrMode::Null => {
+                command.stderr(Stdio::null());
+            }
+            HelperStderrMode::CaptureBounded { .. } => {
+                command.stderr(Stdio::piped());
+            }
+        }
+
+        // Under unit tests, hold the shared read guard across `Command::spawn` so no test
+        // thread forks a child while another thread still holds a writable fd to a fake helper
+        // script (preventing Linux ETXTBSY races). Production retry behavior stays intact.
+        #[cfg(test)]
+        let spawn_guard = script_writes::before_spawn();
+        let spawn_result = crate::discovery::spawn_retrying_busy(&mut command);
+        #[cfg(test)]
+        drop(spawn_guard);
+
+        let mut child = spawn_result
+            .map_err(|e| IsolationError::Plugin(format!("Failed to spawn helper process: {e}")))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| IsolationError::Plugin("Failed to get stdin".to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| IsolationError::Plugin("Failed to get stdout".to_string()))?;
+
+        let stderr_buffer = Arc::new(Mutex::new(VecDeque::new()));
+        let stderr_finished = Arc::new(AtomicBool::new(true));
+        let stderr_reader = match stderr_mode {
+            HelperStderrMode::CaptureBounded { max_bytes } => {
+                let capped = max_bytes.min(MAX_DIAGNOSTIC_STDERR_BYTES);
+                if let Some(stderr) = child.stderr.take() {
+                    stderr_finished.store(false, Ordering::Release);
+                    let buffer = Arc::clone(&stderr_buffer);
+                    let finished = Arc::clone(&stderr_finished);
+                    Some(std::thread::spawn(move || {
+                        drain_bounded_stderr(stderr, buffer, capped, finished);
+                    }))
+                } else {
+                    None
+                }
+            }
+            HelperStderrMode::Inherit | HelperStderrMode::Null => None,
+        };
 
         // Read responses on a background thread so the caller can apply a deadline.
         // The thread ends (dropping the sender) when stdout hits EOF — i.e. when the
@@ -1389,37 +1823,178 @@ impl PluginHostProcess {
             }
         });
 
-        Ok(Self {
+        let mut host_process = Self {
             process: Some(child),
             stdin: Some(stdin),
             responses: rx,
             reader: Some(reader),
             reader_finished: finished,
+            stderr_reader,
+            stderr_finished,
+            stderr_buffer,
             queued,
             discarded_by_reader: discarded,
             unparsed_lines: 0,
             timeout,
-            slow_timeout: DEFAULT_SLOW_COMMAND_TIMEOUT.max(timeout),
+            slow_timeout: slow_timeout.max(timeout),
             dead: false,
+            generation: HelperGeneration::allocate(),
+            negotiated_version: 0,
+            negotiated_capabilities: 0,
             helper_path,
-        })
+            helper_args,
+            stderr_mode,
+        };
+
+        if let Err(err) = host_process.negotiate() {
+            host_process.terminate_now();
+            return Err(err);
+        }
+
+        Ok(host_process)
+    }
+
+    /// Negotiate the helper JSON protocol version and capabilities before any plugin command.
+    ///
+    /// Legacy helpers that do not recognize [`HostCommand::Hello`] reply with an ordinary
+    /// [`HostResponse::Error`] (or exit); mismatched helpers report an incompatible version or
+    /// missing capabilities. All of these fail deterministically with
+    /// [`IsolationError::ProtocolMismatch`].
+    fn negotiate(&mut self) -> IsolationResult<()> {
+        let response = self
+            .exchange(HostCommand::Hello {
+                protocol_version: PROCESS_ISOLATION_PROTOCOL_VERSION,
+                required_capabilities: PROCESS_ISOLATION_REQUIRED_CAPABILITIES,
+            })
+            .map_err(|error| {
+                IsolationError::ProtocolMismatch(format!(
+                    "vst3-host helper protocol handshake failed: {}",
+                    String::from(error)
+                ))
+            })?;
+
+        match response {
+            HostResponse::Hello {
+                protocol_version,
+                capabilities,
+            } => {
+                if protocol_version != PROCESS_ISOLATION_PROTOCOL_VERSION {
+                    return Err(IsolationError::ProtocolMismatch(format!(
+                        "vst3-host helper protocol mismatch: host expects version {PROCESS_ISOLATION_PROTOCOL_VERSION}, helper reports version {protocol_version}"
+                    )));
+                }
+                let missing = PROCESS_ISOLATION_REQUIRED_CAPABILITIES & !capabilities;
+                if missing != 0 {
+                    return Err(IsolationError::ProtocolMismatch(format!(
+                        "vst3-host helper protocol mismatch: helper capabilities {capabilities:#x} lack required {missing:#x}"
+                    )));
+                }
+                self.negotiated_version = protocol_version;
+                self.negotiated_capabilities = capabilities;
+                Ok(())
+            }
+            HostResponse::Error { message } => Err(IsolationError::ProtocolMismatch(format!(
+                "vst3-host helper protocol mismatch: helper rejected version {PROCESS_ISOLATION_PROTOCOL_VERSION} handshake ({message})"
+            ))),
+            HostResponse::UnsupportedCommand { command, message } => {
+                Err(IsolationError::ProtocolMismatch(format!(
+                    "vst3-host helper protocol mismatch: helper does not support handshake command {command} ({message})"
+                )))
+            }
+            other => Err(IsolationError::ProtocolMismatch(format!(
+                "vst3-host helper protocol mismatch: unexpected handshake response {other:?}"
+            ))),
+        }
+    }
+
+    /// Kill the child immediately without sending `Shutdown` or waiting on a graceful-exit
+    /// deadline. Used when startup negotiation fails so an incompatible or legacy helper is
+    /// rejected promptly.
+    fn terminate_now(&mut self) {
+        self.stdin = None;
+        if let Some(mut process) = self.process.take() {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
+        self.join_readers_bounded();
+        self.dead = true;
+    }
+
+    /// Join background stdout/stderr reader threads with a short bounded grace period,
+    /// detaching if a grandchild still holds the pipe open.
+    fn join_readers_bounded(&mut self) {
+        for (reader_slot, finished_flag, label) in [
+            (&mut self.reader, &self.reader_finished, "stdout"),
+            (&mut self.stderr_reader, &self.stderr_finished, "stderr"),
+        ] {
+            if let Some(handle) = reader_slot.take() {
+                let deadline = Instant::now() + Duration::from_millis(250);
+                while !finished_flag.load(Ordering::Acquire) {
+                    if Instant::now() >= deadline {
+                        log::debug!(
+                            "isolation: helper {label} still open, detaching reader thread"
+                        );
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if finished_flag.load(Ordering::Acquire) {
+                    let _ = handle.join();
+                }
+            }
+        }
     }
 
     /// Put a freshly spawned helper in place of the current (dead) child, keeping the
-    /// deadlines and the diagnostic counters this handle has accumulated.
-    fn respawn(&mut self) -> Result<(), String> {
+    /// deadlines, launch arguments, stderr policy, and diagnostic counters this handle has
+    /// accumulated. Assigns a new monotonic [`HelperGeneration`].
+    fn respawn(&mut self) -> IsolationResult<()> {
         self.shutdown();
         let slow_timeout = self.slow_timeout;
         let unparsed_lines = self.unparsed_lines;
         let discarded = self.discarded_by_reader.load(Ordering::Relaxed);
 
-        *self = Self::spawn(self.helper_path.clone(), self.timeout)?;
+        *self = Self::spawn(
+            self.helper_path.clone(),
+            self.helper_args.clone(),
+            self.timeout,
+            slow_timeout,
+            self.stderr_mode,
+        )?;
 
         self.slow_timeout = slow_timeout;
         self.unparsed_lines = unparsed_lines;
         self.discarded_by_reader
             .fetch_add(discarded, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Return the monotonic generation identifying this live helper instance.
+    pub fn generation(&self) -> HelperGeneration {
+        self.generation
+    }
+
+    /// Return the protocol version negotiated during startup handshake.
+    pub fn protocol_version(&self) -> u32 {
+        self.negotiated_version
+    }
+
+    /// Return the capability bitmask negotiated during startup handshake.
+    pub fn negotiated_capabilities(&self) -> u32 {
+        self.negotiated_capabilities
+    }
+
+    /// Return the bounded `stderr` diagnostic tail captured from the helper when
+    /// [`HelperStderrMode::CaptureBounded`] is enabled (empty otherwise).
+    pub fn diagnostic_stderr(&self) -> String {
+        let Ok(guard) = self.stderr_buffer.lock() else {
+            return String::new();
+        };
+        let (head, tail) = guard.as_slices();
+        let mut bytes = Vec::with_capacity(guard.len());
+        bytes.extend_from_slice(head);
+        bytes.extend_from_slice(tail);
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     /// Set how long to wait for a helper response before declaring a timeout.
@@ -1477,7 +2052,8 @@ impl PluginHostProcess {
     /// is killed) or the helper has crashed/exited.
     ///
     /// A line that does not parse as a response is either a helper that died mid-write —
-    /// reported as a crash — or noise on the stream, which is dropped so the exchange stays
+    /// reported as a crash — a malformed JSON protocol object — reported immediately as a
+    /// malformed reply — or plain-text stdout noise, which is dropped so the exchange stays
     /// in sync instead of answering every later command with the previous one's reply. The
     /// deadline covers the whole exchange, not each individual line.
     ///
@@ -1490,8 +2066,68 @@ impl PluginHostProcess {
     /// loading will hang again), and no other command is: those run against a helper holding
     /// live plugin state that a fresh process would not have.
     pub fn send_command(&mut self, command: HostCommand) -> Result<HostResponse, String> {
+        self.send_command_raw(command).map_err(String::from)
+    }
+
+    /// Send a command and return a structured [`IsolationError`] on failure.
+    ///
+    /// Unlike [`Self::send_command`], protocol-level typed failure replies
+    /// ([`HostResponse::TransientOverload`], [`HostResponse::UnsupportedCommand`], and
+    /// [`HostResponse::Crashed`]) are promoted into their corresponding typed
+    /// [`IsolationError`] variants so callers can distinguish retryable overload from
+    /// terminal helper failures without string parsing.
+    pub fn send_command_typed(&mut self, command: HostCommand) -> IsolationResult<HostResponse> {
+        let response = self
+            .send_command_raw(command)
+            .map_err(IsolationError::from)?;
+        self.promote_protocol_errors(response)
+    }
+
+    /// Send a command only if the helper is still running at `expected` generation.
+    ///
+    /// If the helper was replaced or recovered to a newer generation, this returns
+    /// [`IsolationError::StaleGeneration`] without writing anything to the new helper and
+    /// never silently respawns into a different generation.
+    pub fn send_command_for_generation(
+        &mut self,
+        expected: HelperGeneration,
+        command: HostCommand,
+    ) -> IsolationResult<HostResponse> {
+        if self.generation != expected {
+            return Err(IsolationError::StaleGeneration {
+                expected,
+                actual: self.generation,
+            });
+        }
+        let response = self.exchange(command).map_err(IsolationError::from)?;
+        self.promote_protocol_errors(response)
+    }
+
+    /// Promote wire-level typed error responses into [`IsolationError`] variants.
+    fn promote_protocol_errors(&mut self, response: HostResponse) -> IsolationResult<HostResponse> {
+        match response {
+            HostResponse::TransientOverload {
+                message,
+                retry_after_ms,
+            } => Err(IsolationError::TransientOverload {
+                message,
+                retry_after: retry_after_ms.map(|ms| Duration::from_millis(u64::from(ms))),
+            }),
+            HostResponse::UnsupportedCommand { command, message } => {
+                Err(IsolationError::UnsupportedCommand { command, message })
+            }
+            HostResponse::Crashed { message } => {
+                self.dead = true;
+                Err(IsolationError::Crashed(message))
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// Internal exchange wrapper with single cold-load crash retry for `LoadPlugin`.
+    fn send_command_raw(&mut self, command: HostCommand) -> Result<HostResponse, ExchangeError> {
         if !matches!(command, HostCommand::LoadPlugin { .. }) {
-            return self.exchange(command).map_err(String::from);
+            return self.exchange(command);
         }
 
         let mut retries_left = LOAD_CRASH_RETRIES;
@@ -1508,10 +2144,10 @@ impl PluginHostProcess {
                     if let Err(spawn_error) = self.respawn() {
                         // No fresh helper to retry against — report the crash, not the spawn.
                         log::warn!("isolation: could not respawn the helper: {spawn_error}");
-                        return Err(detail);
+                        return Err(ExchangeError::DiedDuringCommand(detail));
                     }
                 }
-                Err(other) => return Err(String::from(other)),
+                Err(other) => return Err(other),
             }
         }
     }
@@ -1524,8 +2160,7 @@ impl PluginHostProcess {
             ));
         }
 
-        let command_json = serde_json::to_string(&command)
-            .map_err(|e| ExchangeError::Encoding(format!("Failed to serialize command: {}", e)))?;
+        let command_json = serde_json::to_string(&command).map_err(ExchangeError::Encoding)?;
 
         // Anything already queued predates this command.
         self.drop_stale_lines();
@@ -1561,6 +2196,17 @@ impl PluginHostProcess {
                                     "Helper process crashed: exited with {status} while writing a response ({parse_error})"
                                 )));
                             }
+                            // A complete JSON object that fails to decode as `HostResponse`
+                            // indicates an incompatible or malformed protocol frame rather
+                            // than plain-text plugin stdout noise; fail deterministically.
+                            if matches!(
+                                serde_json::from_str::<serde_json::Value>(&line),
+                                Ok(serde_json::Value::Object(_))
+                            ) {
+                                return Err(ExchangeError::MalformedReply(format!(
+                                    "Malformed helper protocol reply: {parse_error}"
+                                )));
+                            }
                             self.unparsed_lines += 1;
                             log::warn!(
                                 "isolation: dropping unparseable line from the helper ({parse_error})"
@@ -1574,10 +2220,13 @@ impl PluginHostProcess {
                     if let Some(ref mut process) = self.process {
                         let _ = process.kill();
                     }
-                    return Err(ExchangeError::TimedOut(format!(
-                        "Timed out after {:?} waiting for helper response (plugin may have hung)",
-                        timeout
-                    )));
+                    return Err(ExchangeError::TimedOut {
+                        timeout,
+                        message: format!(
+                            "Timed out after {:?} waiting for helper response (plugin may have hung)",
+                            timeout
+                        ),
+                    });
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     // Reader thread ended => stdout closed => helper exited/crashed.
@@ -1646,11 +2295,11 @@ impl PluginHostProcess {
             // Bounded wait, then SIGKILL: this runs from Drop, so a wedged helper must not
             // be able to hang the host on exit. Poll for a clean exit up to a deadline, then
             // force-kill (mirrors the kill-on-timeout pattern in send_command).
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(2);
             loop {
                 match process.try_wait() {
                     Ok(Some(_)) => break,
-                    Ok(None) if std::time::Instant::now() >= deadline => {
+                    Ok(None) if Instant::now() >= deadline => {
                         let _ = process.kill();
                         let _ = process.wait();
                         break;
@@ -1663,25 +2312,7 @@ impl PluginHostProcess {
                 }
             }
         }
-        if let Some(reader) = self.reader.take() {
-            // Join only once the thread has signalled that it is finishing. It blocks in a
-            // read on the helper's stdout, and that pipe stays open as long as *any* process
-            // holds it — a plugin-spawned grandchild that inherited it, for instance. Since
-            // this runs from Drop, waiting on that is not an option: after a short grace
-            // period the thread is detached instead. It ends by itself at EOF, and a leaked
-            // thread beats a host that can never drop a plugin.
-            let deadline = std::time::Instant::now() + Duration::from_millis(250);
-            while !self.reader_finished.load(Ordering::Acquire) {
-                if std::time::Instant::now() >= deadline {
-                    log::debug!("isolation: helper stdout still open, detaching reader thread");
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            if self.reader_finished.load(Ordering::Acquire) {
-                let _ = reader.join();
-            }
-        }
+        self.join_readers_bounded();
         self.dead = true;
     }
 }
@@ -1689,6 +2320,137 @@ impl PluginHostProcess {
 impl Drop for PluginHostProcess {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// A deferred helper command bound to the [`HelperGeneration`] in which it was captured.
+#[derive(Debug, Clone)]
+pub struct DeferredCommand {
+    /// Generation that owns this deferred operation.
+    pub generation: HelperGeneration,
+    /// Command to replay only while the helper remains at `generation`.
+    pub command: HostCommand,
+}
+
+/// Bounded FIFO queue of generation-stamped deferred helper commands.
+///
+/// When a helper returns [`IsolationError::TransientOverload`], a caller can defer the
+/// command here and retry it later against the same helper generation. If the helper crashes,
+/// times out, or is replaced by recovery, [`Self::invalidate_older_than`] (and
+/// [`Self::flush`]) discards every entry from older generations so stale controls never
+/// replay into a freshly recovered plugin instance.
+#[derive(Debug)]
+pub struct DeferredCommandQueue {
+    entries: VecDeque<DeferredCommand>,
+    capacity: usize,
+    invalidated_count: u64,
+}
+
+impl Default for DeferredCommandQueue {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_DEFERRED_COMMAND_CAPACITY)
+    }
+}
+
+impl DeferredCommandQueue {
+    /// Create a deferred command queue holding at most `capacity` entries.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(capacity.min(DEFAULT_DEFERRED_COMMAND_CAPACITY)),
+            capacity,
+            invalidated_count: 0,
+        }
+    }
+
+    /// Enqueue a deferred command bound to `generation`. Returns `false` if the queue is full.
+    pub fn enqueue(&mut self, generation: HelperGeneration, command: HostCommand) -> bool {
+        if self.entries.len() >= self.capacity {
+            return false;
+        }
+        self.entries.push_back(DeferredCommand {
+            generation,
+            command,
+        });
+        true
+    }
+
+    /// Number of currently queued deferred commands.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the queue has no pending deferred commands.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Total number of deferred commands invalidated across helper faults/replacements.
+    pub fn invalidated_count(&self) -> u64 {
+        self.invalidated_count
+    }
+
+    /// Discard all deferred commands captured in generations strictly older than `current`.
+    /// Returns how many entries were discarded.
+    pub fn invalidate_older_than(&mut self, current: HelperGeneration) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.generation >= current);
+        let dropped = before - self.entries.len();
+        self.invalidated_count += dropped as u64;
+        dropped
+    }
+
+    /// Discard every queued command regardless of generation. Returns how many were dropped.
+    pub fn invalidate_all(&mut self) -> usize {
+        let dropped = self.entries.len();
+        self.entries.clear();
+        self.invalidated_count += dropped as u64;
+        dropped
+    }
+
+    /// Replay queued deferred commands for `process`'s current generation in FIFO order.
+    ///
+    /// - Any entry from an older generation is invalidated and discarded before replay.
+    /// - On [`IsolationError::TransientOverload`], the front entry stays queued (preserving
+    ///   order) and the error is returned without invalidating the queue.
+    /// - On a terminal helper failure (crash/timeout/not-running), the remaining entries for
+    ///   that failed generation are invalidated and the error is returned.
+    /// - Returns the number of commands successfully flushed before returning.
+    pub fn flush(&mut self, process: &mut PluginHostProcess) -> IsolationResult<usize> {
+        let current = process.generation();
+        self.invalidate_older_than(current);
+
+        let mut flushed = 0usize;
+        while let Some(front) = self.entries.front().cloned() {
+            if front.generation != current {
+                self.entries.pop_front();
+                self.invalidated_count += 1;
+                continue;
+            }
+
+            match process.send_command_for_generation(front.generation, front.command) {
+                Ok(HostResponse::Error { message }) => {
+                    self.entries.pop_front();
+                    return Err(IsolationError::Plugin(message));
+                }
+                Ok(_) => {
+                    self.entries.pop_front();
+                    flushed += 1;
+                }
+                Err(err) if err.is_transient_overload() => {
+                    // Keep the entry at the front so retry preserves FIFO ordering.
+                    return Err(err);
+                }
+                Err(err) if err.is_terminal_helper_failure() || err.is_stale_generation() => {
+                    self.invalidate_all();
+                    return Err(err);
+                }
+                Err(err) => {
+                    self.entries.pop_front();
+                    return Err(err);
+                }
+            }
+        }
+        Ok(flushed)
     }
 }
 
@@ -1706,6 +2468,46 @@ pub enum IsolationError {
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
 
+    /// Protocol version or capability handshake failure (incompatible or legacy peer).
+    #[error("Protocol mismatch: {0}")]
+    ProtocolMismatch(String),
+
+    /// Transient overload or backpressure; the helper is still alive and the operation may
+    /// be retried or deferred without replacing the helper.
+    #[error("Transient helper overload: {message}")]
+    TransientOverload {
+        /// Human-readable overload reason.
+        message: String,
+        /// Optional advisory delay before retrying.
+        retry_after: Option<Duration>,
+    },
+
+    /// The helper explicitly does not support the requested command.
+    #[error("Unsupported helper command {command}: {message}")]
+    UnsupportedCommand {
+        /// Name of the unsupported command.
+        command: String,
+        /// Human-readable explanation.
+        message: String,
+    },
+
+    /// The helper did not respond before the deadline and was terminated.
+    #[error("Timed out after {0:?} waiting for helper response")]
+    Timeout(Duration),
+
+    /// The helper sent a malformed or schema-incompatible protocol reply.
+    #[error("Malformed helper reply: {0}")]
+    MalformedReply(String),
+
+    /// A generation-bound or deferred operation targeted an invalidated helper instance.
+    #[error("Stale helper generation: expected {expected}, active helper is {actual}")]
+    StaleGeneration {
+        /// Generation the operation was captured for.
+        expected: HelperGeneration,
+        /// Currently active helper generation.
+        actual: HelperGeneration,
+    },
+
     /// Plugin error
     #[error("Plugin error: {0}")]
     Plugin(String),
@@ -1721,6 +2523,1282 @@ pub enum IsolationError {
     /// Unexpected response
     #[error("Unexpected response from helper")]
     UnexpectedResponse,
+}
+
+impl IsolationError {
+    /// Returns `true` when this error represents a retryable transient overload rather than
+    /// a terminal helper failure.
+    pub fn is_transient_overload(&self) -> bool {
+        matches!(self, Self::TransientOverload { .. })
+    }
+
+    /// Returns `true` when the helper process is terminally unusable (crashed, exited,
+    /// timed out, or failed protocol negotiation) and must be replaced before further use.
+    pub fn is_terminal_helper_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Crashed(_) | Self::NotRunning | Self::Timeout(_) | Self::ProtocolMismatch(_)
+        )
+    }
+
+    /// Returns `true` when this error rejected an operation belonging to a stale helper
+    /// generation.
+    pub fn is_stale_generation(&self) -> bool {
+        matches!(self, Self::StaleGeneration { .. })
+    }
+}
+
+/// Check whether `args` (a full process argument iterator starting with `argv[0]`) matches
+/// `expected_args` exactly after `argv[0]`.
+///
+/// Returns `false` if `expected_args` is empty or contains an empty argument, preventing
+/// accidental self-reexec recursion.
+pub fn should_run_helper_for_args<I, S>(args: I, expected_args: &[&str]) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    if expected_args.is_empty() || expected_args.iter().any(|arg| arg.is_empty()) {
+        return false;
+    }
+    let actual: Vec<OsString> = args
+        .into_iter()
+        .skip(1)
+        .map(|arg| arg.as_ref().to_os_string())
+        .collect();
+    if actual.len() != expected_args.len() {
+        return false;
+    }
+    actual
+        .iter()
+        .zip(expected_args.iter())
+        .all(|(arg, expected)| arg == OsStr::new(expected))
+}
+
+/// Inspect `std::env::args_os()` and, if the arguments after `argv[0]` match `expected_args`
+/// exactly, execute [`run_helper_process`] and return `true`.
+///
+/// Packaged hosts should call this (or [`maybe_run_helper_from_args`]) at the very top of
+/// `main()` before initializing any GUI or normal application subsystems:
+///
+/// ```no_run
+/// if vst3_host::maybe_run_helper_with_args(&["--internal-vst3-helper"]) {
+///     return;
+/// }
+/// // Normal application startup...
+/// ```
+pub fn maybe_run_helper_with_args(expected_args: &[&str]) -> bool {
+    if should_run_helper_for_args(std::env::args_os(), expected_args) {
+        run_helper_process();
+        true
+    } else {
+        false
+    }
+}
+
+/// Inspect `std::env::args_os()` for [`DEFAULT_SELF_HOSTED_HELPER_ARG`] and, if matched,
+/// execute [`run_helper_process`] and return `true`.
+///
+/// ```no_run
+/// if vst3_host::maybe_run_helper_from_args() {
+///     return;
+/// }
+/// // Normal application startup...
+/// ```
+pub fn maybe_run_helper_from_args() -> bool {
+    maybe_run_helper_with_args(&[DEFAULT_SELF_HOSTED_HELPER_ARG])
+}
+
+/// Run the isolated VST3 helper protocol loop in the current process until
+/// [`HostCommand::Shutdown`], `stdin` EOF, or a failed startup handshake.
+///
+/// Both the standalone `vst3-host-helper` sidecar binary and packaged hosts using
+/// self-hosted re-exec mode delegate to this entry point so both paths share one identical
+/// protocol implementation.
+pub fn run_helper_process() {
+    helper_runtime::run();
+}
+
+/// Reusable helper process runtime shared by `vst3-host-helper` and self-hosted binaries.
+mod helper_runtime {
+    use super::{
+        HostCommand, HostResponse, ProtocolChannel, PROCESS_ISOLATION_CAPABILITIES,
+        PROCESS_ISOLATION_PROTOCOL_VERSION,
+    };
+    use crate::{audio::AudioBuffers, Plugin, Vst3Host};
+    use std::io::{self, BufRead, Write};
+    use std::sync::{Arc, Mutex};
+
+    /// Loaded plugin shared between the command worker and (on macOS) the UI main thread.
+    type SharedPlugin = Arc<Mutex<Option<Plugin>>>;
+
+    pub(super) fn run() {
+        // Before anything else — certainly before a plugin binary is loaded and can run its own
+        // code — take the protocol channel away from stdout. A hosted plugin shares this
+        // process's descriptors and third-party plugins do print; on the shared stdout a single
+        // `printf` line would be read by the host as a response and desynchronise every later
+        // command from its reply.
+        let protocol = ProtocolChannel::claim();
+
+        eprintln!("VST3 Host Helper Process Started");
+
+        let plugin: SharedPlugin = Arc::new(Mutex::new(None));
+
+        #[cfg(target_os = "macos")]
+        {
+            macos::run(plugin, protocol);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            // No UI run loop needed: process commands on this (main) thread directly.
+            let mut protocol = protocol;
+            let stdin = io::stdin();
+            let mut sample_rate = 44100.0;
+            let mut negotiated = false;
+            for line in stdin.lock().lines() {
+                let command = match parse_line(line, negotiated, &mut protocol) {
+                    ParseLineOutcome::Command(cmd) => cmd,
+                    ParseLineOutcome::Skip => continue,
+                    ParseLineOutcome::Exit => break,
+                };
+                let command = match gate_command(command, &mut negotiated, &mut protocol) {
+                    GateAction::Proceed(cmd) => cmd,
+                    GateAction::Handled => continue,
+                    GateAction::Exit => break,
+                };
+                if matches!(command, HostCommand::Shutdown) {
+                    eprintln!("Shutting down helper process");
+                    break;
+                }
+                let response = handle(command, &plugin, &mut sample_rate);
+                respond(&mut protocol, &response);
+            }
+        }
+    }
+
+    enum ParseLineOutcome {
+        Command(HostCommand),
+        Skip,
+        Exit,
+    }
+
+    enum GateAction {
+        Proceed(HostCommand),
+        Handled,
+        Exit,
+    }
+
+    fn validate_hello(
+        protocol_version: u32,
+        required_capabilities: u32,
+    ) -> Result<HostResponse, String> {
+        if protocol_version != PROCESS_ISOLATION_PROTOCOL_VERSION {
+            return Err(format!(
+                "VST3 helper protocol mismatch: host requested version {protocol_version}, helper speaks version {PROCESS_ISOLATION_PROTOCOL_VERSION}"
+            ));
+        }
+        let missing = required_capabilities & !PROCESS_ISOLATION_CAPABILITIES;
+        if missing != 0 {
+            return Err(format!(
+                "VST3 helper protocol mismatch: host requires unsupported capabilities {missing:#x}"
+            ));
+        }
+        Ok(HostResponse::Hello {
+            protocol_version: PROCESS_ISOLATION_PROTOCOL_VERSION,
+            capabilities: PROCESS_ISOLATION_CAPABILITIES,
+        })
+    }
+
+    /// Enforce the mandatory startup handshake before any plugin command executes.
+    fn gate_command(
+        command: HostCommand,
+        negotiated: &mut bool,
+        protocol: &mut ProtocolChannel,
+    ) -> GateAction {
+        match command {
+            HostCommand::Hello {
+                protocol_version,
+                required_capabilities,
+            } => match validate_hello(protocol_version, required_capabilities) {
+                Ok(response) => {
+                    *negotiated = true;
+                    respond(protocol, &response);
+                    GateAction::Handled
+                }
+                Err(message) => {
+                    respond(protocol, &HostResponse::Error { message });
+                    GateAction::Exit
+                }
+            },
+            HostCommand::Shutdown if !*negotiated => GateAction::Exit,
+            _ if !*negotiated => {
+                respond(
+                    protocol,
+                    &HostResponse::Error {
+                        message: format!(
+                            "VST3 helper protocol mismatch: missing version {PROCESS_ISOLATION_PROTOCOL_VERSION} handshake from legacy or incompatible host"
+                        ),
+                    },
+                );
+                GateAction::Exit
+            }
+            other => GateAction::Proceed(other),
+        }
+    }
+
+    fn extract_unknown_command_name(trimmed: &str, err: &serde_json::Error) -> Option<String> {
+        if !err.to_string().contains("unknown variant") {
+            return None;
+        }
+        match serde_json::from_str::<serde_json::Value>(trimmed).ok()? {
+            serde_json::Value::String(name) => Some(name),
+            serde_json::Value::Object(map) if map.len() == 1 => map.keys().next().cloned(),
+            _ => None,
+        }
+    }
+
+    /// Parse one stdin line into a command, reporting unsupported commands and invalid lines.
+    fn parse_line(
+        line: io::Result<String>,
+        negotiated: bool,
+        protocol: &mut ProtocolChannel,
+    ) -> ParseLineOutcome {
+        let line = match line {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("Failed to read line: {e}");
+                return ParseLineOutcome::Skip;
+            }
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return ParseLineOutcome::Skip;
+        }
+        match serde_json::from_str::<HostCommand>(trimmed) {
+            Ok(cmd) => ParseLineOutcome::Command(cmd),
+            Err(e) => {
+                if !negotiated {
+                    respond(
+                        protocol,
+                        &HostResponse::Error {
+                            message: format!(
+                                "VST3 helper protocol mismatch: invalid command before version {PROCESS_ISOLATION_PROTOCOL_VERSION} handshake: {e}"
+                            ),
+                        },
+                    );
+                    return ParseLineOutcome::Exit;
+                }
+                if let Some(command) = extract_unknown_command_name(trimmed, &e) {
+                    respond(
+                        protocol,
+                        &HostResponse::UnsupportedCommand {
+                            command,
+                            message: format!("Unsupported helper command: {e}"),
+                        },
+                    );
+                } else {
+                    respond(
+                        protocol,
+                        &HostResponse::Error {
+                            message: format!("Invalid command: {e}"),
+                        },
+                    );
+                }
+                ParseLineOutcome::Skip
+            }
+        }
+    }
+
+    fn respond(protocol: &mut ProtocolChannel, response: &HostResponse) {
+        if let Ok(json) = serde_json::to_string(response) {
+            let _ = writeln!(protocol, "{json}");
+            let _ = protocol.flush();
+        }
+    }
+
+    fn err<E: std::fmt::Display>(prefix: &str, e: E) -> HostResponse {
+        HostResponse::Error {
+            message: format!("{prefix}: {e}"),
+        }
+    }
+
+    fn midi_err(prefix: &str, e: crate::Error) -> HostResponse {
+        match e {
+            crate::Error::MidiQueueFull => HostResponse::MidiQueueFull,
+            other => err(prefix, other),
+        }
+    }
+
+    /// A controller/lifecycle request to execute on the UI thread.
+    #[cfg(target_os = "macos")]
+    struct MainRequest {
+        command: HostCommand,
+        reply: std::sync::mpsc::Sender<HostResponse>,
+    }
+
+    /// Handle non-GUI commands against the shared plugin. The macOS main loop handles GUI commands.
+    fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) -> HostResponse {
+        // Convenience: run a closure against the loaded plugin or report "no plugin".
+        fn with<F: FnOnce(&mut Plugin) -> HostResponse>(p: &SharedPlugin, f: F) -> HostResponse {
+            let mut guard = match p.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return HostResponse::Error {
+                        message: "plugin lock poisoned".to_string(),
+                    }
+                }
+            };
+            match guard.as_mut() {
+                Some(pl) => f(pl),
+                None => HostResponse::Error {
+                    message: "No plugin loaded".to_string(),
+                },
+            }
+        }
+
+        match command {
+            HostCommand::Hello {
+                protocol_version,
+                required_capabilities,
+            } => match validate_hello(protocol_version, required_capabilities) {
+                Ok(response) => response,
+                Err(message) => HostResponse::Error { message },
+            },
+            HostCommand::MidiControllerAssignments { direction } => {
+                with(plugin, |p| match p.midi_controller_assignments(direction) {
+                    Ok(assignments) => HostResponse::MidiControllerAssignments { assignments },
+                    Err(e) => err("MidiControllerAssignments", e),
+                })
+            }
+            HostCommand::SendMidiControllerAt {
+                bus,
+                channel,
+                controller,
+                value,
+                sample_offset,
+            } => with(plugin, |p| {
+                match p.send_midi_controller_at(bus, channel, controller, value, sample_offset) {
+                    Ok(()) => HostResponse::Success {
+                        message: "send_midi_controller_at".into(),
+                    },
+                    Err(e) => err("SendMidiControllerAt", e),
+                }
+            }),
+            HostCommand::NotifyLiveMidiController {
+                bus,
+                channel,
+                controller,
+            } => with(plugin, |p| {
+                match p.notify_live_midi_controller(bus, channel, controller) {
+                    Ok(accepted) => HostResponse::NotifyLiveMidiController { accepted },
+                    Err(e) => err("NotifyLiveMidiController", e),
+                }
+            }),
+            HostCommand::SendLiveMidiEvent { event } => {
+                with(plugin, |p| match p.send_live_midi_event(event) {
+                    Ok(()) => HostResponse::Success {
+                        message: "send_live_midi_event".into(),
+                    },
+                    Err(e) => err("SendLiveMidiEvent", e),
+                })
+            }
+            HostCommand::Keyswitches { bus, channel } => {
+                with(plugin, |p| match p.keyswitches(bus, channel) {
+                    Ok(keyswitches) => HostResponse::Keyswitches { keyswitches },
+                    Err(e) => err("Keyswitches", e),
+                })
+            }
+            HostCommand::SetTransportPosition { position } => {
+                with(plugin, |p| match p.set_transport_position(position) {
+                    Ok(()) => HostResponse::Success {
+                        message: "transport positioned".into(),
+                    },
+                    Err(e) => err("SetTransportPosition", e),
+                })
+            }
+            HostCommand::TransportPosition => with(plugin, |p| match p.transport_position() {
+                Ok(position) => HostResponse::TransportPosition { position },
+                Err(e) => err("TransportPosition", e),
+            }),
+            HostCommand::SetTransportState { state } => {
+                with(plugin, |p| match p.set_transport_state(state) {
+                    Ok(()) => HostResponse::Success {
+                        message: "transport state set".into(),
+                    },
+                    Err(e) => err("SetTransportState", e),
+                })
+            }
+            HostCommand::TransportState => with(plugin, |p| match p.transport_state() {
+                Ok(state) => HostResponse::TransportState { state },
+                Err(e) => err("TransportState", e),
+            }),
+            HostCommand::ContinuousTimeSamples => {
+                with(plugin, |p| match p.continuous_time_samples() {
+                    Ok(samples) => HostResponse::ContinuousTimeSamples { samples },
+                    Err(e) => err("ContinuousTimeSamples", e),
+                })
+            }
+            HostCommand::SetRecording { recording } => {
+                with(plugin, |p| match p.set_recording(recording) {
+                    Ok(()) => HostResponse::Success {
+                        message: "recording state set".into(),
+                    },
+                    Err(e) => err("SetRecording", e),
+                })
+            }
+            HostCommand::SetCycle { active, cycle } => {
+                with(plugin, |p| match p.set_cycle(active, cycle) {
+                    Ok(()) => HostResponse::Success {
+                        message: "cycle state set".into(),
+                    },
+                    Err(e) => err("SetCycle", e),
+                })
+            }
+            HostCommand::SetBarPosition { bar_position_music } => {
+                with(plugin, |p| match p.set_bar_position(bar_position_music) {
+                    Ok(()) => HostResponse::Success {
+                        message: "bar position set".into(),
+                    },
+                    Err(e) => err("SetBarPosition", e),
+                })
+            }
+            HostCommand::LoadPlugin {
+                path,
+                sample_rate: sr,
+                block_size,
+                tempo,
+                time_sig_numerator,
+                time_sig_denominator,
+                class_id,
+            } => {
+                *sample_rate = sr;
+                let mut host = match Vst3Host::builder()
+                    .sample_rate(sr)
+                    .block_size(block_size as usize)
+                    .tempo(tempo)
+                    .time_signature(time_sig_numerator, time_sig_denominator)
+                    .build()
+                {
+                    Ok(h) => h,
+                    Err(e) => return err("Failed to build host", e),
+                };
+                let loaded = match class_id {
+                    Some(class_id) => host.load_plugin_class(&path, &class_id),
+                    None => host.load_plugin(&path),
+                };
+                match loaded {
+                    Ok(p) => {
+                        let info = p.info().clone();
+                        let compatibility = p.class_compatibility().to_vec();
+                        let output_channels = p.output_channel_count() as i32;
+                        let mut guard = match plugin.lock() {
+                            Ok(g) => g,
+                            Err(_) => {
+                                return HostResponse::Error {
+                                    message: "plugin lock poisoned".to_string(),
+                                }
+                            }
+                        };
+                        *guard = Some(p);
+                        HostResponse::PluginInfo {
+                            vendor: info.vendor,
+                            name: info.name,
+                            version: info.version,
+                            category: info.category,
+                            uid: info.uid,
+                            has_gui: info.has_gui,
+                            audio_inputs: info.audio_inputs as i32,
+                            audio_outputs: info.audio_outputs as i32,
+                            output_channels,
+                            has_midi_input: info.has_midi_input,
+                            has_midi_output: info.has_midi_output,
+                            compatibility,
+                        }
+                    }
+                    Err(e) => err("Failed to load plugin", e),
+                }
+            }
+            HostCommand::UnloadPlugin => match plugin.lock() {
+                Ok(mut guard) => {
+                    *guard = None;
+                    HostResponse::Success {
+                        message: "Plugin unloaded".to_string(),
+                    }
+                }
+                Err(_) => HostResponse::Error {
+                    message: "plugin lock poisoned".to_string(),
+                },
+            },
+            HostCommand::StartProcessing => with(plugin, |p| match p.start_processing() {
+                Ok(()) => HostResponse::Success {
+                    message: "processing started".to_string(),
+                },
+                Err(e) => err("StartProcessing", e),
+            }),
+            HostCommand::StopProcessing => with(plugin, |p| match p.stop_processing() {
+                Ok(()) => HostResponse::Success {
+                    message: "processing stopped".to_string(),
+                },
+                Err(e) => err("StopProcessing", e),
+            }),
+            HostCommand::ResetProcessing => with(plugin, |p| match p.reset_processing() {
+                Ok(()) => HostResponse::Success {
+                    message: "processing reset".to_string(),
+                },
+                Err(e) => err("ResetProcessing", e),
+            }),
+            HostCommand::Reconfigure {
+                sample_rate: sr,
+                block_size,
+            } => with(plugin, |p| match p.reconfigure(sr, block_size as usize) {
+                Ok(()) => {
+                    *sample_rate = sr;
+                    HostResponse::Success {
+                        message: "reconfigured".to_string(),
+                    }
+                }
+                Err(e) => err("Reconfigure", e),
+            }),
+            HostCommand::SetProcessMode { mode } => {
+                with(plugin, |p| match p.set_process_mode(mode) {
+                    Ok(()) => HostResponse::Success {
+                        message: "process mode set".to_string(),
+                    },
+                    Err(e) => err("SetProcessMode", e),
+                })
+            }
+            HostCommand::SetParameter { id, value } => {
+                with(plugin, |p| match p.set_parameter(id, value) {
+                    Ok(()) => HostResponse::Success {
+                        message: "parameter set".to_string(),
+                    },
+                    Err(e) => err("SetParameter", e),
+                })
+            }
+            HostCommand::SetParameterAt { id, value, offset } => {
+                with(plugin, |p| match p.set_parameter_at(id, value, offset) {
+                    Ok(()) => HostResponse::Success {
+                        message: "parameter scheduled".to_string(),
+                    },
+                    Err(e) => err("SetParameterAt", e),
+                })
+            }
+            HostCommand::SetTempo { bpm } => with(plugin, |p| match p.set_tempo(bpm) {
+                Ok(()) => HostResponse::Success {
+                    message: "tempo set".to_string(),
+                },
+                Err(e) => err("SetTempo", e),
+            }),
+            HostCommand::SetTimeSignature {
+                numerator,
+                denominator,
+            } => with(plugin, |p| {
+                match p.set_time_signature(numerator, denominator) {
+                    Ok(()) => HostResponse::Success {
+                        message: "time signature set".to_string(),
+                    },
+                    Err(e) => err("SetTimeSignature", e),
+                }
+            }),
+            HostCommand::SetPlaying { playing } => with(plugin, |p| match p.set_playing(playing) {
+                Ok(()) => HostResponse::Success {
+                    message: "playing state set".to_string(),
+                },
+                Err(e) => err("SetPlaying", e),
+            }),
+            HostCommand::GetParameter { id } => with(plugin, |p| match p.get_parameter(id) {
+                Ok(value) => HostResponse::ParameterValue { value },
+                Err(e) => err("GetParameter", e),
+            }),
+            HostCommand::GetAllParameters => with(plugin, |p| match p.get_parameters() {
+                Ok(params) => HostResponse::Parameters { params },
+                Err(e) => err("GetAllParameters", e),
+            }),
+            HostCommand::FormatParameter { id, normalized } => {
+                with(plugin, |p| match p.format_parameter(id, normalized) {
+                    Ok(value) => HostResponse::ParameterString { value },
+                    Err(e) => err("FormatParameter", e),
+                })
+            }
+            HostCommand::SendMidi { event } => with(plugin, |p| match p.send_midi_event(event) {
+                Ok(()) => HostResponse::Success {
+                    message: "midi sent".to_string(),
+                },
+                Err(e) => midi_err("SendMidi", e),
+            }),
+            HostCommand::SendMidiAt {
+                event,
+                sample_offset,
+            } => with(plugin, |p| {
+                match p.send_midi_event_at(event, sample_offset) {
+                    Ok(()) => HostResponse::Success {
+                        message: "midi sent".to_string(),
+                    },
+                    Err(e) => midi_err("SendMidiAt", e),
+                }
+            }),
+            HostCommand::SendMidiNoteTunedAt {
+                channel,
+                note,
+                velocity,
+                tuning_cents,
+                sample_offset,
+            } => with(plugin, |p| {
+                let Some(ch) = crate::MidiChannel::from_index(channel) else {
+                    return HostResponse::Error {
+                        message: format!("SendMidiNoteTunedAt: invalid channel index {channel}"),
+                    };
+                };
+                match p.send_midi_note_tuned_at(note, velocity, ch, tuning_cents, sample_offset) {
+                    Ok(()) => HostResponse::Success {
+                        message: "tuned midi note sent".to_string(),
+                    },
+                    Err(e) => midi_err("SendMidiNoteTunedAt", e),
+                }
+            }),
+            HostCommand::SendPluginEvent { event } => {
+                with(plugin, |p| match p.send_plugin_event(event) {
+                    Ok(()) => HostResponse::Success {
+                        message: "plugin event sent".to_string(),
+                    },
+                    Err(e) => midi_err("SendPluginEvent", e),
+                })
+            }
+            HostCommand::MidiPanic => with(plugin, |p| match p.midi_panic() {
+                Ok(()) => HostResponse::Success {
+                    message: "MIDI panic queued".to_string(),
+                },
+                Err(e) => midi_err("MidiPanic", e),
+            }),
+            HostCommand::SetBusActive {
+                media_type,
+                direction,
+                bus_index,
+                active,
+            } => with(plugin, |p| {
+                match p.set_bus_active(media_type, direction, bus_index, active) {
+                    Ok(()) => HostResponse::Success {
+                        message: "bus activation set".to_string(),
+                    },
+                    Err(e) => err("SetBusActive", e),
+                }
+            }),
+            HostCommand::BusArrangements => with(plugin, |p| match p.bus_arrangements() {
+                Ok(arrangements) => HostResponse::BusArrangements { arrangements },
+                Err(e) => err("BusArrangements", e),
+            }),
+            HostCommand::SetBusArrangements { inputs, outputs } => with(plugin, |p| {
+                match p.set_bus_arrangements(&inputs, &outputs) {
+                    Ok(()) => HostResponse::Success {
+                        message: "bus arrangements set".to_string(),
+                    },
+                    Err(e) => err("SetBusArrangements", e),
+                }
+            }),
+            HostCommand::GetUnits => with(plugin, |p| match p.get_units() {
+                Ok(units) => HostResponse::Units { units },
+                Err(e) => err("GetUnits", e),
+            }),
+            HostCommand::GetSelectedUnit => with(plugin, |p| match p.selected_unit() {
+                Ok(unit_id) => HostResponse::SelectedUnit { unit_id },
+                Err(e) => err("GetSelectedUnit", e),
+            }),
+            HostCommand::SelectUnit { unit_id } => with(plugin, |p| match p.select_unit(unit_id) {
+                Ok(()) => HostResponse::Success {
+                    message: "unit selected".to_string(),
+                },
+                Err(e) => err("SelectUnit", e),
+            }),
+            HostCommand::ProgramPitchNames {
+                program_list_id,
+                program_index,
+            } => with(plugin, |p| {
+                match p.program_pitch_names(program_list_id, program_index) {
+                    Ok(names) => HostResponse::ProgramPitchNames { names },
+                    Err(e) => err("ProgramPitchNames", e),
+                }
+            }),
+            HostCommand::GetProgramData {
+                program_list_id,
+                program_index,
+            } => with(plugin, |p| {
+                match p.get_program_data(program_list_id, program_index) {
+                    Ok(data) => HostResponse::OpaqueData {
+                        supported: data.is_some(),
+                        data: data.unwrap_or_default(),
+                    },
+                    Err(e) => err("GetProgramData", e),
+                }
+            }),
+            HostCommand::SetProgramData {
+                program_list_id,
+                program_index,
+                data,
+            } => with(plugin, |p| {
+                match p.set_program_data(program_list_id, program_index, &data) {
+                    Ok(()) => HostResponse::Success {
+                        message: "program data restored".to_string(),
+                    },
+                    Err(e) => err("SetProgramData", e),
+                }
+            }),
+            HostCommand::GetUnitData { unit_id } => {
+                with(plugin, |p| match p.get_unit_data(unit_id) {
+                    Ok(data) => HostResponse::OpaqueData {
+                        supported: data.is_some(),
+                        data: data.unwrap_or_default(),
+                    },
+                    Err(e) => err("GetUnitData", e),
+                })
+            }
+            HostCommand::SetUnitData { unit_id, data } => {
+                with(plugin, |p| match p.set_unit_data(unit_id, &data) {
+                    Ok(()) => HostResponse::Success {
+                        message: "unit data restored".to_string(),
+                    },
+                    Err(e) => err("SetUnitData", e),
+                })
+            }
+            HostCommand::BeginHostEdit { parameter_id } => {
+                with(plugin, |p| match p.begin_host_edit(parameter_id) {
+                    Ok(()) => HostResponse::Success {
+                        message: "host edit begun".to_string(),
+                    },
+                    Err(e) => err("BeginHostEdit", e),
+                })
+            }
+            HostCommand::EndHostEdit { parameter_id } => {
+                with(plugin, |p| match p.end_host_edit(parameter_id) {
+                    Ok(()) => HostResponse::Success {
+                        message: "host edit ended".to_string(),
+                    },
+                    Err(e) => err("EndHostEdit", e),
+                })
+            }
+            HostCommand::SendMidiLearn {
+                bus,
+                channel,
+                controller,
+            } => with(plugin, |p| {
+                match p.send_midi_learn(bus, channel, controller) {
+                    Ok(()) => HostResponse::Success {
+                        message: "MIDI learn notified".to_string(),
+                    },
+                    Err(e) => err("SendMidiLearn", e),
+                }
+            }),
+            HostCommand::SetAutomationState { state } => {
+                with(plugin, |p| match p.set_automation_state(state) {
+                    Ok(()) => HostResponse::Success {
+                        message: "automation state set".to_string(),
+                    },
+                    Err(e) => err("SetAutomationState", e),
+                })
+            }
+            HostCommand::RemapParameterId {
+                old_plugin_uid,
+                old_param_id,
+            } => with(plugin, |p| {
+                match p.remap_parameter_id(&old_plugin_uid, old_param_id) {
+                    Ok(id) => HostResponse::RemappedParameter { id },
+                    Err(e) => err("RemapParameterId", e),
+                }
+            }),
+            HostCommand::LatencySamples => with(plugin, |p| HostResponse::LatencySamples {
+                samples: p.latency_samples(),
+            }),
+            HostCommand::TailSamples => with(plugin, |p| HostResponse::TailSamples {
+                samples: p.tail_samples(),
+            }),
+            HostCommand::MidiCcToParameter { bus, channel, cc } => {
+                with(plugin, |p| HostResponse::MidiParameterMapping {
+                    id: p.midi_cc_to_parameter(bus, channel, cc),
+                })
+            }
+            HostCommand::Process { inputs, frames } => {
+                let sr = *sample_rate;
+                with(plugin, |p| {
+                    let out_channels = p.output_channel_count().max(1);
+                    let mut buffers = AudioBuffers {
+                        inputs,
+                        outputs: vec![vec![0.0; frames as usize]; out_channels],
+                        sample_rate: sr,
+                        block_size: frames as usize,
+                    };
+                    match p.process_audio(&mut buffers) {
+                        Ok(()) => HostResponse::AudioOutput {
+                            outputs: buffers.outputs,
+                            output_events: p.take_output_events(),
+                        },
+                        Err(e) => err("Process", e),
+                    }
+                })
+            }
+            HostCommand::ProcessBuses {
+                inputs,
+                outputs,
+                frames,
+            } => {
+                if inputs.len() > 256
+                    || outputs.len() > 256
+                    || frames as usize > (1 << 20)
+                    || outputs.iter().any(|bus| bus.channel_count > 256)
+                {
+                    return HostResponse::Error {
+                        message: "ProcessBuses: bus shape exceeds wire limits".to_string(),
+                    };
+                }
+                let sr = *sample_rate;
+                with(plugin, |p| {
+                    let mut buffers = crate::BusAudioBuffers {
+                        inputs,
+                        outputs: outputs
+                            .iter()
+                            .map(|config| {
+                                crate::AudioBusBuffer::new(
+                                    config.channel_count,
+                                    frames as usize,
+                                    config.active,
+                                )
+                            })
+                            .collect(),
+                        sample_rate: sr,
+                        block_size: frames as usize,
+                    };
+                    match p.process_bus_audio(&mut buffers) {
+                        Ok(()) => HostResponse::BusAudioOutput {
+                            outputs: buffers.outputs,
+                            output_events: p.take_output_events(),
+                        },
+                        Err(e) => err("ProcessBuses", e),
+                    }
+                })
+            }
+            HostCommand::AudioBusLayout => with(plugin, |p| match p.audio_bus_layout() {
+                Ok(layout) => HostResponse::AudioBusLayout { layout },
+                Err(e) => err("AudioBusLayout", e),
+            }),
+            HostCommand::SaveState => with(plugin, |p| match p.save_state() {
+                Ok(data) => HostResponse::State { data },
+                Err(e) => err("SaveState", e),
+            }),
+            HostCommand::LoadState { data, context } => with(plugin, |p| {
+                match p.load_state_with_context(&data, &context) {
+                    Ok(()) => HostResponse::Success {
+                        message: "state restored".to_string(),
+                    },
+                    Err(e) => err("LoadState", e),
+                }
+            }),
+            HostCommand::NoteOn {
+                channel,
+                note,
+                velocity,
+                sample_offset,
+                tuning_cents,
+            } => with(plugin, |p| {
+                let Some(ch) = crate::MidiChannel::from_index(channel) else {
+                    return HostResponse::Error {
+                        message: format!("NoteOn: invalid channel index {channel}"),
+                    };
+                };
+                match p.note_on_tuned_at(ch, note, velocity, tuning_cents, sample_offset) {
+                    Ok(id) => HostResponse::NoteStarted { note_id: id.raw() },
+                    Err(e) => midi_err("NoteOn", e),
+                }
+            }),
+            HostCommand::NoteOff {
+                note_id,
+                sample_offset,
+            } => with(plugin, |p| {
+                match p.note_off_at(crate::NoteId::from_raw(note_id), sample_offset) {
+                    Ok(()) => HostResponse::Success {
+                        message: "note off".to_string(),
+                    },
+                    Err(e) => midi_err("NoteOff", e),
+                }
+            }),
+            HostCommand::SendNoteExpression {
+                note_id,
+                kind,
+                value,
+                sample_offset,
+            } => with(plugin, |p| {
+                match p.send_note_expression_at(
+                    crate::NoteId::from_raw(note_id),
+                    kind,
+                    value,
+                    sample_offset,
+                ) {
+                    Ok(()) => HostResponse::Success {
+                        message: "note expression sent".to_string(),
+                    },
+                    Err(e) => midi_err("SendNoteExpression", e),
+                }
+            }),
+            HostCommand::NoteExpressions { bus: _, channel: _ } => {
+                with(plugin, |p| match p.note_expressions() {
+                    Ok(expressions) => HostResponse::NoteExpressions { expressions },
+                    Err(e) => err("NoteExpressions", e),
+                })
+            }
+            HostCommand::SelectProgram {
+                unit_id,
+                program_index,
+            } => with(plugin, |p| match p.select_program(unit_id, program_index) {
+                Ok(()) => HostResponse::Success {
+                    message: "program selected".to_string(),
+                },
+                Err(e) => err("SelectProgram", e),
+            }),
+            HostCommand::TakeParameterEdits => with(plugin, |p| HostResponse::ParameterEdits {
+                edits: p.take_parameter_edits(),
+            }),
+            HostCommand::TakeParameterChanges => with(plugin, |p| HostResponse::ParameterChanges {
+                changes: p.get_parameter_changes(),
+            }),
+            HostCommand::TakeHostNotifications => {
+                with(plugin, |p| HostResponse::HostNotifications {
+                    notifications: p.take_host_notifications(),
+                })
+            }
+            HostCommand::TakeDataExchangeBlocks => {
+                with(plugin, |p| HostResponse::DataExchangeBlocks {
+                    blocks: p.take_data_exchange_blocks(),
+                })
+            }
+            HostCommand::ExecuteContextMenuItem { menu_id, item_id } => with(plugin, |p| {
+                match p.execute_context_menu_item(menu_id, item_id) {
+                    Ok(()) => HostResponse::Success {
+                        message: "context-menu item executed".to_string(),
+                    },
+                    Err(error) => err("ExecuteContextMenuItem", error),
+                }
+            }),
+            HostCommand::DismissContextMenu { menu_id } => {
+                with(plugin, |p| match p.dismiss_context_menu(menu_id) {
+                    Ok(()) => HostResponse::Success {
+                        message: "context menu dismissed".to_string(),
+                    },
+                    Err(error) => err("DismissContextMenu", error),
+                })
+            }
+            HostCommand::TakeRestartFlags => with(plugin, |p| HostResponse::RestartFlags {
+                bits: p.take_restart_flags().bits(),
+            }),
+            HostCommand::ServiceHostRequests => with(plugin, |p| match p.service_host_requests() {
+                Ok(flags) => HostResponse::RestartFlags { bits: flags.bits() },
+                Err(error) => err("ServiceHostRequests", error),
+            }),
+            HostCommand::CreateGui => HostResponse::UnsupportedCommand {
+                command: "CreateGui".to_string(),
+                message: "GUI commands require the macOS main-thread dispatcher".to_string(),
+            },
+            HostCommand::CloseGui => HostResponse::UnsupportedCommand {
+                command: "CloseGui".to_string(),
+                message: "GUI commands require the macOS main-thread dispatcher".to_string(),
+            },
+            HostCommand::Shutdown => HostResponse::Success {
+                message: "shutting down".to_string(),
+            },
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    mod macos {
+        use super::*;
+        use objc2::rc::Retained;
+        use objc2::{MainThreadMarker, MainThreadOnly};
+        use objc2_app_kit::{
+            NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEventMask, NSView,
+            NSWindow, NSWindowStyleMask,
+        };
+        use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
+        use std::sync::mpsc;
+
+        /// Entry point on macOS: spawn the stdin/command worker, then run the UI event pump on
+        /// this (main) thread. The already-claimed protocol channel moves to the worker, which
+        /// is the only thread that writes responses.
+        pub fn run(plugin: SharedPlugin, mut protocol: ProtocolChannel) {
+            let (control_tx, control_rx) = mpsc::sync_channel::<MainRequest>(1);
+            let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+
+            let worker = {
+                let plugin = plugin.clone();
+                std::thread::spawn(move || {
+                    let stdin = io::stdin();
+                    let mut sample_rate = 44100.0;
+                    let mut negotiated = false;
+                    for line in stdin.lock().lines() {
+                        let command = match parse_line(line, negotiated, &mut protocol) {
+                            ParseLineOutcome::Command(cmd) => cmd,
+                            ParseLineOutcome::Skip => continue,
+                            ParseLineOutcome::Exit => {
+                                let _ = shutdown_tx.send(());
+                                break;
+                            }
+                        };
+                        let command = match gate_command(command, &mut negotiated, &mut protocol) {
+                            GateAction::Proceed(cmd) => cmd,
+                            GateAction::Handled => continue,
+                            GateAction::Exit => {
+                                let _ = shutdown_tx.send(());
+                                break;
+                            }
+                        };
+                        if matches!(command, HostCommand::Shutdown) {
+                            eprintln!("Shutting down helper process");
+                            let _ = shutdown_tx.send(());
+                            break;
+                        }
+                        let requested_sample_rate = match &command {
+                            HostCommand::LoadPlugin { sample_rate, .. }
+                            | HostCommand::Reconfigure { sample_rate, .. } => Some(*sample_rate),
+                            _ => None,
+                        };
+                        let response = if matches!(
+                            command,
+                            HostCommand::Process { .. } | HostCommand::ProcessBuses { .. }
+                        ) {
+                            handle(command, &plugin, &mut sample_rate)
+                        } else {
+                            let (reply, response) = mpsc::channel();
+                            if control_tx.send(MainRequest { command, reply }).is_err() {
+                                break;
+                            }
+                            match response.recv() {
+                                Ok(response) => response,
+                                Err(_) => break,
+                            }
+                        };
+                        if !matches!(response, HostResponse::Error { .. }) {
+                            if let Some(sr) = requested_sample_rate {
+                                sample_rate = sr;
+                            }
+                        }
+                        respond(&mut protocol, &response);
+                    }
+                    let _ = shutdown_tx.send(());
+                })
+            };
+
+            run_event_loop(&plugin, &control_rx, &shutdown_rx);
+            let _ = worker.join();
+        }
+
+        fn run_event_loop(
+            plugin: &SharedPlugin,
+            control_rx: &mpsc::Receiver<MainRequest>,
+            shutdown_rx: &mpsc::Receiver<()>,
+        ) {
+            let mtm = MainThreadMarker::new().expect("helper UI loop must run on the main thread");
+            let app = NSApplication::sharedApplication(mtm);
+            app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+            app.finishLaunching();
+
+            let mut window: Option<Retained<NSWindow>> = None;
+            let mut sample_rate = 44100.0;
+
+            loop {
+                if shutdown_rx.try_recv().is_ok() {
+                    break;
+                }
+
+                for _ in 0..32 {
+                    let Ok(req) = control_rx.try_recv() else {
+                        break;
+                    };
+                    let response = match req.command {
+                        HostCommand::CreateGui => match open_editor_window(plugin, mtm, &app) {
+                            Ok((w, width, height)) => {
+                                window = Some(w);
+                                HostResponse::GuiCreated { width, height }
+                            }
+                            Err(e) => HostResponse::Error { message: e },
+                        },
+                        HostCommand::CloseGui => {
+                            close_editor_window(plugin, window.take());
+                            HostResponse::Success {
+                                message: "editor closed".into(),
+                            }
+                        }
+                        command => {
+                            if matches!(command, HostCommand::LoadPlugin { .. }) {
+                                close_editor_window(plugin, window.take());
+                            }
+                            handle(command, plugin, &mut sample_rate)
+                        }
+                    };
+                    let _ = req.reply.send(response);
+                }
+
+                let until = NSDate::dateWithTimeIntervalSinceNow(0.02);
+                // SAFETY: called on the main thread (guaranteed by `MainThreadMarker`) against
+                // the initialized shared `NSApplication`.
+                while let Some(event) = unsafe {
+                    app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                        NSEventMask::Any,
+                        Some(&until),
+                        NSDefaultRunLoopMode,
+                        true,
+                    )
+                } {
+                    app.sendEvent(&event);
+                }
+            }
+
+            close_editor_window(plugin, window.take());
+        }
+
+        fn open_editor_window(
+            plugin: &SharedPlugin,
+            mtm: MainThreadMarker,
+            app: &NSApplication,
+        ) -> std::result::Result<(Retained<NSWindow>, i32, i32), String> {
+            let mut guard = plugin
+                .lock()
+                .map_err(|_| "plugin lock poisoned".to_string())?;
+            let p = guard
+                .as_mut()
+                .ok_or_else(|| "No plugin loaded".to_string())?;
+            if !p.has_editor() {
+                return Err("Plugin does not have a GUI editor".to_string());
+            }
+
+            let (width, height) = p.get_editor_size().unwrap_or((800, 600));
+            let title = format!("{} - VST3", p.info().name);
+
+            let frame = NSRect::new(
+                NSPoint::new(120.0, 120.0),
+                NSSize::new(width as f64, height as f64),
+            );
+            let style = NSWindowStyleMask::Titled
+                | NSWindowStyleMask::Closable
+                | NSWindowStyleMask::Miniaturizable;
+            // SAFETY: standard AppKit window/view construction on the main thread.
+            let window = unsafe {
+                NSWindow::initWithContentRect_styleMask_backing_defer(
+                    NSWindow::alloc(mtm),
+                    frame,
+                    style,
+                    NSBackingStoreType::Buffered,
+                    false,
+                )
+            };
+            // SAFETY: standard AppKit setter on the main thread.
+            unsafe { window.setReleasedWhenClosed(false) };
+            window.setTitle(&NSString::from_str(&title));
+
+            let container = NSView::initWithFrame(
+                NSView::alloc(mtm),
+                NSRect::new(NSPoint::new(0.0, 0.0), frame.size),
+            );
+            if let Some(content) = window.contentView() {
+                content.addSubview(&container);
+            }
+
+            // SAFETY: `container` is a live NSView held by the window this function returns,
+            // which the helper keeps alive until it closes the editor.
+            let handle = unsafe {
+                crate::WindowHandle::from_nsview(
+                    Retained::as_ptr(&container) as *mut std::ffi::c_void
+                )
+            };
+            p.open_editor(handle).map_err(|e| e.to_string())?;
+
+            window.setContentSize(frame.size);
+            window.center();
+            window.makeKeyAndOrderFront(None);
+            app.activate();
+
+            Ok((window, width, height))
+        }
+
+        fn close_editor_window(plugin: &SharedPlugin, window: Option<Retained<NSWindow>>) {
+            if let Ok(mut guard) = plugin.lock() {
+                if let Some(p) = guard.as_mut() {
+                    let _ = p.close_editor();
+                }
+            }
+            if let Some(w) = window {
+                w.close();
+            }
+        }
+    }
+}
+
+/// Crash protection utilities for in-process plugins
+pub mod crash_protection {
+    use std::panic::catch_unwind;
+    use std::panic::UnwindSafe;
+    use std::time::Duration;
+
+    /// Status of a plugin after a protected call
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum PluginStatus {
+        /// Plugin executed successfully
+        Ok,
+        /// Plugin crashed with panic
+        Crashed(String),
+        /// Plugin took too long to execute
+        Timeout(Duration),
+    }
+
+    /// Execute a function with panic protection
+    pub fn protected_call<F, R>(f: F) -> Result<R, String>
+    where
+        F: FnOnce() -> R + UnwindSafe,
+    {
+        catch_unwind(f).map_err(|e| {
+            if let Some(s) = e.downcast_ref::<&str>() {
+                format!("Plugin panicked: {}", s)
+            } else if let Some(s) = e.downcast_ref::<String>() {
+                format!("Plugin panicked: {}", s)
+            } else {
+                "Plugin panicked with unknown error".to_string()
+            }
+        })
+    }
+}
+
+/// Serializes unit-test executable script writers against helper process spawns so no forked
+/// child inherits a writable file descriptor to another test's script (preventing Linux
+/// `ETXTBSY` races under parallel test runs).
+#[cfg(test)]
+pub(crate) mod script_writes {
+    use std::path::Path;
+    use std::sync::{RwLock, RwLockReadGuard};
+
+    static LOCK: RwLock<()> = RwLock::new(());
+
+    /// Held by `PluginHostProcess::spawn` across `Command::spawn`, so no writer holds an open
+    /// writable script descriptor while a child process is being forked.
+    pub(crate) fn before_spawn() -> RwLockReadGuard<'static, ()> {
+        LOCK.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Run `write` with the exclusive write lock held until the closure drops its descriptor.
+    pub(crate) fn exclusive<R>(write: impl FnOnce() -> R) -> R {
+        let _held = LOCK.write().unwrap_or_else(|e| e.into_inner());
+        write()
+    }
+
+    /// Write `body` to `path`, mark it executable, and ensure the file descriptor is closed
+    /// before releasing the write guard.
+    #[cfg(unix)]
+    pub(crate) fn write_executable(path: &Path, body: &str) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        exclusive(|| {
+            let mut file = std::fs::File::create(path).expect("create script");
+            file.write_all(body.as_bytes()).expect("write script");
+            file.set_permissions(std::fs::Permissions::from_mode(0o755))
+                .expect("chmod script");
+            drop(file);
+        });
+    }
 }
 
 #[cfg(test)]
@@ -2695,28 +4773,112 @@ mod wire_tests {
         assert!(!is_slow_command(&HostCommand::GetAllParameters));
     }
 
-    /// A helper that never responds (a hung plugin) must not hang the host: `send_command`
-    /// returns an error within the timeout and kills the child.
+    /// A spawn waits while another thread holds the script write guard, ensuring no forked
+    /// child inherits an open writable script descriptor (preventing Linux `ETXTBSY`).
+    #[cfg(unix)]
+    #[test]
+    fn a_spawn_waits_while_another_script_is_open_for_writing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("vst3_spawnlock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("other-helper");
+        let hello_json = serde_json::to_string(&HostResponse::Hello {
+            protocol_version: PROCESS_ISOLATION_PROTOCOL_VERSION,
+            capabilities: PROCESS_ISOLATION_CAPABILITIES,
+        })
+        .expect("serialize hello");
+        script_writes::write_executable(
+            &other,
+            &format!(
+                "#!/bin/sh\n\
+                 while IFS= read -r line; do\n\
+                 \x20 case \"$line\" in\n\
+                 \x20   *Hello*) printf '%s\\n' '{hello_json}' ;;\n\
+                 \x20   *Shutdown*) exit 0 ;;\n\
+                 \x20   *) printf '%s\\n' '{{\"Success\":{{\"message\":\"ok\"}}}}' ;;\n\
+                 \x20 esac\n\
+                 done\n"
+            ),
+        );
+
+        let (held_tx, held_rx) = mpsc::channel();
+        let (let_go_tx, let_go_rx) = mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            script_writes::exclusive(|| {
+                held_tx.send(()).unwrap();
+                let_go_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            });
+        });
+        held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+
+        let returned = Arc::new(AtomicBool::new(false));
+        let spawner = {
+            let returned = Arc::clone(&returned);
+            let other = other.clone();
+            std::thread::spawn(move || {
+                let proc = PluginHostProcess::with_config(HelperProcessConfig::sidecar(
+                    Some(other),
+                    Duration::from_secs(5),
+                ));
+                returned.store(true, Ordering::SeqCst);
+                proc
+            })
+        };
+
+        std::thread::sleep(Duration::from_millis(300));
+        let early = returned.load(Ordering::SeqCst);
+        let_go_tx.send(()).unwrap();
+        writer.join().unwrap();
+        let mut proc = spawner
+            .join()
+            .unwrap()
+            .expect("spawn after the writer let go");
+        proc.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !early,
+            "a helper was spawned while another script was open for writing"
+        );
+    }
+
+    /// A helper that never responds after handshake (a hung plugin) must not hang the host:
+    /// `send_command` returns an error within the timeout and kills the child.
     #[cfg(unix)]
     #[test]
     fn hung_helper_times_out_and_is_killed_not_blocking() {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, Instant};
 
-        // Fake helper: read nothing, write nothing, just sleep — i.e. hang forever.
         let dir = std::env::temp_dir().join(format!("vst3_hang_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let fake = dir.join("hung-helper");
-        let mut f = std::fs::File::create(&fake).unwrap();
-        // `exec` so the shell is replaced by sleep (no orphaned child holding the stdout
-        // pipe); killing the helper then closes the pipe and ends the reader thread promptly.
-        writeln!(f, "#!/bin/sh\nexec sleep 30").unwrap();
-        drop(f);
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let hello_json = serde_json::to_string(&HostResponse::Hello {
+            protocol_version: PROCESS_ISOLATION_PROTOCOL_VERSION,
+            capabilities: PROCESS_ISOLATION_CAPABILITIES,
+        })
+        .expect("serialize hello");
+        // Answer the startup handshake, then hang forever with `exec sleep 30` (so killing
+        // the helper closes stdout immediately with no orphaned child).
+        script_writes::write_executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\n\
+                 IFS= read -r _hello\n\
+                 printf '%s\\n' '{hello_json}'\n\
+                 exec sleep 30\n"
+            ),
+        );
 
-        let mut proc =
-            PluginHostProcess::spawn(fake.clone(), Duration::from_millis(200)).expect("spawn");
+        let mut proc = PluginHostProcess::with_config(HelperProcessConfig::sidecar(
+            Some(fake.clone()),
+            Duration::from_secs(5),
+        ))
+        .expect("spawn");
+        proc.set_timeout(Duration::from_millis(200));
         let started = Instant::now();
         let res = proc.send_command(HostCommand::Shutdown);
         let elapsed = started.elapsed();
@@ -2748,9 +4910,6 @@ mod wire_tests {
     #[cfg(unix)]
     impl FlakyLoadHelper {
         fn new(name: &str, crashing_loads: u32) -> Self {
-            use std::io::Write;
-            use std::os::unix::fs::PermissionsExt;
-
             let dir = std::env::temp_dir().join(format!(
                 "vst3_flaky_{name}_{}_{:?}",
                 std::process::id(),
@@ -2760,16 +4919,21 @@ mod wire_tests {
             std::fs::create_dir_all(&dir).expect("temp dir");
             let script = dir.join("flaky-helper");
             let attempts = dir.join("attempts");
+            let hello_json = serde_json::to_string(&HostResponse::Hello {
+                protocol_version: PROCESS_ISOLATION_PROTOCOL_VERSION,
+                capabilities: PROCESS_ISOLATION_CAPABILITIES,
+            })
+            .expect("serialize hello");
 
-            let mut f = std::fs::File::create(&script).expect("create script");
             // Every LoadPlugin bumps a shared counter; the first `crashing_loads` of them make
             // the helper exit without answering, which is what a plugin crashing inside its own
             // initialization looks like from the host's side.
-            write!(
-                f,
+            let body = format!(
                 "#!/bin/sh\n\
                  while IFS= read -r line; do\n\
                  \x20 case \"$line\" in\n\
+                 \x20   *Hello*)\n\
+                 \x20     printf '%s\\n' '{hello_json}' ;;\n\
                  \x20   *LoadPlugin*)\n\
                  \x20     n=$(cat '{attempts}' 2>/dev/null || echo 0)\n\
                  \x20     n=$((n+1))\n\
@@ -2779,13 +4943,11 @@ mod wire_tests {
                  \x20   *) exit 3 ;;\n\
                  \x20 esac\n\
                  done\n",
+                hello_json = hello_json,
                 attempts = attempts.display(),
                 crashing_loads = crashing_loads,
-            )
-            .expect("write script");
-            drop(f);
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
+            );
+            script_writes::write_executable(&script, &body);
             Self {
                 dir,
                 script,
@@ -2827,9 +4989,13 @@ mod wire_tests {
     #[test]
     fn a_load_that_kills_the_helper_is_replayed_against_a_fresh_one() {
         let fake = FlakyLoadHelper::new("recovers", 1);
-        let mut proc = PluginHostProcess::spawn(fake.script.clone(), Duration::from_secs(5))
-            .expect("spawn flaky helper");
+        let mut proc = PluginHostProcess::with_config(HelperProcessConfig::sidecar(
+            Some(fake.script.clone()),
+            Duration::from_secs(5),
+        ))
+        .expect("spawn flaky helper");
         let first_pid = proc.helper_pid().expect("helper pid");
+        let first_gen = proc.generation();
 
         let response = proc
             .send_command(FlakyLoadHelper::load_command())
@@ -2841,6 +5007,10 @@ mod wire_tests {
             first_pid,
             "the retry must run against a freshly spawned helper"
         );
+        assert!(
+            proc.generation() > first_gen,
+            "respawning for a retry must allocate a newer helper generation"
+        );
         assert!(proc.is_alive(), "the handle must be usable after the retry");
     }
 
@@ -2850,8 +5020,11 @@ mod wire_tests {
     #[test]
     fn a_load_that_always_crashes_gives_up_after_one_retry() {
         let fake = FlakyLoadHelper::new("always", 99);
-        let mut proc = PluginHostProcess::spawn(fake.script.clone(), Duration::from_secs(5))
-            .expect("spawn flaky helper");
+        let mut proc = PluginHostProcess::with_config(HelperProcessConfig::sidecar(
+            Some(fake.script.clone()),
+            Duration::from_secs(5),
+        ))
+        .expect("spawn flaky helper");
 
         let error = proc
             .send_command(FlakyLoadHelper::load_command())
@@ -2874,8 +5047,11 @@ mod wire_tests {
     #[test]
     fn a_crash_on_any_other_command_is_reported_not_retried() {
         let fake = FlakyLoadHelper::new("other", 0);
-        let mut proc = PluginHostProcess::spawn(fake.script.clone(), Duration::from_secs(5))
-            .expect("spawn flaky helper");
+        let mut proc = PluginHostProcess::with_config(HelperProcessConfig::sidecar(
+            Some(fake.script.clone()),
+            Duration::from_secs(5),
+        ))
+        .expect("spawn flaky helper");
         let pid = proc.helper_pid().expect("helper pid");
 
         assert!(
@@ -2889,38 +5065,165 @@ mod wire_tests {
         );
         assert!(!proc.is_alive());
     }
-}
 
-/// Crash protection utilities for in-process plugins
-pub mod crash_protection {
-    use std::panic::catch_unwind;
-    use std::panic::UnwindSafe;
-    use std::time::Duration;
+    #[test]
+    fn handshake_and_typed_error_responses_round_trip() {
+        let hello_cmd = HostCommand::Hello {
+            protocol_version: PROCESS_ISOLATION_PROTOCOL_VERSION,
+            required_capabilities: PROCESS_ISOLATION_REQUIRED_CAPABILITIES,
+        };
+        let json = serde_json::to_string(&hello_cmd).expect("serialize Hello command");
+        match serde_json::from_str::<HostCommand>(&json).expect("deserialize Hello command") {
+            HostCommand::Hello {
+                protocol_version,
+                required_capabilities,
+            } => {
+                assert_eq!(protocol_version, PROCESS_ISOLATION_PROTOCOL_VERSION);
+                assert_eq!(
+                    required_capabilities,
+                    PROCESS_ISOLATION_REQUIRED_CAPABILITIES
+                );
+            }
+            other => panic!("Hello command changed variant: {other:?}"),
+        }
 
-    /// Status of a plugin after a protected call
-    #[derive(Debug, Clone, PartialEq)]
-    pub enum PluginStatus {
-        /// Plugin executed successfully
-        Ok,
-        /// Plugin crashed with panic
-        Crashed(String),
-        /// Plugin took too long to execute
-        Timeout(Duration),
+        let hello_resp = HostResponse::Hello {
+            protocol_version: PROCESS_ISOLATION_PROTOCOL_VERSION,
+            capabilities: PROCESS_ISOLATION_CAPABILITIES,
+        };
+        let json = serde_json::to_string(&hello_resp).expect("serialize Hello response");
+        match serde_json::from_str::<HostResponse>(&json).expect("deserialize Hello response") {
+            HostResponse::Hello {
+                protocol_version,
+                capabilities,
+            } => {
+                assert_eq!(protocol_version, PROCESS_ISOLATION_PROTOCOL_VERSION);
+                assert_eq!(capabilities, PROCESS_ISOLATION_CAPABILITIES);
+            }
+            other => panic!("Hello response changed variant: {other:?}"),
+        }
+
+        let overload = HostResponse::TransientOverload {
+            message: "input ring full".to_string(),
+            retry_after_ms: Some(15),
+        };
+        let json = serde_json::to_string(&overload).expect("serialize TransientOverload");
+        match serde_json::from_str::<HostResponse>(&json).expect("deserialize TransientOverload") {
+            HostResponse::TransientOverload {
+                message,
+                retry_after_ms,
+            } => {
+                assert_eq!(message, "input ring full");
+                assert_eq!(retry_after_ms, Some(15));
+            }
+            other => panic!("TransientOverload changed variant: {other:?}"),
+        }
+
+        let unsupported = HostResponse::UnsupportedCommand {
+            command: "FutureCmd".to_string(),
+            message: "not supported".to_string(),
+        };
+        let json = serde_json::to_string(&unsupported).expect("serialize UnsupportedCommand");
+        match serde_json::from_str::<HostResponse>(&json).expect("deserialize UnsupportedCommand") {
+            HostResponse::UnsupportedCommand { command, message } => {
+                assert_eq!(command, "FutureCmd");
+                assert_eq!(message, "not supported");
+            }
+            other => panic!("UnsupportedCommand changed variant: {other:?}"),
+        }
     }
 
-    /// Execute a function with panic protection
-    pub fn protected_call<F, R>(f: F) -> Result<R, String>
-    where
-        F: FnOnce() -> R + UnwindSafe,
-    {
-        catch_unwind(f).map_err(|e| {
-            if let Some(s) = e.downcast_ref::<&str>() {
-                format!("Plugin panicked: {}", s)
-            } else if let Some(s) = e.downcast_ref::<String>() {
-                format!("Plugin panicked: {}", s)
-            } else {
-                "Plugin panicked with unknown error".to_string()
-            }
-        })
+    #[test]
+    fn self_reexec_arg_matching_requires_exact_non_empty_private_args() {
+        assert!(should_run_helper_for_args(
+            [
+                "/Applications/My App.app/Contents/MacOS/My App",
+                DEFAULT_SELF_HOSTED_HELPER_ARG
+            ],
+            &[DEFAULT_SELF_HOSTED_HELPER_ARG]
+        ));
+        assert!(should_run_helper_for_args(
+            ["my-app", "--internal", "vst3-helper"],
+            &["--internal", "vst3-helper"]
+        ));
+        // Normal GUI startup or extra arguments must never accidentally trigger helper mode.
+        assert!(!should_run_helper_for_args(
+            ["my-app"],
+            &[DEFAULT_SELF_HOSTED_HELPER_ARG]
+        ));
+        assert!(!should_run_helper_for_args(
+            ["my-app", "project.daw"],
+            &[DEFAULT_SELF_HOSTED_HELPER_ARG]
+        ));
+        assert!(!should_run_helper_for_args(
+            ["my-app", DEFAULT_SELF_HOSTED_HELPER_ARG, "--extra"],
+            &[DEFAULT_SELF_HOSTED_HELPER_ARG]
+        ));
+        assert!(!should_run_helper_for_args(
+            ["my-app", "--wrong-flag"],
+            &[DEFAULT_SELF_HOSTED_HELPER_ARG]
+        ));
+        // Empty expected args must always return false.
+        assert!(!should_run_helper_for_args(["my-app"], &[]));
+        assert!(!should_run_helper_for_args(["my-app", ""], &[""]));
+    }
+
+    #[test]
+    fn self_hosted_config_rejects_empty_arguments() {
+        let err = match PluginHostProcess::with_config(HelperProcessConfig::self_hosted::<
+            Vec<&str>,
+            &str,
+        >(
+            None, Vec::new(), Duration::from_secs(1)
+        )) {
+            Ok(_) => panic!("empty self-hosted args must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("non-empty"),
+            "unexpected error: {err}"
+        );
+
+        let err = match PluginHostProcess::with_config(HelperProcessConfig::self_hosted(
+            None,
+            [""],
+            Duration::from_secs(1),
+        )) {
+            Ok(_) => panic!("blank self-hosted arg must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("non-empty"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn isolation_error_separates_transient_overload_from_terminal_failures() {
+        let transient = IsolationError::TransientOverload {
+            message: "busy".to_string(),
+            retry_after: Some(Duration::from_millis(5)),
+        };
+        assert!(transient.is_transient_overload());
+        assert!(!transient.is_terminal_helper_failure());
+        assert!(!transient.is_stale_generation());
+
+        for terminal in [
+            IsolationError::Crashed("segfault".to_string()),
+            IsolationError::NotRunning,
+            IsolationError::Timeout(Duration::from_secs(5)),
+            IsolationError::ProtocolMismatch("v1 vs v2".to_string()),
+        ] {
+            assert!(terminal.is_terminal_helper_failure(), "{terminal:?}");
+            assert!(!terminal.is_transient_overload(), "{terminal:?}");
+        }
+
+        let stale = IsolationError::StaleGeneration {
+            expected: HelperGeneration::from_raw(1),
+            actual: HelperGeneration::from_raw(2),
+        };
+        assert!(stale.is_stale_generation());
+        assert!(!stale.is_transient_overload());
+        assert!(!stale.is_terminal_helper_failure());
     }
 }

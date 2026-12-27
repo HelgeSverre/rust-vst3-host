@@ -9,9 +9,12 @@ use crate::{
     midi::{MidiEvent, PluginEvent},
     parameters::Parameter,
     plugin::{PluginInfo, PluginInternal, StateContext},
-    process_isolation::{HostCommand, HostResponse, PluginHostProcess},
+    process_isolation::{
+        DeferredCommandQueue, HelperGeneration, HelperProcessConfig, HostCommand, HostResponse,
+        IsolationError, PluginHostProcess,
+    },
 };
-use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -54,19 +57,19 @@ pub struct IsolatedPluginImpl {
     deferred_panic_generation: Mutex<Option<u64>>,
     /// Whether the plugin is currently processing
     is_processing: bool,
-    /// Whether the plugin has an open editor
-    has_open_editor: bool,
-    /// Editor size reported by the helper when the GUI was created (helper-owned window).
-    editor_size: Option<(i32, i32)>,
+    /// Whether the plugin has an open editor (cleared automatically on helper replacement).
+    has_open_editor: AtomicBool,
+    /// Editor size reported by the helper when the GUI was created (cleared on replacement).
+    editor_size: Mutex<Option<(i32, i32)>>,
     /// Total output audio channels (reported by the helper's introspection).
     output_channels: usize,
     /// MIDI the plugin has emitted across the boundary, buffered for the host to poll
-    /// (mirrors PluginImpl::output_midi). Capped to bound growth if never read.
+    /// (mirrors PluginImpl::output_midi). Capped to bound growth if never read, and cleared
+    /// whenever the helper is replaced so stale events cannot leak across recovery.
     output_events: Mutex<Vec<PluginEvent>>,
-    /// Explicit helper-binary path override (re-used when respawning after a crash).
-    helper_path: Option<PathBuf>,
-    /// Per-command IPC response timeout (re-used when respawning after a crash).
-    response_timeout: Duration,
+    /// Helper spawn configuration (launch mode, private args, timeouts, stderr mode) reused
+    /// verbatim when respawning after a crash.
+    helper_config: HelperProcessConfig,
     /// When true, a crashed/hung helper is transparently respawned+reloaded and the command
     /// retried (on the control plane only — never on the audio-thread `process()` path).
     auto_recover: bool,
@@ -75,10 +78,17 @@ pub struct IsolatedPluginImpl {
     /// Count of successful recoveries (manual or automatic). Lets a caller detect that the
     /// plugin was respawned+reloaded (and thus reset to defaults) even when auto-recover
     /// swallowed the crash and returned `Ok`.
-    recovery_count: std::sync::atomic::AtomicU64,
+    recovery_count: AtomicU64,
+    /// Monotonic helper instance/fault generation. Advances whenever the helper suffers a
+    /// terminal failure or is replaced during recovery, invalidating any deferred operations
+    /// captured for an earlier helper instance.
+    generation: AtomicU64,
+    /// Bounded queue of generation-stamped deferred operations that are invalidated across
+    /// terminal helper failures and recovery/replacement.
+    deferred: Mutex<DeferredCommandQueue>,
     /// Latched while [`Self::poll`] is failing, so a host polling every UI frame logs the
     /// helper's death once rather than once per frame. Cleared by the next successful poll.
-    poll_error_logged: std::sync::atomic::AtomicBool,
+    poll_error_logged: AtomicBool,
 }
 
 /// Cap on buffered output MIDI, matching the in-process path's MAX_OUTPUT_MIDI.
@@ -100,11 +110,11 @@ impl IsolatedPluginImpl {
         time_sig_numerator: i32,
         time_sig_denominator: i32,
         output_channels: usize,
-        helper_path: Option<PathBuf>,
-        response_timeout: Duration,
+        helper_config: HelperProcessConfig,
         auto_recover: bool,
         auto_recover_max_retries: u32,
     ) -> Self {
+        let initial_generation = process.generation().get();
         Self {
             process: Mutex::new(process),
             info,
@@ -125,25 +135,171 @@ impl IsolatedPluginImpl {
             midi_generation: std::sync::atomic::AtomicU64::new(1),
             deferred_panic_generation: Mutex::new(None),
             is_processing: false,
-            has_open_editor: false,
-            editor_size: None,
+            has_open_editor: AtomicBool::new(false),
+            editor_size: Mutex::new(None),
             output_channels,
             output_events: Mutex::new(Vec::new()),
-            helper_path,
-            response_timeout,
+            helper_config,
             auto_recover,
             auto_recover_max_retries,
-            recovery_count: std::sync::atomic::AtomicU64::new(0),
-            poll_error_logged: std::sync::atomic::AtomicBool::new(false),
+            recovery_count: AtomicU64::new(0),
+            generation: AtomicU64::new(initial_generation),
+            deferred: Mutex::new(DeferredCommandQueue::default()),
+            poll_error_logged: AtomicBool::new(false),
         }
+    }
+
+    /// Return the current monotonic helper instance/fault generation.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn generation(&self) -> HelperGeneration {
+        HelperGeneration::from_raw(self.generation.load(Ordering::Acquire))
+    }
+
+    /// Advance the fault/instance generation and invalidate any deferred operations bound to
+    /// older generations so they can never replay into a replacement helper.
+    fn advance_generation_and_invalidate(
+        &self,
+        min_next: Option<HelperGeneration>,
+    ) -> HelperGeneration {
+        let mut current = self.generation.load(Ordering::Acquire);
+        loop {
+            let candidate = current.saturating_add(1);
+            let target = match min_next {
+                Some(gen) => candidate.max(gen.get()),
+                None => candidate,
+            };
+            match self.generation.compare_exchange_weak(
+                current,
+                target,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let next = HelperGeneration::from_raw(target);
+                    if let Ok(mut deferred) = self.deferred.lock() {
+                        deferred.invalidate_older_than(next);
+                    }
+                    if let Ok(mut pending) = self.deferred_panic_generation.lock() {
+                        *pending = None;
+                    }
+                    return next;
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    /// Map a typed [`IsolationError`] into the library [`Error`], advancing the generation and
+    /// invalidating deferred operations ONLY on terminal helper failures.
+    ///
+    /// Typed [`IsolationError::TransientOverload`] and [`IsolationError::UnsupportedCommand`]
+    /// leave the helper alive and keep the current generation intact so callers (and
+    /// `auto_recover`) never confuse backpressure with a crashed helper.
+    fn map_isolation_error(&self, error: IsolationError) -> Error {
+        if error.is_terminal_helper_failure() {
+            self.advance_generation_and_invalidate(None);
+        }
+        match error {
+            IsolationError::Crashed(_) | IsolationError::NotRunning => Error::PluginCrashed,
+            IsolationError::Timeout(_) => Error::PluginTimeout,
+            IsolationError::TransientOverload {
+                message,
+                retry_after,
+            } => match retry_after {
+                Some(delay) => Error::ProcessError(format!(
+                    "Transient helper overload (retry after {:?}): {message}",
+                    delay
+                )),
+                None => Error::ProcessError(format!("Transient helper overload: {message}")),
+            },
+            IsolationError::UnsupportedCommand { command, message } => {
+                Error::Other(format!("Unsupported helper command {command}: {message}"))
+            }
+            IsolationError::ProtocolMismatch(message) => {
+                Error::ProcessError(format!("Helper protocol mismatch: {message}"))
+            }
+            IsolationError::MalformedReply(message) => {
+                Error::ProcessError(format!("Malformed helper reply: {message}"))
+            }
+            IsolationError::StaleGeneration { expected, actual } => Error::ProcessError(format!(
+                "Stale helper generation: expected {expected}, active is {actual}"
+            )),
+            IsolationError::Plugin(message) => Error::Other(format!("IPC error: {message}")),
+            IsolationError::Io(err) => Error::IoError(err),
+            IsolationError::Serialization(err) => {
+                Error::Other(format!("IPC serialization error: {err}"))
+            }
+            IsolationError::UnexpectedResponse => {
+                Error::Other("Unexpected response from helper".to_string())
+            }
+        }
+    }
+
+    /// Enqueue a deferred command bound to the currently active helper generation.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn defer_command(&self, command: HostCommand) -> Result<HelperGeneration> {
+        let process = self
+            .process
+            .lock()
+            .map_err(|e| Error::Other(format!("Failed to lock process: {e}")))?;
+        if !process.is_alive() {
+            self.advance_generation_and_invalidate(None);
+            return Err(Error::PluginCrashed);
+        }
+        let gen = process.generation();
+        let mut deferred = self
+            .deferred
+            .lock()
+            .map_err(|e| Error::Other(format!("Failed to lock deferred queue: {e}")))?;
+        if !deferred.enqueue(gen, command) {
+            return Err(Error::ProcessError(
+                "Deferred helper command queue is full".to_string(),
+            ));
+        }
+        Ok(gen)
+    }
+
+    /// Flush deferred commands that still match the live helper's generation, discarding any
+    /// invalidated entries captured in older generations.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn flush_deferred(&self) -> Result<usize> {
+        let mut process = self
+            .process
+            .lock()
+            .map_err(|e| Error::Other(format!("Failed to lock process: {e}")))?;
+        let mut deferred = self
+            .deferred
+            .lock()
+            .map_err(|e| Error::Other(format!("Failed to lock deferred queue: {e}")))?;
+        deferred
+            .flush(&mut process)
+            .map_err(|error| self.map_isolation_error(error))
+    }
+
+    /// Send a command only if the helper is still at `expected` generation; rejects stale
+    /// operations without touching a recovered/replaced helper.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn send_command_once_for_generation(
+        &self,
+        expected: HelperGeneration,
+        command: HostCommand,
+    ) -> Result<HostResponse> {
+        let mut process = self
+            .process
+            .lock()
+            .map_err(|e| Error::Other(format!("Failed to lock process: {e}")))?;
+        process
+            .send_command_for_generation(expected, command)
+            .map_err(|error| self.map_isolation_error(error))
     }
 
     /// Send a command once, with NO recovery.
     ///
     /// Maps a dead/crashed/hung helper to a typed [`Error::PluginCrashed`] /
-    /// [`Error::PluginTimeout`] (the host process stays alive). This is the path used by
-    /// `process()` on the audio thread, where a synchronous respawn+reload would stall it for
-    /// hundreds of milliseconds — so it never recovers inline.
+    /// [`Error::PluginTimeout`] (the host process stays alive). Typed transient overload and
+    /// unsupported-command responses stay distinct from terminal helper failures. This is the
+    /// path used by `process()` on the audio thread, where a synchronous respawn+reload would
+    /// stall it for hundreds of milliseconds — so it never recovers inline.
     fn send_command_once(&self, command: HostCommand) -> Result<HostResponse> {
         let mut process = self
             .process
@@ -151,8 +307,8 @@ impl IsolatedPluginImpl {
             .map_err(|e| Error::Other(format!("Failed to lock process: {}", e)))?;
 
         process
-            .send_command(command)
-            .map_err(|e| classify_ipc_error(&e))
+            .send_command_typed(command)
+            .map_err(|error| self.map_isolation_error(error))
     }
 
     /// Send a command, transparently respawning + reloading the helper and retrying on a
@@ -214,23 +370,6 @@ impl IsolatedPluginImpl {
     }
 }
 
-/// Classify a low-level IPC error string into a typed library error.
-fn classify_ipc_error(message: &str) -> Error {
-    let lo = message.to_lowercase();
-    if lo.contains("timed out") {
-        Error::PluginTimeout
-    } else if lo.contains("crash")
-        || lo.contains("no longer running")
-        || lo.contains("gone")
-        || lo.contains("exited")
-        || lo.contains("not running")
-    {
-        Error::PluginCrashed
-    } else {
-        Error::Other(format!("IPC error: {message}"))
-    }
-}
-
 impl IsolatedPluginImpl {
     /// Expect a `Success` response, mapping anything else to an error.
     fn expect_success(&self, command: HostCommand, what: &str) -> Result<()> {
@@ -251,8 +390,8 @@ impl IsolatedPluginImpl {
     /// polling every UI frame gets one line, not sixty a second.
     ///
     /// The death itself is not swallowed. [`PluginHostProcess`] latches its `dead` flag on the
-    /// failing exchange and answers every later command with "Helper process is no longer
-    /// running", which [`classify_ipc_error`] maps to [`Error::PluginCrashed`] — so the next
+    /// failing exchange and answers every later command with [`IsolationError::NotRunning`],
+    /// which [`Self::map_isolation_error`] maps to [`Error::PluginCrashed`] — so the next
     /// fallible command (or [`PluginInternal::recover`]) still surfaces it. With auto-recover
     /// enabled, a poll is itself a control-plane command and will respawn+reload the helper.
     fn poll<T>(
@@ -1085,12 +1224,14 @@ impl PluginInternal for IsolatedPluginImpl {
         match response {
             // The helper owns the window and reports its real size.
             HostResponse::GuiCreated { width, height } => {
-                self.editor_size = Some((width, height));
-                self.has_open_editor = true;
+                if let Ok(mut size) = self.editor_size.lock() {
+                    *size = Some((width, height));
+                }
+                self.has_open_editor.store(true, Ordering::Relaxed);
                 Ok(())
             }
             HostResponse::Success { .. } => {
-                self.has_open_editor = true;
+                self.has_open_editor.store(true, Ordering::Relaxed);
                 Ok(())
             }
             HostResponse::Error { message } => {
@@ -1103,7 +1244,7 @@ impl PluginInternal for IsolatedPluginImpl {
     }
 
     fn close_editor(&mut self) -> Result<()> {
-        if !self.has_open_editor {
+        if !self.has_open_editor.load(Ordering::Relaxed) {
             return Ok(());
         }
 
@@ -1111,7 +1252,7 @@ impl PluginInternal for IsolatedPluginImpl {
 
         match response {
             HostResponse::Success { .. } => {
-                self.has_open_editor = false;
+                self.has_open_editor.store(false, Ordering::Relaxed);
                 Ok(())
             }
             HostResponse::Error { message } => {
@@ -1126,7 +1267,8 @@ impl PluginInternal for IsolatedPluginImpl {
     fn get_editor_size(&self) -> Result<(i32, i32)> {
         // The real size is learned when the helper creates the editor (GuiCreated);
         // fall back to a sensible default before the GUI has been opened.
-        Ok(self.editor_size.unwrap_or((800, 600)))
+        let size = self.editor_size.lock().ok().and_then(|s| *s);
+        Ok(size.unwrap_or((800, 600)))
     }
 
     fn get_parameter_changes(&self) -> Vec<(u32, f64)> {
@@ -1286,10 +1428,11 @@ impl IsolatedPluginImpl {
             .lock()
             .map_err(|e| Error::Other(format!("Failed to lock process: {}", e)))?;
 
-        // Spawn a fresh helper and reload the plugin from the original path + settings.
-        let mut fresh = PluginHostProcess::new(self.helper_path.clone(), self.response_timeout)
+        // Spawn a fresh helper with the exact same launch/timeout/stderr configuration and
+        // reload the plugin from the original path + settings.
+        let mut fresh = PluginHostProcess::with_config(self.helper_config.clone())
             .map_err(|e| Error::ProcessError(format!("Failed to respawn helper: {e}")))?;
-        match fresh.send_command(HostCommand::LoadPlugin {
+        match fresh.send_command_typed(HostCommand::LoadPlugin {
             path: self.info.path.display().to_string(),
             sample_rate: self.sample_rate,
             block_size: self.block_size as u32,
@@ -1305,13 +1448,13 @@ impl IsolatedPluginImpl {
             }
             Ok(_) => return Err(Error::Other("unexpected response while reloading".into())),
             // The reload itself crashed the fresh helper — the plugin is unrecoverable.
-            Err(e) => return Err(classify_ipc_error(&e)),
+            Err(error) => return Err(self.map_isolation_error(error)),
         }
 
         // Re-apply a non-default process mode before (re)starting processing — the fresh
         // helper's plugin comes up in `Realtime`. Best-effort, like the rest of the replay.
         if self.process_mode != crate::plugin::ProcessMode::Realtime {
-            let _ = fresh.send_command(HostCommand::SetProcessMode {
+            let _ = fresh.send_command_typed(HostCommand::SetProcessMode {
                 mode: self.process_mode,
             });
         }
@@ -1319,35 +1462,44 @@ impl IsolatedPluginImpl {
         // Tempo and time signature travel with `LoadPlugin` above; the transport's playing
         // state does not, and a fresh plugin comes up playing.
         if !self.is_playing {
-            let _ = fresh.send_command(HostCommand::SetPlaying { playing: false });
+            let _ = fresh.send_command_typed(HostCommand::SetPlaying { playing: false });
         }
 
         // Replay full host-owned transport state (bar position, cycle bounds, recording/cycle
         // flags, explicit validity mask, negative preroll positions) when configured.
         if self.has_explicit_transport_state {
-            let _ = fresh.send_command(HostCommand::SetTransportState {
+            let _ = fresh.send_command_typed(HostCommand::SetTransportState {
                 state: self.transport_state,
             });
         }
 
         // Restore processing state (parameter values are NOT replayed; see Plugin::recover).
         if self.is_processing {
-            let _ = fresh.send_command(HostCommand::StartProcessing);
+            let _ = fresh.send_command_typed(HostCommand::StartProcessing);
         }
 
+        let fresh_generation = fresh.generation();
         *process = fresh;
-        // Advance MIDI generation and invalidate stale deferred panic / output-event state from
-        // the crashed helper instance so nothing bleeds across helper generations.
-        self.midi_generation
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+
+        // Advance generation strictly past both the previous fault generation and the fresh
+        // helper's generation, invalidating every deferred operation (including deferred MIDI
+        // panic obligations) from earlier helper instances.
+        self.advance_generation_and_invalidate(Some(fresh_generation));
+        self.midi_generation.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut pending) = self.deferred_panic_generation.lock() {
             *pending = None;
         }
-        if let Ok(mut output_events) = self.output_events.lock() {
-            output_events.clear();
+
+        // Clear stale state belonging to the dead helper (output events and editor window).
+        if let Ok(mut events) = self.output_events.lock() {
+            events.clear();
         }
-        self.recovery_count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.has_open_editor.store(false, Ordering::Relaxed);
+        if let Ok(mut size) = self.editor_size.lock() {
+            *size = None;
+        }
+
+        self.recovery_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -1358,8 +1510,10 @@ unsafe impl Send for IsolatedPluginImpl {}
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::process_isolation::{
+        PROCESS_ISOLATION_CAPABILITIES, PROCESS_ISOLATION_PROTOCOL_VERSION,
+    };
+    use std::path::PathBuf;
 
     /// Response deadline for the fake helper below.
     ///
@@ -1374,40 +1528,49 @@ mod tests {
     /// A stand-in helper: logs every request it receives and answers each one, so a test can
     /// assert on exactly what the host sent across the boundary.
     struct FakeHelper {
-        dir: std::path::PathBuf,
+        dir: PathBuf,
         script: PathBuf,
         log: PathBuf,
     }
 
     impl FakeHelper {
         fn new(name: &str) -> Self {
+            Self::with_extra_cases(name, "")
+        }
+
+        fn with_extra_cases(name: &str, extra_cases: &str) -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "vst3_iso_{name}_{}_{:?}",
                 std::process::id(),
                 std::thread::current().id()
             ));
+            let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("temp dir");
             let script = dir.join("fake-helper");
             let log = dir.join("requests.log");
-            let mut f = std::fs::File::create(&script).expect("script");
-            write!(
-                f,
+            let hello_json = serde_json::to_string(&HostResponse::Hello {
+                protocol_version: PROCESS_ISOLATION_PROTOCOL_VERSION,
+                capabilities: PROCESS_ISOLATION_CAPABILITIES,
+            })
+            .expect("serialize hello");
+            let body = format!(
                 concat!(
                     "#!/bin/sh\n",
                     "while IFS= read -r line; do\n",
                     "  printf '%s\\n' \"$line\" >> '{log}'\n",
                     "  case \"$line\" in\n",
+                    "    *Hello*) printf '%s\\n' '{hello}' ;;\n",
+                    "{extra_cases}",
                     "    *LoadPlugin*) printf '%s\\n' '{{\"PluginInfo\":{{\"vendor\":\"v\",\"name\":\"n\",\"version\":\"1\",\"category\":\"\",\"uid\":\"u\",\"has_gui\":false,\"audio_inputs\":0,\"audio_outputs\":1,\"output_channels\":2,\"has_midi_input\":true,\"has_midi_output\":false}}}}' ;;\n",
                     "    *) printf '%s\\n' '{{\"Success\":{{\"message\":\"ok\"}}}}' ;;\n",
                     "  esac\n",
                     "done\n"
                 ),
-                log = log.display()
-            )
-            .expect("write script");
-            drop(f);
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
+                log = log.display(),
+                hello = hello_json,
+                extra_cases = extra_cases,
+            );
+            crate::process_isolation::script_writes::write_executable(&script, &body);
             Self { dir, script, log }
         }
 
@@ -1427,8 +1590,16 @@ mod tests {
     }
 
     fn isolated(fake: &FakeHelper) -> IsolatedPluginImpl {
-        let process = PluginHostProcess::new(Some(fake.script.clone()), FAKE_HELPER_TIMEOUT)
-            .expect("spawn fake helper");
+        isolated_with_recovery(fake, false, 0)
+    }
+
+    fn isolated_with_recovery(
+        fake: &FakeHelper,
+        auto_recover: bool,
+        max_retries: u32,
+    ) -> IsolatedPluginImpl {
+        let config = HelperProcessConfig::sidecar(Some(fake.script.clone()), FAKE_HELPER_TIMEOUT);
+        let process = PluginHostProcess::with_config(config.clone()).expect("spawn fake helper");
         let info = PluginInfo {
             path: PathBuf::from("/tmp/fake.vst3"),
             name: "n".to_string(),
@@ -1451,10 +1622,9 @@ mod tests {
             4,
             4,
             2,
-            Some(fake.script.clone()),
-            FAKE_HELPER_TIMEOUT,
-            false,
-            0,
+            config,
+            auto_recover,
+            max_retries,
         )
     }
 
@@ -1638,65 +1808,16 @@ mod tests {
 
     #[test]
     fn midi_queue_full_and_generation_invalidation_across_helper_recovery() {
-        let dir = std::env::temp_dir().join(format!(
-            "vst3_iso_full_{}_{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let script = dir.join("fake-helper");
-        let mut f = std::fs::File::create(&script).expect("script");
-        write!(
-            f,
+        let fake = FakeHelper::with_extra_cases(
+            "midi_queue_full",
             concat!(
-                "#!/bin/sh\n",
-                "while IFS= read -r line; do\n",
-                "  case \"$line\" in\n",
-                "    *LoadPlugin*) printf '%s\\n' '{{\"PluginInfo\":{{\"vendor\":\"v\",\"name\":\"n\",\"version\":\"1\",\"category\":\"\",\"uid\":\"u\",\"has_gui\":false,\"audio_inputs\":0,\"audio_outputs\":1,\"output_channels\":2,\"has_midi_input\":true,\"has_midi_output\":false}}}}' ;;\n",
                 "    *MidiPanic*) printf '%s\\n' '\"MidiQueueFull\"' ;;\n",
                 "    *NoteOn*) printf '%s\\n' '\"MidiQueueFull\"' ;;\n",
-                "    *) printf '%s\\n' '{{\"Success\":{{\"message\":\"ok\"}}}}' ;;\n",
-                "  esac\n",
-                "done\n"
             ),
-        )
-        .expect("write script");
-        drop(f);
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-
-        let process = PluginHostProcess::new(Some(script.clone()), FAKE_HELPER_TIMEOUT)
-            .expect("spawn fake helper");
-        let info = PluginInfo {
-            path: PathBuf::from("/tmp/fake.vst3"),
-            name: "n".to_string(),
-            vendor: "v".to_string(),
-            version: "1".to_string(),
-            category: String::new(),
-            uid: "u".to_string(),
-            audio_inputs: 0,
-            audio_outputs: 1,
-            has_midi_input: true,
-            has_midi_output: false,
-            has_gui: false,
-        };
-        let mut plugin = IsolatedPluginImpl::new(
-            process,
-            info,
-            44100.0,
-            512,
-            120.0,
-            4,
-            4,
-            2,
-            Some(script),
-            FAKE_HELPER_TIMEOUT,
-            false,
-            0,
         );
+        let mut plugin = isolated(&fake);
 
-        let gen_before = plugin
-            .midi_generation
-            .load(std::sync::atomic::Ordering::Acquire);
+        let gen_before = plugin.midi_generation.load(Ordering::Acquire);
         assert!(matches!(plugin.midi_panic(), Err(Error::MidiQueueFull)));
         assert_eq!(
             *plugin.deferred_panic_generation.lock().unwrap(),
@@ -1709,12 +1830,151 @@ mod tests {
 
         // Helper recovery advances generation and clears stale deferred panic obligations.
         plugin.recover().expect("recover");
-        let gen_after = plugin
-            .midi_generation
-            .load(std::sync::atomic::Ordering::Acquire);
+        let gen_after = plugin.midi_generation.load(Ordering::Acquire);
         assert_eq!(gen_after, gen_before + 1);
         assert_eq!(*plugin.deferred_panic_generation.lock().unwrap(), None);
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    /// Typed transient overload must stay separate from terminal helper failures: even with
+    /// `auto_recover` enabled, overload must NOT respawn the helper or advance its generation,
+    /// and subsequent commands continue using the same live helper instance.
+    #[test]
+    fn transient_overload_does_not_trigger_recovery_or_advance_generation() {
+        let fake = FakeHelper::with_extra_cases(
+            "transient_overload",
+            "    *SetParameter*) printf '%s\\n' '{\"TransientOverload\":{\"message\":\"queue busy\",\"retry_after_ms\":10}}' ;;\n",
+        );
+        let mut plugin = isolated_with_recovery(&fake, true, 2);
+        let initial_gen = plugin.generation();
+        let initial_pid = plugin.helper_pid();
+
+        let err = plugin
+            .set_parameter(1, 0.5)
+            .expect_err("transient overload must surface as an error");
+        assert!(
+            matches!(err, Error::ProcessError(ref msg) if msg.contains("Transient helper overload")),
+            "expected ProcessError(Transient helper overload), got {err:?}"
+        );
+        assert_eq!(plugin.recovery_count(), 0, "must not respawn on overload");
+        assert_eq!(
+            plugin.generation(),
+            initial_gen,
+            "generation must not advance on non-terminal overload"
+        );
+        assert_eq!(
+            plugin.helper_pid(),
+            initial_pid,
+            "helper pid must stay unchanged"
+        );
+
+        // Subsequent commands still work on the same live helper.
+        plugin
+            .set_tempo(128.0)
+            .expect("helper must stay alive after transient overload");
+        assert_eq!(plugin.recovery_count(), 0);
+    }
+
+    /// Deferred operations captured in an earlier helper generation must be invalidated across
+    /// recovery/replacement and never replayed into the new helper; generation-pinned commands
+    /// targeting the old generation must also be rejected.
+    #[test]
+    fn deferred_operations_and_stale_generation_commands_are_invalidated_across_recovery() {
+        let fake = FakeHelper::new("deferred_invalidation");
+        let mut plugin = isolated(&fake);
+        let old_gen = plugin.generation();
+
+        // Buffer a deferred command and a stale output event in the old generation.
+        let deferred_gen = plugin
+            .defer_command(HostCommand::SetParameter { id: 99, value: 0.9 })
+            .expect("defer command");
+        assert_eq!(deferred_gen, old_gen);
+        plugin.output_events.lock().unwrap().push(
+            MidiEvent::NoteOn {
+                channel: crate::midi::MidiChannel::Ch1,
+                note: 60,
+                velocity: 100,
+            }
+            .into(),
+        );
+
+        // Recover to a replacement helper.
+        plugin.recover().expect("recover");
+        let new_gen = plugin.generation();
+        assert!(
+            new_gen > old_gen,
+            "recovery must advance helper generation ({old_gen} -> {new_gen})"
+        );
+        assert!(
+            plugin.take_output_events().is_empty(),
+            "stale output events from the old helper must be cleared on recovery"
+        );
+
+        // Flushing deferred commands must replay zero stale operations into the new helper.
+        assert_eq!(plugin.flush_deferred().expect("flush"), 0);
+        assert!(
+            fake.requests()
+                .iter()
+                .all(|req| !req.contains("SetParameter")),
+            "stale deferred SetParameter must never reach the recovered helper: {:?}",
+            fake.requests()
+        );
+
+        // Direct generation-pinned command for the old generation must be rejected cleanly.
+        let stale_err = plugin
+            .send_command_once_for_generation(
+                old_gen,
+                HostCommand::SetParameter { id: 77, value: 0.2 },
+            )
+            .expect_err("stale generation command must be rejected");
+        assert!(
+            matches!(stale_err, Error::ProcessError(ref msg) if msg.contains("Stale helper generation")),
+            "expected stale generation error, got {stale_err:?}"
+        );
+        assert!(
+            fake.requests().iter().all(|req| !req.contains("\"id\":77")),
+            "rejected stale generation command must not be written to the new helper"
+        );
+    }
+
+    /// Unsupported commands and malformed JSON replies fail deterministically without falsely
+    /// classifying the live helper as crashed or triggering recovery loops.
+    #[test]
+    fn unsupported_command_and_malformed_reply_fail_deterministically_without_recovery() {
+        let fake = FakeHelper::with_extra_cases(
+            "unsupported_and_malformed",
+            concat!(
+                "    *CreateGui*) printf '%s\\n' '{\"UnsupportedCommand\":{\"command\":\"CreateGui\",\"message\":\"headless helper\"}}' ;;\n",
+                "    *GetParameter*) printf '%s\\n' '{\"UnexpectedFutureReply\":{\"foo\":123}}' ;;\n",
+            ),
+        );
+        let mut plugin = isolated_with_recovery(&fake, true, 2);
+        let gen = plugin.generation();
+
+        let unsupported = plugin
+            .open_editor(std::ptr::null_mut())
+            .expect_err("unsupported command must fail");
+        assert!(
+            unsupported
+                .to_string()
+                .contains("Unsupported helper command"),
+            "unexpected error: {unsupported}"
+        );
+        assert_eq!(plugin.recovery_count(), 0);
+        assert_eq!(plugin.generation(), gen);
+
+        let malformed = plugin
+            .get_parameter(0)
+            .expect_err("malformed JSON object reply must fail immediately");
+        assert!(
+            malformed.to_string().contains("Malformed helper reply"),
+            "unexpected error: {malformed}"
+        );
+        assert_eq!(plugin.recovery_count(), 0);
+        assert_eq!(plugin.generation(), gen);
+
+        // Helper is still alive and answers valid commands.
+        plugin
+            .set_tempo(110.0)
+            .expect("helper stays alive after unsupported/malformed errors");
     }
 }

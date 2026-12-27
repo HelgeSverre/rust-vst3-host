@@ -44,34 +44,87 @@ with a deadline (5 seconds by default):
 
 ## Configuring the helper
 
-Two builder options tune the isolated path; both are honored on the initial load and on
-[`Plugin::recover()`](#recovery):
+Several builder options tune the isolated path; all of them are honored on the initial load
+and on [`Plugin::recover()`](#recovery):
 
 ```rust
 use std::time::Duration;
-use vst3_host::Vst3Host;
+use vst3_host::{HelperStderrMode, Vst3Host, DEFAULT_DIAGNOSTIC_STDERR_BYTES};
 
 let host = Vst3Host::builder()
     .with_process_isolation(true)
     // Slower plugins may need longer than the 5s default before a call is treated as hung.
     .response_timeout(Duration::from_secs(15))
+    // Loading large sample libraries or serializing state gets its own longer deadline.
+    .slow_command_timeout(Duration::from_secs(60))
     // Point at a helper binary in a non-standard location instead of the heuristic search.
     .helper_path("/opt/myapp/bin/vst3-host-helper")
+    // Optionally capture a bounded tail of helper stderr instead of inheriting host stderr.
+    .helper_stderr_mode(HelperStderrMode::CaptureBounded {
+        max_bytes: DEFAULT_DIAGNOSTIC_STDERR_BYTES,
+    })
     .build()?;
 ```
 
 - **`response_timeout`** — how long a single command waits before the helper is declared hung
   and killed. Defaults to 5 seconds. Only affects isolated loads.
-- **`helper_path`** — an explicit path to the `vst3-host-helper` binary, overriding the
-  default search (executable dir, then common `target/` locations). The
+- **`slow_command_timeout`** — separate deadline for slow commands (`LoadPlugin`, `SaveState`,
+  `LoadState`, program/unit data). Defaults to 30 seconds (`DEFAULT_SLOW_COMMAND_TIMEOUT`) and
+  is never shorter than `response_timeout`.
+- **`helper_path`** — an explicit path to the `vst3-host-helper` sidecar binary, overriding
+  the default search (executable dir, then common `target/` locations). The
   `VST3_HOST_HELPER_PATH` environment variable does the same. A configured path that doesn't
   exist fails fast with a clear error rather than silently falling back to the search.
+- **`helper_stderr_mode`** — controls helper `stderr` diagnostics (`Inherit` by default,
+  `Null`, or `CaptureBounded { max_bytes }` to retain a bounded rolling tail in memory without
+  injecting raw plugin stderr into host error strings).
 
-The helper and the library must come from the same build: the IPC wire format (audio
-buffers cross as base64-encoded IEEE-754 bit patterns, non-finite floats as tagged
-strings) is an internal contract with no version negotiation. A stale helper binary on
-`VST3_HOST_HELPER_PATH` or beside the executable fails to parse commands rather than
-misbehaving silently — rebuild it alongside the library (`just helper`).
+### Self-hosted helper re-exec (for packaged / code-signed apps)
+
+The standalone `vst3-host-helper` sidecar remains the default. Packaged or code-signed hosts
+that prefer not to ship and locate a separate helper binary can opt into re-executing their
+own signed executable with a fixed private argument:
+
+```rust
+fn main() {
+    // Must run before any GUI or normal application startup.
+    if vst3_host::maybe_run_helper_from_args() {
+        return;
+    }
+
+    let host = vst3_host::Vst3Host::builder()
+        .with_process_isolation(true)
+        .self_hosted_helper()
+        .build()
+        .unwrap();
+    // ...
+}
+```
+
+Use `self_hosted_helper_with_args(...)` + `maybe_run_helper_with_args(...)` for custom private
+arguments, or `self_hosted_helper_executable(...)` to point at an explicit packaged binary.
+Empty argument lists are rejected at `build()` time so the child cannot recursively launch
+another GUI instance.
+
+### Protocol handshake, versions, and helper generations
+
+Every freshly spawned helper must complete a mandatory `HostCommand::Hello` /
+`HostResponse::Hello` handshake before any plugin command is accepted:
+
+- Host and helper must agree on `PROCESS_ISOLATION_PROTOCOL_VERSION` (currently `2`;
+  releases up to `0.12.0` spoke an unversioned protocol without a handshake).
+- The helper must advertise all bits in `PROCESS_ISOLATION_REQUIRED_CAPABILITIES`; additional
+  optional capability bits are accepted.
+- Mixing an incompatible or legacy helper fails deterministically with
+  `IsolationError::ProtocolMismatch` and immediately terminates the child instead of
+  misdecoding commands or waiting on a timeout.
+- Typed `TransientOverload` and `UnsupportedCommand` responses remain distinct from terminal
+  helper failures (`Crashed`, `Timeout`, `NotRunning`, `ProtocolMismatch`), so transient
+  backpressure does not mark the helper dead or trigger crash recovery.
+- Each spawned helper instance receives a monotonic `HelperGeneration`. When a helper suffers
+  a terminal failure or is replaced by recovery, its generation advances and any deferred
+  operations captured for older generations (as well as stale output events and editor state)
+  are invalidated so they can never replay into the newly recovered helper.
 
 ## Why it's opt-in, not the default
 

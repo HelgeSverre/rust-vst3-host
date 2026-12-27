@@ -120,6 +120,12 @@ pub use plugin::{
     ReplacedCaches, RestartFlags, StateContext, TransportPosition, WindowHandle,
     PROGRAM_ATTRIBUTES,
 };
+pub use process_isolation::{
+    maybe_run_helper_from_args, maybe_run_helper_with_args, run_helper_process,
+    should_run_helper_for_args, HelperGeneration, HelperLaunchMode, HelperProcessConfig,
+    HelperStderrMode, DEFAULT_DIAGNOSTIC_STDERR_BYTES, DEFAULT_SELF_HOSTED_HELPER_ARG,
+    DEFAULT_SLOW_COMMAND_TIMEOUT,
+};
 pub use realtime::{RealtimePluginRunner, RtControl};
 pub use transport::{AutomationLane, BlockEvents, MidiClip, Timeline};
 pub use window::PluginWindow;
