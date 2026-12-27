@@ -69,8 +69,15 @@ pub struct Vst3Host {
     pub(crate) scan_default_paths: bool,
     /// Explicit path to the isolation helper binary (overrides the heuristic search).
     pub(crate) helper_path: Option<PathBuf>,
+    /// How the isolated helper process is launched (sidecar binary by default, or opt-in
+    /// self-hosted re-exec with fixed private arguments).
+    pub(crate) helper_launch_mode: crate::process_isolation::HelperLaunchMode,
     /// How long to wait for an isolated helper response before declaring a timeout.
     pub(crate) response_timeout: std::time::Duration,
+    /// How long to wait for slow isolated commands (plugin load, state save/restore, program/unit data).
+    pub(crate) slow_command_timeout: std::time::Duration,
+    /// How helper process `stderr` diagnostics are handled.
+    pub(crate) helper_stderr_mode: crate::process_isolation::HelperStderrMode,
     /// Whether an isolated plugin auto-respawns + retries on a crash/hang (control plane only).
     pub(crate) auto_recover_plugins: bool,
     /// Max respawn+retry cycles per command when auto-recover is on.
@@ -282,6 +289,17 @@ impl Vst3Host {
         }
     }
 
+    /// Build the helper process configuration reflecting this host's isolation settings.
+    fn helper_process_config(&self) -> crate::process_isolation::HelperProcessConfig {
+        crate::process_isolation::HelperProcessConfig {
+            launch_mode: self.helper_launch_mode.clone(),
+            helper_path: self.helper_path.clone(),
+            response_timeout: self.response_timeout,
+            slow_command_timeout: self.slow_command_timeout,
+            stderr_mode: self.helper_stderr_mode,
+        }
+    }
+
     /// Probe whether a plugin loads safely, **without risking the host process** — it is
     /// loaded in an isolated helper, so a crash is contained. This is the "validate
     /// plugins" operation a scanner uses to blacklist bad plugins.
@@ -289,18 +307,19 @@ impl Vst3Host {
     /// Requires the `process-isolation` feature.
     #[cfg(feature = "process-isolation")]
     pub fn probe_plugin<P: AsRef<Path>>(&self, path: P) -> ProbeResult {
-        use crate::process_isolation::{HostCommand, HostResponse, PluginHostProcess};
+        use crate::process_isolation::{
+            HostCommand, HostResponse, IsolationError, PluginHostProcess,
+        };
 
         let path = path.as_ref();
         if !path.exists() {
             return ProbeResult::Failed("plugin path does not exist".to_string());
         }
-        let mut process =
-            match PluginHostProcess::new(self.helper_path.clone(), self.response_timeout) {
-                Ok(p) => p,
-                Err(e) => return ProbeResult::Failed(format!("helper unavailable: {e}")),
-            };
-        match process.send_command(HostCommand::LoadPlugin {
+        let mut process = match PluginHostProcess::with_config(self.helper_process_config()) {
+            Ok(p) => p,
+            Err(e) => return ProbeResult::Failed(format!("helper unavailable: {e}")),
+        };
+        match process.send_command_typed(HostCommand::LoadPlugin {
             path: path.display().to_string(),
             sample_rate: self.config.sample_rate,
             block_size: self.config.block_size as u32,
@@ -312,9 +331,9 @@ impl Vst3Host {
             Ok(HostResponse::PluginInfo { .. }) => ProbeResult::Ok,
             Ok(HostResponse::Error { message }) => ProbeResult::Failed(message),
             Ok(_) => ProbeResult::Failed("unexpected response from helper".to_string()),
-            Err(e) if e.to_lowercase().contains("crash") => ProbeResult::Crashed,
-            Err(e) if e.to_lowercase().contains("timed out") => ProbeResult::TimedOut,
-            Err(e) => ProbeResult::Failed(e),
+            Err(IsolationError::Crashed(_) | IsolationError::NotRunning) => ProbeResult::Crashed,
+            Err(IsolationError::Timeout(_)) => ProbeResult::TimedOut,
+            Err(e) => ProbeResult::Failed(e.to_string()),
         }
     }
 
@@ -370,14 +389,16 @@ impl Vst3Host {
     fn load_plugin_isolated(&mut self, path: &Path, class_id: Option<&str>) -> Result<Plugin> {
         use crate::process_isolation::{HostCommand, HostResponse, PluginHostProcess};
 
+        let helper_config = self.helper_process_config();
+
         // Create and start the isolated plugin process
-        let mut process =
-            PluginHostProcess::new(self.helper_path.clone(), self.response_timeout)
-                .map_err(|e| Error::Other(format!("Failed to create isolated process: {}", e)))?;
+        let mut process = PluginHostProcess::with_config(helper_config.clone()).map_err(|e| {
+            Error::ProcessError(format!("Failed to create isolated process: {}", e))
+        })?;
 
         // Load the plugin in the isolated process
         let response = process
-            .send_command(HostCommand::LoadPlugin {
+            .send_command_typed(HostCommand::LoadPlugin {
                 path: path.display().to_string(),
                 sample_rate: self.config.sample_rate,
                 block_size: self.config.block_size as u32,
@@ -386,7 +407,9 @@ impl Vst3Host {
                 time_sig_denominator: self.config.time_sig_denominator,
                 class_id: class_id.map(str::to_owned),
             })
-            .map_err(|e| Error::Other(format!("Failed to load plugin in isolation: {}", e)))?;
+            .map_err(|e| {
+                Error::ProcessError(format!("Failed to load plugin in isolation: {}", e))
+            })?;
 
         // Verify the plugin loaded successfully. Metadata comes straight from the helper's
         // accurate introspection, so the isolated path matches the in-process one.
@@ -441,8 +464,7 @@ impl Vst3Host {
             self.config.time_sig_numerator,
             self.config.time_sig_denominator,
             output_channels,
-            self.helper_path.clone(),
-            self.response_timeout,
+            helper_config,
             self.auto_recover_plugins,
             self.auto_recover_max_retries,
         );
@@ -481,7 +503,10 @@ impl Default for Vst3Host {
             use_process_isolation: false,
             scan_default_paths: true,
             helper_path: None,
+            helper_launch_mode: crate::process_isolation::HelperLaunchMode::Sidecar,
             response_timeout: crate::process_isolation::DEFAULT_RESPONSE_TIMEOUT,
+            slow_command_timeout: crate::process_isolation::DEFAULT_SLOW_COMMAND_TIMEOUT,
+            helper_stderr_mode: crate::process_isolation::HelperStderrMode::Inherit,
             auto_recover_plugins: false,
             auto_recover_max_retries: 1,
             probe_timeout: crate::discovery::DEFAULT_PROBE_TIMEOUT,
@@ -501,7 +526,10 @@ pub struct Vst3HostBuilder {
     use_process_isolation: bool,
     scan_default_paths: bool,
     helper_path: Option<PathBuf>,
+    helper_launch_mode: crate::process_isolation::HelperLaunchMode,
     response_timeout: Option<std::time::Duration>,
+    slow_command_timeout: Option<std::time::Duration>,
+    helper_stderr_mode: crate::process_isolation::HelperStderrMode,
     auto_recover_plugins: bool,
     auto_recover_max_retries: Option<u32>,
     probe_timeout: Option<std::time::Duration>,
@@ -581,11 +609,80 @@ impl Vst3HostBuilder {
         self
     }
 
+    /// How long to wait for slow isolated helper operations — loading a plugin binary or
+    /// saving/restoring plugin, program, or unit state — before killing the helper. Defaults
+    /// to [`DEFAULT_SLOW_COMMAND_TIMEOUT`](crate::process_isolation::DEFAULT_SLOW_COMMAND_TIMEOUT)
+    /// (30 seconds) and is never shorter than [`Self::response_timeout`].
+    pub fn slow_command_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.slow_command_timeout = Some(timeout);
+        self
+    }
+
     /// Override the path to the `vst3-host-helper` binary used for process isolation, instead
     /// of the default heuristic search. The `VST3_HOST_HELPER_PATH` environment variable does
     /// the same. Useful when the helper ships in a non-standard location.
+    ///
+    /// Resets the helper launch mode back to [`HelperLaunchMode::Sidecar`](crate::HelperLaunchMode::Sidecar).
     pub fn helper_path<P: Into<PathBuf>>(mut self, path: P) -> Self {
+        self.helper_launch_mode = crate::process_isolation::HelperLaunchMode::Sidecar;
         self.helper_path = Some(path.into());
+        self
+    }
+
+    /// Opt into re-executing the host's own executable (`std::env::current_exe()`) as the
+    /// isolated helper using [`DEFAULT_SELF_HOSTED_HELPER_ARG`](crate::DEFAULT_SELF_HOSTED_HELPER_ARG).
+    ///
+    /// Packaged and code-signed applications can call [`crate::maybe_run_helper_from_args`] at
+    /// the start of `main()` before initializing any GUI so the child enters the helper loop
+    /// directly without locating a separate sidecar binary.
+    pub fn self_hosted_helper(mut self) -> Self {
+        self.helper_launch_mode = crate::process_isolation::HelperLaunchMode::SelfHosted {
+            executable: None,
+            args: vec![std::ffi::OsString::from(
+                crate::process_isolation::DEFAULT_SELF_HOSTED_HELPER_ARG,
+            )],
+        };
+        self
+    }
+
+    /// Opt into re-executing the host's own executable (`std::env::current_exe()`) as the
+    /// isolated helper with custom fixed private `args`.
+    ///
+    /// `args` must contain at least one non-empty argument (validated by [`Self::build`]).
+    /// Pair this with [`crate::maybe_run_helper_with_args`] at the top of `main()`.
+    pub fn self_hosted_helper_with_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<std::ffi::OsString>,
+    {
+        self.helper_launch_mode = crate::process_isolation::HelperLaunchMode::SelfHosted {
+            executable: None,
+            args: args.into_iter().map(Into::into).collect(),
+        };
+        self
+    }
+
+    /// Opt into re-executing an explicit packaged executable path as the isolated helper with
+    /// fixed private `args`.
+    ///
+    /// `args` must contain at least one non-empty argument (validated by [`Self::build`]).
+    pub fn self_hosted_helper_executable<P, I, S>(mut self, executable: P, args: I) -> Self
+    where
+        P: Into<PathBuf>,
+        I: IntoIterator<Item = S>,
+        S: Into<std::ffi::OsString>,
+    {
+        self.helper_launch_mode = crate::process_isolation::HelperLaunchMode::SelfHosted {
+            executable: Some(executable.into()),
+            args: args.into_iter().map(Into::into).collect(),
+        };
+        self
+    }
+
+    /// Configure how helper process `stderr` diagnostics are handled (`Inherit` by default,
+    /// `Null`, or `CaptureBounded { max_bytes }`).
+    pub fn helper_stderr_mode(mut self, mode: crate::process_isolation::HelperStderrMode) -> Self {
+        self.helper_stderr_mode = mode;
         self
     }
 
@@ -667,15 +764,32 @@ impl Vst3HostBuilder {
                 self.config.time_sig_denominator
             )));
         }
+        if let crate::process_isolation::HelperLaunchMode::SelfHosted { ref args, .. } =
+            self.helper_launch_mode
+        {
+            if args.is_empty() || args.iter().any(|arg| arg.is_empty()) {
+                return Err(Error::InvalidParameter(
+                    "self-hosted helper mode requires at least one non-empty private argument"
+                        .to_string(),
+                ));
+            }
+        }
+        let response_timeout = self
+            .response_timeout
+            .unwrap_or(crate::process_isolation::DEFAULT_RESPONSE_TIMEOUT);
+        let slow_command_timeout = self
+            .slow_command_timeout
+            .unwrap_or(crate::process_isolation::DEFAULT_SLOW_COMMAND_TIMEOUT);
         Ok(Vst3Host {
             config: self.config,
             custom_paths: self.custom_paths,
             use_process_isolation: self.use_process_isolation,
             scan_default_paths: self.scan_default_paths,
             helper_path: self.helper_path,
-            response_timeout: self
-                .response_timeout
-                .unwrap_or(crate::process_isolation::DEFAULT_RESPONSE_TIMEOUT),
+            helper_launch_mode: self.helper_launch_mode,
+            response_timeout,
+            slow_command_timeout,
+            helper_stderr_mode: self.helper_stderr_mode,
             auto_recover_plugins: self.auto_recover_plugins,
             auto_recover_max_retries: self.auto_recover_max_retries.unwrap_or(1),
             probe_timeout: self
@@ -885,5 +999,61 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(direct.connection_policy(), ConnectionPolicy::Direct);
+    }
+
+    #[test]
+    fn helper_launch_defaults_to_sidecar_and_configures_self_hosted_and_timeouts() {
+        use crate::process_isolation::{
+            HelperLaunchMode, HelperStderrMode, DEFAULT_DIAGNOSTIC_STDERR_BYTES,
+            DEFAULT_SELF_HOSTED_HELPER_ARG, DEFAULT_SLOW_COMMAND_TIMEOUT,
+        };
+        use std::time::Duration;
+
+        let default_host = Vst3HostBuilder::default().build().unwrap();
+        assert_eq!(default_host.helper_launch_mode, HelperLaunchMode::Sidecar);
+        assert_eq!(
+            default_host.slow_command_timeout,
+            DEFAULT_SLOW_COMMAND_TIMEOUT
+        );
+        assert_eq!(default_host.helper_stderr_mode, HelperStderrMode::Inherit);
+
+        let custom = Vst3HostBuilder::default()
+            .self_hosted_helper()
+            .slow_command_timeout(Duration::from_secs(45))
+            .helper_stderr_mode(HelperStderrMode::CaptureBounded {
+                max_bytes: DEFAULT_DIAGNOSTIC_STDERR_BYTES,
+            })
+            .build()
+            .unwrap();
+        assert_eq!(
+            custom.helper_launch_mode,
+            HelperLaunchMode::SelfHosted {
+                executable: None,
+                args: vec![std::ffi::OsString::from(DEFAULT_SELF_HOSTED_HELPER_ARG)],
+            }
+        );
+        assert_eq!(custom.slow_command_timeout, Duration::from_secs(45));
+        assert_eq!(
+            custom.helper_stderr_mode,
+            HelperStderrMode::CaptureBounded {
+                max_bytes: DEFAULT_DIAGNOSTIC_STDERR_BYTES,
+            }
+        );
+    }
+
+    #[test]
+    fn builder_rejects_empty_self_hosted_helper_args() {
+        assert!(Vst3HostBuilder::default()
+            .self_hosted_helper_with_args::<Vec<&str>, &str>(Vec::new())
+            .build()
+            .is_err());
+        assert!(Vst3HostBuilder::default()
+            .self_hosted_helper_with_args([""])
+            .build()
+            .is_err());
+        assert!(Vst3HostBuilder::default()
+            .self_hosted_helper_executable("/bin/true", Vec::<&str>::new())
+            .build()
+            .is_err());
     }
 }
