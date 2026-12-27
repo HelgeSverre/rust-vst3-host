@@ -12,7 +12,7 @@ use std::path::Path;
 use vst3::Steinberg::IPluginFactory;
 
 #[cfg(target_os = "windows")]
-use libloading::{Library, Symbol};
+use libloading::Library;
 
 /// Function signature for InitDll
 type InitDllFunc = unsafe extern "C" fn() -> bool;
@@ -25,16 +25,16 @@ type GetPluginFactoryFunc = unsafe extern "C" fn() -> *mut IPluginFactory;
 
 /// Windows VST3 module implementation
 pub struct WindowsModule {
-    /// libloading Library handle. Never read directly, but MUST outlive the transmuted
-    /// `'static` symbols below, which point into it. Kept to own its lifetime.
+    /// libloading Library handle. Never read directly, but MUST outlive the function pointers
+    /// below, which point into the loaded DLL. Kept to own its lifetime until `Drop`.
     #[allow(dead_code)]
     library: Library,
     /// Path to the module
     path: std::path::PathBuf,
     /// ExitDll function pointer (for cleanup, if present)
-    exit_dll: Option<Symbol<'static, ExitDllFunc>>,
+    exit_dll: Option<ExitDllFunc>,
     /// GetPluginFactory function pointer
-    get_factory_fn: Symbol<'static, GetPluginFactoryFunc>,
+    get_factory_fn: GetPluginFactoryFunc,
 }
 
 /// Best-effort: read the plugin's PE header and, if its architecture differs from the host's,
@@ -111,6 +111,7 @@ impl WindowsModule {
             // Note: `library.get` returns `libloading::Result`, not the crate's `Result`
             // alias — let it infer rather than annotating with the 1-arg alias.
             log::debug!("Step 2: Looking for InitDll function...");
+            let mut init_dll_called = false;
             let init_dll_result = library.get::<InitDllFunc>(b"InitDll");
             match init_dll_result {
                 Ok(init_dll) => {
@@ -118,6 +119,7 @@ impl WindowsModule {
                     let init_result = init_dll();
                     if init_result {
                         log::debug!("InitDll called successfully");
+                        init_dll_called = true;
                     } else {
                         log::warn!("InitDll returned false");
                         return Err(Error::PluginLoadFailed(
@@ -134,12 +136,10 @@ impl WindowsModule {
 
             // Step 3: Try to get ExitDll function for cleanup (OPTIONAL)
             log::debug!("Step 3: Looking for ExitDll function...");
-            let exit_dll = match library.get::<ExitDllFunc>(b"ExitDll") {
+            let exit_dll: Option<ExitDllFunc> = match library.get::<ExitDllFunc>(b"ExitDll") {
                 Ok(func) => {
                     log::debug!("ExitDll function found (will be called on cleanup)");
-                    // SAFETY: We extend the lifetime to 'static because we're storing this in the struct
-                    // and will ensure it's dropped before the library is unloaded
-                    Some(std::mem::transmute(func))
+                    Some(*func)
                 }
                 Err(_) => {
                     log::debug!(
@@ -151,18 +151,23 @@ impl WindowsModule {
 
             // Step 4: Get GetPluginFactory function (REQUIRED)
             log::debug!("Step 4: Getting GetPluginFactory function...");
-            let get_factory_fn = library
-                .get::<GetPluginFactoryFunc>(b"GetPluginFactory")
-                .map_err(|e| {
-                    Error::PluginLoadFailed(format!("Failed to find GetPluginFactory: {}", e))
-                })?;
+            let get_factory_fn: GetPluginFactoryFunc =
+                match library.get::<GetPluginFactoryFunc>(b"GetPluginFactory") {
+                    Ok(sym) => *sym,
+                    Err(e) => {
+                        if init_dll_called {
+                            if let Some(exit_fn) = exit_dll {
+                                let _ = exit_fn();
+                            }
+                        }
+                        return Err(Error::PluginLoadFailed(format!(
+                            "Failed to find GetPluginFactory: {}",
+                            e
+                        )));
+                    }
+                };
 
             log::debug!("GetPluginFactory function found");
-
-            // SAFETY: We extend the lifetime to 'static because we're storing this in the struct
-            // and will ensure it's dropped before the library is unloaded
-            let get_factory_fn: Symbol<'static, GetPluginFactoryFunc> =
-                std::mem::transmute(get_factory_fn);
 
             log::info!("=== Windows VST3 MODULE LOADING COMPLETE ===");
             log::info!("DLL loaded successfully: {}", path.display());

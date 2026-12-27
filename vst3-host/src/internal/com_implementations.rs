@@ -73,6 +73,14 @@ impl HostApplication {
         self.data_exchange.take_blocks()
     }
 
+    pub fn service_data_exchange(&self) -> usize {
+        self.data_exchange.service_foreground()
+    }
+
+    pub fn data_exchange(&self) -> Arc<super::data_exchange::DataExchangeState> {
+        Arc::clone(&self.data_exchange)
+    }
+
     pub fn shutdown_data_exchange(&self) {
         self.data_exchange.shutdown();
     }

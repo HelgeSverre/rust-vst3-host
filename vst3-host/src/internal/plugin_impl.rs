@@ -1662,20 +1662,16 @@ impl PluginImpl {
             })?;
             log::debug!("Factory wrapped successfully");
 
-            // Factory3 must receive the host context before any class is instantiated. Keep the
-            // same context alive for the complete component/controller lifetime.
+            // `module.get_factory()` already configures `IPluginFactory3::setHostContext` with the
+            // module lease's shared host context (retained until after final module exit), so we
+            // keep `host_app` scoped to this instance's component/controller and data exchange
+            // without overwriting the module-global factory context.
             let host_app = create_host_application();
             let host_ctx = host_app.to_com_ptr::<IHostApplication>();
             let context = host_ctx
                 .as_ref()
                 .map(|p| p.as_ptr() as *mut FUnknown)
                 .unwrap_or(ptr::null_mut());
-            if let Some(factory3) = factory.cast::<IPluginFactory3>() {
-                let result = factory3.setHostContext(context);
-                if result != kResultOk && result != kResultTrue {
-                    log::warn!("IPluginFactory3::setHostContext failed: {result:#x}");
-                }
-            }
             let compatibility = match module_info.as_ref() {
                 Some(module_info) => module_info.compatibility.clone(),
                 None => crate::internal::module_info::read_factory_compatibility(&factory)?,
@@ -1901,6 +1897,7 @@ impl PluginImpl {
             let control = Arc::new(ControlShared {
                 controller: Mutex::new(controller.clone()),
                 deferred: Arc::clone(&deferred_controller_sync),
+                data_exchange: host_app.data_exchange(),
                 dirty: component_handler.dirty_flag(),
                 notifications: component_handler.notification_queue(),
                 spare: Mutex::new(Vec::with_capacity(MAX_HOST_NOTIFICATIONS)),
@@ -3816,6 +3813,10 @@ impl PluginInternal for PluginImpl {
         if let Some(connection) = &self.connection {
             connection.deliver_queued();
         }
+        // Pump foreground VST3 Data Exchange blocks with a bounded per-tick budget and without
+        // diagnostic-copy overhead; delivered before reading restart flags so any restart raised
+        // by a receiver callback is observed on the same tick.
+        let _ = self._host_app.service_data_exchange();
 
         for _ in 0..self.live_controllers.capacity() {
             let Some((channel, controller)) = self.live_controllers.pop() else {
@@ -5002,6 +5003,9 @@ pub(crate) struct ControlShared {
     // control-thread calls and that drop take this lock; the audio thread never does.
     controller: Mutex<Option<ComPtr<IEditController>>>,
     deferred: Arc<ArrayQueue<(u32, f64)>>,
+    // Shared with `HostApplication` so a control link can service foreground VST3 Data Exchange
+    // queues on the UI thread without holding `Plugin` or `controller`.
+    data_exchange: Arc<crate::internal::data_exchange::DataExchangeState>,
     dirty: Arc<AtomicBool>,
     // The handler's request queue (`IComponentHandler2`, `IUnitHandler`, `IProgress`, context
     // menus), behind its own lock, which the plugin takes to push and the audio thread never
@@ -5377,25 +5381,30 @@ impl ControlShared {
         }
     }
 
-    /// Apply the parked values to the controller, oldest first, and return how many. Nothing
+    /// Apply the parked values to the controller, oldest first, and return how many, then pump
+    /// bounded foreground VST3 Data Exchange blocks without holding the controller lock. Nothing
     /// off the control thread, where an `IEditController` call does not belong, or once the
     /// plugin is gone.
     pub(crate) fn service(&self) -> usize {
         if thread::current().id() != self.control_thread {
             return 0;
         }
-        let controller = self
-            .controller
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let Some(controller) = controller.as_ref() else {
-            return 0;
+        let applied = {
+            let controller = self
+                .controller
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let Some(controller) = controller.as_ref() else {
+                return 0;
+            };
+            let mut applied = 0;
+            while let Some((id, value)) = self.deferred.pop() {
+                set_controller_parameter(controller, id, value);
+                applied += 1;
+            }
+            applied
         };
-        let mut applied = 0;
-        while let Some((id, value)) = self.deferred.pop() {
-            set_controller_parameter(controller, id, value);
-            applied += 1;
-        }
+        let _ = self.data_exchange.service_foreground();
         applied
     }
 
@@ -5876,14 +5885,18 @@ impl Drop for PluginImpl {
         let _ = PluginInternal::close_editor(self);
 
         let _ = self.stop_processing();
+
+        if self.is_active {
+            self.set_component_active(false);
+            self.is_active = false;
+        }
+
+        // Flush any remaining data-exchange blocks, join the `vst3-data-exchange` worker thread,
+        // close any queues the processor left open, and drop the plugin receiver reference BEFORE
+        // terminating the component and before `_module` is dropped/unloaded.
         self._host_app.shutdown_data_exchange();
 
         unsafe {
-            if self.is_active {
-                self.set_component_active(false);
-                self.is_active = false;
-            }
-
             terminate_component(
                 &self.component,
                 self.controller.as_ref(),
@@ -6614,6 +6627,7 @@ mod midi_mapping_cache_tests {
         Arc::new(ControlShared {
             controller: Mutex::new(None),
             deferred: Arc::new(ArrayQueue::new(4)),
+            data_exchange: crate::internal::data_exchange::DataExchangeState::new(),
             dirty: Arc::new(AtomicBool::new(false)),
             notifications: Arc::new(Mutex::new(Vec::new())),
             spare: Mutex::new(Vec::with_capacity(MAX_HOST_NOTIFICATIONS)),
@@ -7174,6 +7188,7 @@ mod editor_edit_drain_tests {
         ControlShared {
             controller: Mutex::new(controller),
             deferred: Arc::new(ArrayQueue::new(4)),
+            data_exchange: crate::internal::data_exchange::DataExchangeState::new(),
             dirty: Arc::new(AtomicBool::new(false)),
             notifications: Arc::new(Mutex::new(Vec::new())),
             spare: Mutex::new(Vec::with_capacity(MAX_HOST_NOTIFICATIONS)),
@@ -7201,6 +7216,173 @@ mod editor_edit_drain_tests {
         assert_eq!(off_thread, 0);
         assert_eq!(shared.service(), 0, "a dropped controller was called");
         assert_eq!(shared.deferred.len(), 1, "a parked value was consumed");
+    }
+
+    /// `ControlShared::service()` pumps foreground VST3 Data Exchange blocks on the control thread
+    /// without holding the controller lock across receiver callbacks and without copying blocks
+    /// into the diagnostic snapshot sink.
+    #[test]
+    fn a_link_services_foreground_data_exchange_without_holding_controller_lock() {
+        struct ControllerAndReceiver {
+            received: Arc<Mutex<Vec<Vec<u8>>>>,
+            shared_ref: Arc<std::sync::OnceLock<std::sync::Weak<ControlShared>>>,
+            lock_was_free: Arc<AtomicBool>,
+        }
+
+        impl vst3::Class for ControllerAndReceiver {
+            type Interfaces = (IPluginBase, IEditController, IDataExchangeReceiver);
+        }
+
+        impl IPluginBaseTrait for ControllerAndReceiver {
+            unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+                kResultOk
+            }
+            unsafe fn terminate(&self) -> tresult {
+                kResultOk
+            }
+        }
+
+        impl IEditControllerTrait for ControllerAndReceiver {
+            unsafe fn setComponentState(&self, _state: *mut IBStream) -> tresult {
+                kResultOk
+            }
+            unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+                kResultOk
+            }
+            unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+                kResultOk
+            }
+            unsafe fn getParameterCount(&self) -> int32 {
+                0
+            }
+            unsafe fn getParameterInfo(&self, _index: int32, _info: *mut ParameterInfo) -> tresult {
+                kInvalidArgument
+            }
+            unsafe fn getParamStringByValue(
+                &self,
+                _id: ParamID,
+                _value: ParamValue,
+                _string: *mut String128,
+            ) -> tresult {
+                kNotImplemented
+            }
+            unsafe fn getParamValueByString(
+                &self,
+                _id: ParamID,
+                _string: *mut TChar,
+                _value: *mut ParamValue,
+            ) -> tresult {
+                kNotImplemented
+            }
+            unsafe fn normalizedParamToPlain(&self, _id: ParamID, value: ParamValue) -> ParamValue {
+                value
+            }
+            unsafe fn plainParamToNormalized(&self, _id: ParamID, value: ParamValue) -> ParamValue {
+                value
+            }
+            unsafe fn getParamNormalized(&self, _id: ParamID) -> ParamValue {
+                0.0
+            }
+            unsafe fn setParamNormalized(&self, _id: ParamID, _value: ParamValue) -> tresult {
+                kResultOk
+            }
+            unsafe fn setComponentHandler(&self, _handler: *mut IComponentHandler) -> tresult {
+                kResultOk
+            }
+            unsafe fn createView(&self, _name: FIDString) -> *mut IPlugView {
+                ptr::null_mut()
+            }
+        }
+
+        impl IDataExchangeReceiverTrait for ControllerAndReceiver {
+            unsafe fn queueOpened(
+                &self,
+                _user_context_id: DataExchangeUserContextID,
+                _block_size: uint32,
+                dispatch_on_background_thread: *mut TBool,
+            ) {
+                if !dispatch_on_background_thread.is_null() {
+                    *dispatch_on_background_thread = 0;
+                }
+            }
+            unsafe fn queueClosed(&self, _user_context_id: DataExchangeUserContextID) {}
+            unsafe fn onDataExchangeBlocksReceived(
+                &self,
+                _user_context_id: DataExchangeUserContextID,
+                num_blocks: uint32,
+                blocks: *mut vst3::Steinberg::Vst::DataExchangeBlock,
+                on_background_thread: TBool,
+            ) {
+                assert_eq!(on_background_thread, 0);
+                let free = self
+                    .shared_ref
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_some_and(|shared| shared.controller.try_lock().is_ok());
+                self.lock_was_free.store(free, Ordering::Release);
+                let slice = std::slice::from_raw_parts(blocks, num_blocks as usize);
+                for block in slice {
+                    let data =
+                        std::slice::from_raw_parts(block.data.cast::<u8>(), block.size as usize)
+                            .to_vec();
+                    self.received.lock().unwrap().push(data);
+                }
+            }
+        }
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let lock_was_free = Arc::new(AtomicBool::new(false));
+        let shared_ref = Arc::new(std::sync::OnceLock::new());
+        let mock = ComWrapper::new(ControllerAndReceiver {
+            received: Arc::clone(&received),
+            shared_ref: Arc::clone(&shared_ref),
+            lock_was_free: Arc::clone(&lock_was_free),
+        });
+        let controller = mock.to_com_ptr::<IEditController>();
+        let receiver = mock.to_com_ptr::<IDataExchangeReceiver>();
+
+        let shared = Arc::new(control(controller));
+        let _ = shared_ref.set(Arc::downgrade(&shared));
+        let proc_ptr = ptr::NonNull::<IAudioProcessor>::dangling().as_ptr();
+        shared.data_exchange.configure(proc_ptr, receiver);
+
+        let mut qid = InvalidDataExchangeQueueID;
+        assert_eq!(
+            unsafe {
+                shared
+                    .data_exchange
+                    .open_queue(proc_ptr, 8, 2, 8, 99, &mut qid)
+            },
+            kResultTrue
+        );
+        shared.data_exchange.set_active(true);
+        shared.data_exchange.enter_process();
+        let mut raw = vst3::Steinberg::Vst::DataExchangeBlock {
+            data: ptr::null_mut(),
+            size: 0,
+            blockID: InvalidDataExchangeBlockID,
+        };
+        assert_eq!(
+            unsafe { shared.data_exchange.lock_block(qid, &mut raw) },
+            kResultTrue
+        );
+        unsafe {
+            ptr::copy_nonoverlapping(b"LINKDATA".as_ptr(), raw.data.cast::<u8>(), 8);
+        }
+        assert_eq!(
+            shared.data_exchange.free_block(qid, raw.blockID, true),
+            kResultTrue
+        );
+        shared.data_exchange.leave_process();
+
+        // Service via ControlShared: deferred param count is 0, foreground block is delivered,
+        // and no diagnostic snapshot was copied.
+        assert_eq!(shared.service(), 0);
+        assert!(lock_was_free.load(Ordering::Acquire));
+        assert_eq!(*received.lock().unwrap(), vec![b"LINKDATA".to_vec()]);
+        assert!(shared.data_exchange.take_blocks().is_empty());
+
+        shared.data_exchange.shutdown();
     }
 
     /// The dirty flag is taken once per raise. Breaks by a take that does not clear it.

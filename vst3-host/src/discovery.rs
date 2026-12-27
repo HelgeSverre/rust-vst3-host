@@ -161,31 +161,16 @@ pub fn get_plugin_compatibility(path: &Path) -> Result<Vec<ClassCompatibility>> 
         return Ok(module_info.compatibility);
     }
 
-    use vst3::{ComPtr, Steinberg::Vst::IHostApplication, Steinberg::*};
+    use vst3::{ComPtr, Steinberg::*};
     unsafe {
-        // Declared first so it outlives the module and factory — see `get_plugin_info` for
-        // why `setHostContext` makes this ordering load-bearing.
-        let host_app = crate::internal::com_implementations::create_host_application();
-        let host_ctx = host_app.to_com_ptr::<IHostApplication>();
-        let context = host_ctx
-            .as_ref()
-            .map(|pointer| pointer.as_ptr() as *mut FUnknown)
-            .unwrap_or(ptr::null_mut());
-
+        // `module.get_factory()` configures `IPluginFactory3::setHostContext` with the shared
+        // module lease's retained host context so a probe cannot overwrite an active instance's
+        // module-global context pointer.
         let module = crate::internal::module_loader::load_module(path)?;
         let factory_ptr = module.get_factory()?;
         let factory = ComPtr::<IPluginFactory>::from_raw(factory_ptr).ok_or_else(|| {
             crate::Error::PluginLoadFailed("Failed to create factory ComPtr".to_string())
         })?;
-        if let Some(factory3) = factory.cast::<IPluginFactory3>() {
-            let result = factory3.setHostContext(context);
-            if result != kResultOk && result != kResultTrue {
-                log::warn!(
-                    "IPluginFactory3::setHostContext failed during compatibility discovery: \
-                     {result:#x}"
-                );
-            }
-        }
         crate::internal::module_info::read_factory_compatibility(&factory)
     }
 }
@@ -427,7 +412,8 @@ pub fn get_plugin_info(path: &Path) -> Result<PluginInfo> {
             .map(|p| p.as_ptr() as *mut FUnknown)
             .unwrap_or(ptr::null_mut());
 
-        // Load the module using our VST3-compliant module loader
+        // Load the module using our shared VST3 module loader; `get_factory()` binds the
+        // module-scoped `IPluginFactory3` host context without clobbering any active instance.
         let module = crate::internal::module_loader::load_module(path)?;
 
         // Get factory using the proper VST3 loading sequence
@@ -436,12 +422,6 @@ pub fn get_plugin_info(path: &Path) -> Result<PluginInfo> {
         let factory = ComPtr::<IPluginFactory>::from_raw(factory_ptr).ok_or_else(|| {
             crate::Error::PluginLoadFailed("Failed to create factory ComPtr".to_string())
         })?;
-        if let Some(factory3) = factory.cast::<IPluginFactory3>() {
-            let result = factory3.setHostContext(context);
-            if result != kResultOk && result != kResultTrue {
-                log::warn!("IPluginFactory3::setHostContext failed during discovery: {result:#x}");
-            }
-        }
 
         // Get factory info
         let mut factory_info: PFactoryInfo = std::mem::zeroed();
@@ -629,31 +609,15 @@ pub struct FactoryClasses {
 /// Returns an error if the module cannot be loaded or does not expose a factory. An empty
 /// class list is not an error: a factory is allowed to export nothing.
 pub fn list_plugin_classes(path: &Path) -> Result<FactoryClasses> {
-    use vst3::{ComPtr, Steinberg::Vst::IHostApplication, Steinberg::*};
+    use vst3::{ComPtr, Steinberg::*};
 
     unsafe {
-        // Declared first so it outlives the module and factory — see `get_plugin_info` for
-        // why `setHostContext` makes this ordering load-bearing.
-        let host_app = crate::internal::com_implementations::create_host_application();
-        let host_ctx = host_app.to_com_ptr::<IHostApplication>();
-        let context = host_ctx
-            .as_ref()
-            .map(|pointer| pointer.as_ptr() as *mut FUnknown)
-            .unwrap_or(ptr::null_mut());
-
+        // `module.get_factory()` binds the shared module lease's retained factory host context.
         let module = crate::internal::module_loader::load_module(path)?;
         let factory_ptr = module.get_factory()?;
         let factory = ComPtr::<IPluginFactory>::from_raw(factory_ptr).ok_or_else(|| {
             crate::Error::PluginLoadFailed("Failed to create factory ComPtr".to_string())
         })?;
-        if let Some(factory3) = factory.cast::<IPluginFactory3>() {
-            let result = factory3.setHostContext(context);
-            if result != kResultOk && result != kResultTrue {
-                log::warn!(
-                    "IPluginFactory3::setHostContext failed while listing classes: {result:#x}"
-                );
-            }
-        }
 
         let mut fi: PFactoryInfo = std::mem::zeroed();
         factory.getFactoryInfo(&mut fi);
@@ -799,15 +763,6 @@ pub fn get_detailed_plugin_info(path: &Path) -> Result<DetailedPluginInfo> {
         let factory = ComPtr::<IPluginFactory>::from_raw(factory_ptr).ok_or_else(|| {
             crate::Error::PluginLoadFailed("Failed to create factory ComPtr".to_string())
         })?;
-        if let Some(factory3) = factory.cast::<IPluginFactory3>() {
-            let result = factory3.setHostContext(context);
-            if result != kResultOk && result != kResultTrue {
-                log::warn!(
-                    "IPluginFactory3::setHostContext failed during detailed discovery: \
-                     {result:#x}"
-                );
-            }
-        }
         let compatibility = match module_info.as_ref() {
             Some(module_info) => module_info.compatibility.clone(),
             None => crate::internal::module_info::read_factory_compatibility(&factory)?,
