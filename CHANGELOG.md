@@ -38,6 +38,8 @@ All notable changes to `vst3-host` are documented here. The format is based on
 
 ### Fixed
 
+- **Plugin factory lifetime through teardown** ([#28], contributed by [SaadAttieh]):
+  - Kept the `IPluginFactory` COM reference alive on `PluginImpl` until after component/controller teardown and release, immediately before the module is unloaded. Closing a Waves plugin (`WaveShell1-VST3 14.19` on Windows) previously often crashed with an access violation when `terminate()` touched the already-released factory.
 - **Linux unload segfaults & shared module leases** ([#27], [#29]):
   - Kept loaded Linux `.so` modules mapped across unload after `ModuleExit` so plugin background threads outliving `ModuleExit` never fault on unmapped code, and joined the `vst3-data-exchange` worker inside `DataExchangeState::shutdown()` before module drop.
   - Shared VST3 module leases per canonical binary path with a retained module-scoped `ModuleHostContext` across instances so scans/probes or secondary classes cannot unload active code or drop factory host context prematurely.
@@ -1055,8 +1057,10 @@ offline audio I/O, richer process isolation, metering, and a much more capable i
 [#21]: https://github.com/HelgeSverre/rust-vst3-host/pull/21
 [#24]: https://github.com/HelgeSverre/rust-vst3-host/pull/24
 [#25]: https://github.com/HelgeSverre/rust-vst3-host/issues/25
+[#28]: https://github.com/HelgeSverre/rust-vst3-host/pull/28
 [jasonstaczek]: https://github.com/jasonstaczek
 [TY17-write]: https://github.com/TY17-write
 [pchdev]: https://github.com/pchdev
 [Rodvader8]: https://github.com/Rodvader8
 [mikerodd]: https://github.com/mikerodd
+[SaadAttieh]: https://github.com/SaadAttieh

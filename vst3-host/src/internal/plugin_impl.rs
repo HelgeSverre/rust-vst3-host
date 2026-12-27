@@ -1077,6 +1077,13 @@ pub struct PluginImpl {
     #[cfg(target_os = "linux")]
     run_loop: Arc<Mutex<RunLoopRegistry>>,
 
+    // Plugin factory, held for the plugin's lifetime: WaveShell appears to use its factory in
+    // `terminate()` without holding a reference of its own. Declared after the other plugin-side
+    // COM references and before `_module`, so it is released last but while the module is loaded.
+    // `Option` only so unit-test fixtures built from stub modules do not need a dummy factory;
+    // every real `PluginImpl::load` stores `Some(factory)`.
+    _factory: Option<ComPtr<IPluginFactory>>,
+
     // VST3 module handle (kept alive). Declared after every plugin-side COM reference above so
     // those are released while the module's vtables still exist, and before `_host_app` below.
     _module: Box<dyn VstModule>,
@@ -3012,17 +3019,36 @@ impl PluginImpl {
         // bundle has no moduleinfo.json.
         let module_info = crate::internal::module_info::read(path)?;
 
-        unsafe {
-            log::info!("=== PLUGIN LOADING START ===");
-            log::info!("Loading plugin from: {}", path.display());
+        // Load the VST3 module using platform-specific loader.
+        log::info!("=== PLUGIN LOADING START ===");
+        log::info!("Loading plugin from: {}", path.display());
+        log::debug!("Step 1: Loading VST3 module...");
+        let module = load_module(path)?;
+        log::debug!("VST3 module loaded successfully");
 
-            // Load the VST3 module using platform-specific loader. Declared first so it drops
-            // LAST: everything below lives in the module's address space, and the COM teardown
+        Self::load_from_module(
+            path,
+            module,
+            requested_class_id.as_deref(),
+            module_info.as_ref(),
+            connection_policy,
+            editor_probe_policy,
+        )
+    }
+
+    fn load_from_module(
+        path: &std::path::Path,
+        module: Box<dyn VstModule>,
+        requested_class_id: Option<&str>,
+        module_info: Option<&crate::discovery::ModuleInfo>,
+        connection_policy: crate::host::ConnectionPolicy,
+        editor_probe_policy: EditorProbePolicy,
+    ) -> Result<Self> {
+        unsafe {
+            // `module` is owned in this frame and moved into `PluginImpl::_module` last:
+            // everything below lives in the module's address space, and the COM teardown
             // (whether via `InitializedComponent` or `Drop for PluginImpl`) must complete before
             // the module unmaps.
-            log::debug!("Step 1: Loading VST3 module...");
-            let module = load_module(path)?;
-            log::debug!("VST3 module loaded successfully");
 
             // Get factory from module
             log::debug!("Step 2: Getting factory from module...");
@@ -3052,14 +3078,13 @@ impl PluginImpl {
                 .as_ref()
                 .map(|p| p.as_ptr() as *mut FUnknown)
                 .unwrap_or(ptr::null_mut());
-            let compatibility = match module_info.as_ref() {
+            let compatibility = match module_info {
                 Some(module_info) => module_info.compatibility.clone(),
                 None => crate::internal::module_info::read_factory_compatibility(&factory)?,
             };
-            let target_class_id = match requested_class_id.as_deref() {
+            let target_class_id = match requested_class_id {
                 Some(requested) if module_info.is_some() => Some(
                     module_info
-                        .as_ref()
                         .and_then(|module_info| module_info.resolve_class_id(requested))
                         .ok_or_else(|| {
                             Error::PluginLoadFailed(format!(
@@ -3379,6 +3404,7 @@ impl PluginImpl {
                 output_events_owned: Arc::new(ArrayQueue::new(MAX_OUTPUT_MIDI)),
                 #[cfg(target_os = "linux")]
                 run_loop,
+                _factory: Some(factory),
                 _module: module,
                 _host_app: host_app,
                 control_thread: thread::current().id(),
@@ -10713,6 +10739,7 @@ mod transport_midi_fixture_tests {
             output_events_owned: Arc::new(ArrayQueue::new(16)),
             #[cfg(target_os = "linux")]
             run_loop,
+            _factory: None,
             _module: Box::new(StubModule(PathBuf::from("/fake/recording.vst3"))),
             _host_app: host_app,
             control_thread: thread::current().id(),
@@ -11851,6 +11878,7 @@ mod transport_midi_fixture_tests {
             output_events_owned: Arc::new(ArrayQueue::new(16)),
             #[cfg(target_os = "linux")]
             run_loop: Arc::new(Mutex::new(RunLoopRegistry::default())),
+            _factory: None,
             _module: Box::new(StubModule(PathBuf::from("/fake/param_control.vst3"))),
             _host_app: host_app,
             control_thread: thread::current().id(),
@@ -13017,6 +13045,7 @@ mod linux_run_loop_dispatch_tests {
                 chunk_events: Vec::new(),
                 output_events_owned: Arc::new(ArrayQueue::new(16)),
                 run_loop,
+                _factory: None,
                 _module: Box::new(DropOrderModule {
                     path: PathBuf::from("/fake/runloop-fixture.vst3"),
                     log: drop_log.clone(),
@@ -14433,6 +14462,7 @@ mod audio_topology_fixture_tests {
             output_events_owned: Arc::new(ArrayQueue::new(16)),
             #[cfg(target_os = "linux")]
             run_loop: Arc::new(Mutex::new(RunLoopRegistry::default())),
+            _factory: None,
             _module: Box::new(StubModule(PathBuf::from("/fake/topology.vst3"))),
             _host_app: host_app,
             control_thread: thread::current().id(),
@@ -15181,6 +15211,291 @@ mod audio_topology_fixture_tests {
         assert_eq!(
             eager_plugin.editor_capability(),
             EditorCapability::Supported
+        );
+    }
+
+    #[test]
+    fn plugin_factory_outlives_terminate_and_drops_before_module() {
+        struct FactoryLifetimeComponent {
+            factory_alive: Arc<AtomicBool>,
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl Class for FactoryLifetimeComponent {
+            type Interfaces = (IComponent, IAudioProcessor);
+        }
+
+        impl Drop for FactoryLifetimeComponent {
+            fn drop(&mut self) {
+                assert!(
+                    self.factory_alive.load(Ordering::Acquire),
+                    "IPluginFactory must still be alive when IComponent drops"
+                );
+                self.events.lock().unwrap().push("component_drop");
+            }
+        }
+
+        impl IPluginBaseTrait for FactoryLifetimeComponent {
+            unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+                kResultOk
+            }
+
+            unsafe fn terminate(&self) -> tresult {
+                assert!(
+                    self.factory_alive.load(Ordering::Acquire),
+                    "IPluginFactory must still be alive during IComponent::terminate"
+                );
+                self.events.lock().unwrap().push("component_terminate");
+                kResultOk
+            }
+        }
+
+        impl IComponentTrait for FactoryLifetimeComponent {
+            unsafe fn getControllerClassId(&self, _class_id: *mut TUID) -> tresult {
+                kNotImplemented
+            }
+
+            unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
+                kResultOk
+            }
+
+            unsafe fn getBusCount(&self, _type: MediaType, _dir: BusDirection) -> int32 {
+                0
+            }
+
+            unsafe fn getBusInfo(
+                &self,
+                _type: MediaType,
+                _dir: BusDirection,
+                _index: int32,
+                _bus: *mut BusInfo,
+            ) -> tresult {
+                kInvalidArgument
+            }
+
+            unsafe fn getRoutingInfo(
+                &self,
+                _in_info: *mut RoutingInfo,
+                _out_info: *mut RoutingInfo,
+            ) -> tresult {
+                kNotImplemented
+            }
+
+            unsafe fn activateBus(
+                &self,
+                _type: MediaType,
+                _dir: BusDirection,
+                _index: int32,
+                _state: TBool,
+            ) -> tresult {
+                kResultOk
+            }
+
+            unsafe fn setActive(&self, _state: TBool) -> tresult {
+                kResultOk
+            }
+
+            unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+                kNotImplemented
+            }
+
+            unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+                kNotImplemented
+            }
+        }
+
+        impl IAudioProcessorTrait for FactoryLifetimeComponent {
+            unsafe fn setBusArrangements(
+                &self,
+                _inputs: *mut SpeakerArrangement,
+                _num_ins: int32,
+                _outputs: *mut SpeakerArrangement,
+                _num_outs: int32,
+            ) -> tresult {
+                kResultOk
+            }
+
+            unsafe fn getBusArrangement(
+                &self,
+                _dir: BusDirection,
+                _index: int32,
+                _arr: *mut SpeakerArrangement,
+            ) -> tresult {
+                kInvalidArgument
+            }
+
+            unsafe fn canProcessSampleSize(&self, symbolic_sample_size: int32) -> tresult {
+                if symbolic_sample_size == SymbolicSampleSizes_::kSample32 as int32 {
+                    kResultTrue
+                } else {
+                    kResultFalse
+                }
+            }
+
+            unsafe fn getLatencySamples(&self) -> uint32 {
+                0
+            }
+
+            unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+                kResultOk
+            }
+
+            unsafe fn setProcessing(&self, _state: TBool) -> tresult {
+                kResultOk
+            }
+
+            unsafe fn process(&self, _data: *mut ProcessData) -> tresult {
+                kResultOk
+            }
+
+            unsafe fn getTailSamples(&self) -> uint32 {
+                0
+            }
+        }
+
+        struct FactoryLifetimeFactory {
+            factory_alive: Arc<AtomicBool>,
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl Class for FactoryLifetimeFactory {
+            type Interfaces = (IPluginFactory,);
+        }
+
+        impl Drop for FactoryLifetimeFactory {
+            fn drop(&mut self) {
+                self.factory_alive.store(false, Ordering::Release);
+                self.events.lock().unwrap().push("factory_drop");
+            }
+        }
+
+        impl IPluginFactoryTrait for FactoryLifetimeFactory {
+            unsafe fn getFactoryInfo(&self, info: *mut PFactoryInfo) -> tresult {
+                if info.is_null() {
+                    return kInvalidArgument;
+                }
+                let info = &mut *info;
+                *info = std::mem::zeroed();
+                for (dst, &byte) in info.vendor.iter_mut().zip(b"MockVendor\0") {
+                    *dst = byte as char8;
+                }
+                kResultOk
+            }
+
+            unsafe fn countClasses(&self) -> int32 {
+                1
+            }
+
+            unsafe fn getClassInfo(&self, index: int32, info: *mut PClassInfo) -> tresult {
+                if index != 0 || info.is_null() {
+                    return kInvalidArgument;
+                }
+                let info = &mut *info;
+                *info = std::mem::zeroed();
+                info.cid = [0x28 as char8; 16];
+                info.cardinality = PClassInfo_::ClassCardinality_::kManyInstances as int32;
+                for (dst, &byte) in info.category.iter_mut().zip(b"Audio Module Class\0") {
+                    *dst = byte as char8;
+                }
+                for (dst, &byte) in info.name.iter_mut().zip(b"FactoryLifetimeMock\0") {
+                    *dst = byte as char8;
+                }
+                kResultOk
+            }
+
+            unsafe fn createInstance(
+                &self,
+                _cid: FIDString,
+                _iid: FIDString,
+                obj: *mut *mut std::ffi::c_void,
+            ) -> tresult {
+                if obj.is_null() {
+                    return kInvalidArgument;
+                }
+                let component = ComWrapper::new(FactoryLifetimeComponent {
+                    factory_alive: Arc::clone(&self.factory_alive),
+                    events: Arc::clone(&self.events),
+                });
+                let ptr = component
+                    .to_com_ptr::<IComponent>()
+                    .expect("mock implements IComponent")
+                    .into_raw();
+                *obj = ptr.cast();
+                kResultOk
+            }
+        }
+
+        struct FactoryLifetimeModule {
+            path: PathBuf,
+            factory_alive: Arc<AtomicBool>,
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl VstModule for FactoryLifetimeModule {
+            fn get_factory(&self) -> Result<*mut IPluginFactory> {
+                self.factory_alive.store(true, Ordering::Release);
+                let factory = ComWrapper::new(FactoryLifetimeFactory {
+                    factory_alive: Arc::clone(&self.factory_alive),
+                    events: Arc::clone(&self.events),
+                });
+                Ok(factory
+                    .to_com_ptr::<IPluginFactory>()
+                    .expect("mock implements IPluginFactory")
+                    .into_raw())
+            }
+
+            fn path(&self) -> &Path {
+                &self.path
+            }
+        }
+
+        impl Drop for FactoryLifetimeModule {
+            fn drop(&mut self) {
+                assert!(
+                    !self.factory_alive.load(Ordering::Acquire),
+                    "IPluginFactory must be released before VstModule unloads"
+                );
+                self.events.lock().unwrap().push("module_drop");
+            }
+        }
+
+        let factory_alive = Arc::new(AtomicBool::new(false));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let module = FactoryLifetimeModule {
+            path: PathBuf::from("/fake/factory-lifetime.vst3"),
+            factory_alive: Arc::clone(&factory_alive),
+            events: Arc::clone(&events),
+        };
+
+        let plugin = PluginImpl::load_from_module(
+            Path::new("/fake/factory-lifetime.vst3"),
+            Box::new(module),
+            None,
+            None,
+            crate::host::ConnectionPolicy::Proxy,
+            EditorProbePolicy::Lazy,
+        )
+        .expect("mock plugin should load");
+
+        assert!(
+            factory_alive.load(Ordering::Acquire),
+            "IPluginFactory must remain alive after PluginImpl::load completes"
+        );
+
+        drop(plugin);
+
+        assert!(
+            !factory_alive.load(Ordering::Acquire),
+            "IPluginFactory must be released when PluginImpl drops"
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "component_terminate",
+                "component_drop",
+                "factory_drop",
+                "module_drop",
+            ]
         );
     }
 }
