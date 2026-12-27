@@ -36,12 +36,16 @@ impl Default for ProgressState {
 
 pub struct HostApplication {
     data_exchange: Arc<super::data_exchange::DataExchangeState>,
+    #[cfg(target_os = "linux")]
+    run_loop: Arc<Mutex<RunLoopRegistry>>,
 }
 
 impl Default for HostApplication {
     fn default() -> Self {
         Self {
             data_exchange: super::data_exchange::DataExchangeState::new(),
+            #[cfg(target_os = "linux")]
+            run_loop: Arc::new(Mutex::new(RunLoopRegistry::new())),
         }
     }
 }
@@ -86,8 +90,38 @@ impl HostApplication {
     pub fn shutdown_data_exchange(&self) {
         self.data_exchange.shutdown();
     }
+
+    /// Share this host context's Linux `IRunLoop` registry with the plugin's
+    /// `HostPlugFrame` and `ControlShared` so both host-context and editor
+    /// registrations are serviced together via `service_run_loop`.
+    #[cfg(target_os = "linux")]
+    pub fn run_loop(&self) -> Arc<Mutex<RunLoopRegistry>> {
+        Arc::clone(&self.run_loop)
+    }
+
+    /// Close the Linux `IRunLoop` registry and release all retained plugin
+    /// event/timer handler COM pointers before the plugin module unloads.
+    #[cfg(target_os = "linux")]
+    pub fn shutdown_run_loop(&self) {
+        shutdown_run_loop(&self.run_loop);
+    }
 }
 
+#[cfg(target_os = "linux")]
+impl Class for HostApplication {
+    // The standard SDK host context implements IHostApplication, IPlugInterfaceSupport,
+    // IDataExchangeHandler, and (on Linux) Steinberg::Linux::IRunLoop so plugins can
+    // register background timers and file descriptors via the host context as well as
+    // through IPlugFrame.
+    type Interfaces = (
+        IHostApplication,
+        IPlugInterfaceSupport,
+        IDataExchangeHandler,
+        vst3::Steinberg::Linux::IRunLoop,
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
 impl Class for HostApplication {
     // The standard SDK host context implements both IHostApplication and
     // IPlugInterfaceSupport; plugins query the context for either.
@@ -96,6 +130,44 @@ impl Class for HostApplication {
         IPlugInterfaceSupport,
         IDataExchangeHandler,
     );
+}
+
+#[cfg(target_os = "linux")]
+impl vst3::Steinberg::Linux::IRunLoopTrait for HostApplication {
+    unsafe fn registerEventHandler(
+        &self,
+        handler: *mut vst3::Steinberg::Linux::IEventHandler,
+        fd: vst3::Steinberg::Linux::FileDescriptor,
+    ) -> tresult {
+        register_run_loop_event_handler(&self.run_loop, handler, fd, RunLoopOwner::HostContext)
+    }
+
+    unsafe fn unregisterEventHandler(
+        &self,
+        handler: *mut vst3::Steinberg::Linux::IEventHandler,
+    ) -> tresult {
+        unregister_run_loop_event_handler(&self.run_loop, handler)
+    }
+
+    unsafe fn registerTimer(
+        &self,
+        handler: *mut vst3::Steinberg::Linux::ITimerHandler,
+        milliseconds: vst3::Steinberg::Linux::TimerInterval,
+    ) -> tresult {
+        register_run_loop_timer(
+            &self.run_loop,
+            handler,
+            milliseconds,
+            RunLoopOwner::HostContext,
+        )
+    }
+
+    unsafe fn unregisterTimer(
+        &self,
+        handler: *mut vst3::Steinberg::Linux::ITimerHandler,
+    ) -> tresult {
+        unregister_run_loop_timer(&self.run_loop, handler)
+    }
 }
 
 impl IPlugInterfaceSupportTrait for HostApplication {
@@ -1992,31 +2064,298 @@ pub fn create_state_restore_stream(
 }
 
 // --- Linux IRunLoop ------------------------------------------------------
-// VSTGUI-based editors (and most non-JUCE plugin UIs) strictly require the
-// host frame to also implement `Steinberg::Linux::IRunLoop`: the view
-// registers file-descriptor event handlers (its X11 connection) and
-// periodic timers with the host, and paints/responds ONLY when the host
-// services them. Without this the editor attaches but stays black. The host
-// must call `Plugin::service_run_loop()` on its UI thread regularly (every
-// frame) while an editor is open.
+// VSTGUI-based editors (and most non-JUCE plugin UIs) require the host frame
+// (`HostPlugFrame`) to implement `Steinberg::Linux::IRunLoop`, and some
+// plugins also query `Steinberg::Linux::IRunLoop` directly from the host
+// application context (`HostApplication`) during `initialize()` for
+// component/controller timers and file descriptors. Both COM interfaces share
+// one `RunLoopRegistry`, serviced on the host UI thread through
+// `Plugin::service_run_loop()` / `ControlLink::service_run_loop()`.
 
-/// What a plugin's editor registered with the host's run loop, shared
-/// between the frame (registration, called by the plugin during attach) and
-/// the plugin impl (servicing, driven by the host each UI frame).
-#[cfg(target_os = "linux")]
-pub struct RunLoopRegistry {
-    pub handlers: Vec<(
-        vst3::ComPtr<vst3::Steinberg::Linux::IEventHandler>,
-        vst3::Steinberg::Linux::FileDescriptor,
-    )>,
-    pub timers: Vec<RunLoopTimer>,
+/// Maximum concurrently registered Linux `IRunLoop` file-descriptor handlers.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const MAX_RUN_LOOP_HANDLERS: usize = 256;
+
+/// Maximum concurrently registered Linux `IRunLoop` timers.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const MAX_RUN_LOOP_TIMERS: usize = 256;
+
+/// Maximum due timers fired in a single `service_run_loop()` tick.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const MAX_RUN_LOOP_TIMERS_PER_TICK: usize = 64;
+
+/// Maximum file-descriptor handlers notified in a single `service_run_loop()` tick.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const MAX_RUN_LOOP_HANDLERS_PER_TICK: usize = 64;
+
+/// Classification of a file descriptor registered with Linux `IRunLoop`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) enum RunLoopFdKind {
+    /// Connected to an X11 server (local `/tmp/.X11-unix/X<n>` filesystem or
+    /// abstract Unix socket, a custom `DISPLAY` Unix socket path, or a TCP
+    /// stream peer matching `DISPLAY`'s `6000 + display` port).
+    ///
+    /// XCB/Xlib clients (notably VSTGUI) read incoming wire events into an
+    /// internal userspace queue during synchronous round trips, leaving no
+    /// unread bytes in the kernel socket buffer while expose/repaint events
+    /// are still waiting for `IEventHandler::onFDIsSet`.
+    X11Connection,
+    /// Any other descriptor (pipe, eventfd, timerfd, IPC socketpair, arbitrary
+    /// Unix/TCP/UDP socket). Only dispatched when `poll()` reports readiness so
+    /// unreadable descriptors never spin or block the UI thread.
+    Other,
+}
+
+/// Target parsed from an X11 `DISPLAY` environment string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum X11DisplayTarget<'a> {
+    /// Local Unix socket display number (`:0`, `:99.0`, `unix/:0`).
+    UnixDisplay(u16),
+    /// Explicit Unix domain socket path (e.g. `/tmp/custom-x11-sock`).
+    UnixPath(&'a str),
+    /// TCP X11 server port (`6000 + display`, e.g. `localhost:10.0` -> `6010`).
+    TcpPort(u16),
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_x11_display_target(display: &str) -> Option<X11DisplayTarget<'_>> {
+    let display = display.trim();
+    if display.is_empty() {
+        return None;
+    }
+    if display.starts_with('/') {
+        return Some(X11DisplayTarget::UnixPath(display));
+    }
+    let (host, rest) = display.rsplit_once(':')?;
+    let mut parts = rest.split('.');
+    let display_str = parts.next()?;
+    if display_str.is_empty() || !display_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(screen_str) = parts.next() {
+        if screen_str.is_empty() || !screen_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    let display_num: u16 = display_str.parse().ok()?;
+
+    if host.is_empty()
+        || host.eq_ignore_ascii_case("unix")
+        || host.eq_ignore_ascii_case("unix/")
+        || host.eq_ignore_ascii_case("local/")
+    {
+        return Some(X11DisplayTarget::UnixDisplay(display_num));
+    }
+
+    let host_without_proto = host
+        .strip_prefix("tcp/")
+        .or_else(|| host.strip_prefix("inet/"))
+        .or_else(|| host.strip_prefix("inet6/"))
+        .unwrap_or(host);
+    if host_without_proto.is_empty() {
+        return None;
+    }
+    let port = 6000u16.checked_add(display_num)?;
+    Some(X11DisplayTarget::TcpPort(port))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_standard_x11_unix_path(path: &[u8]) -> bool {
+    let Some(suffix) = path.strip_prefix(b"/tmp/.X11-unix/X") else {
+        return false;
+    };
+    !suffix.is_empty() && suffix.iter().all(u8::is_ascii_digit)
+}
+
+/// Check whether raw `sockaddr_un::sun_path` bytes (sized to the address length
+/// reported by `getpeername`) name an X11 Unix server socket — either Linux's
+/// abstract namespace (`\0/tmp/.X11-unix/X<n>`), a filesystem socket
+/// (`/tmp/.X11-unix/X<n>`), or an explicit Unix socket path configured in
+/// `DISPLAY`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_x11_unix_socket_path(raw_sun_path: &[u8], display: Option<&str>) -> bool {
+    if raw_sun_path.is_empty() {
+        return false;
+    }
+    let path = if raw_sun_path[0] == 0 {
+        let mut abstract_name = &raw_sun_path[1..];
+        while let Some(&0) = abstract_name.last() {
+            abstract_name = &abstract_name[..abstract_name.len() - 1];
+        }
+        abstract_name
+    } else {
+        let end = raw_sun_path
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(raw_sun_path.len());
+        &raw_sun_path[..end]
+    };
+    if is_standard_x11_unix_path(path) {
+        return true;
+    }
+    matches!(
+        display.and_then(parse_x11_display_target),
+        Some(X11DisplayTarget::UnixPath(custom)) if path == custom.as_bytes()
+    )
 }
 
 #[cfg(target_os = "linux")]
-pub struct RunLoopTimer {
+fn socket_is_stream(fd: libc::c_int) -> bool {
+    let mut sock_type: libc::c_int = 0;
+    let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `sock_type` and `opt_len` are valid out-pointers for `SO_TYPE`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut sock_type as *mut libc::c_int).cast(),
+            &mut opt_len,
+        )
+    };
+    rc == 0 && sock_type == libc::SOCK_STREAM
+}
+
+/// Classify a file descriptor as an X11 server connection or an ordinary
+/// descriptor using `getpeername` (and `DISPLAY` for TCP / custom Unix paths).
+#[cfg(target_os = "linux")]
+pub(crate) fn classify_run_loop_fd(fd: vst3::Steinberg::Linux::FileDescriptor) -> RunLoopFdKind {
+    let display = std::env::var("DISPLAY").ok();
+    classify_run_loop_fd_with_display(fd, display.as_deref())
+}
+
+#[cfg(target_os = "linux")]
+fn classify_run_loop_fd_with_display(
+    fd: vst3::Steinberg::Linux::FileDescriptor,
+    display: Option<&str>,
+) -> RunLoopFdKind {
+    if fd < 0 {
+        return RunLoopFdKind::Other;
+    }
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: `storage` is large enough for any kernel socket address and `len`
+    // holds its byte size. `getpeername` fails with ENOTSOCK/ENOTCONN/EBADF for
+    // pipes, eventfds, timerfds, unconnected sockets, and closed descriptors.
+    if unsafe {
+        libc::getpeername(
+            fd,
+            (&mut storage as *mut libc::sockaddr_storage).cast(),
+            &mut len,
+        )
+    } != 0
+    {
+        return RunLoopFdKind::Other;
+    }
+
+    match i32::from(storage.ss_family) {
+        libc::AF_UNIX => {
+            if !socket_is_stream(fd) {
+                return RunLoopFdKind::Other;
+            }
+            // SAFETY: `ss_family == AF_UNIX` guarantees the kernel wrote a
+            // `sockaddr_un` prefix of `len` bytes into `storage`.
+            let sun_path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+            let max_path_len = std::mem::size_of::<libc::sockaddr_un>() - sun_path_offset;
+            let path_len = (len as usize)
+                .saturating_sub(sun_path_offset)
+                .min(max_path_len);
+            let path_bytes = unsafe {
+                let base = (&storage as *const libc::sockaddr_storage).cast::<u8>();
+                std::slice::from_raw_parts(base.add(sun_path_offset), path_len)
+            };
+            if is_x11_unix_socket_path(path_bytes, display) {
+                RunLoopFdKind::X11Connection
+            } else {
+                RunLoopFdKind::Other
+            }
+        }
+        libc::AF_INET => {
+            if (len as usize) < std::mem::size_of::<libc::sockaddr_in>() || !socket_is_stream(fd) {
+                return RunLoopFdKind::Other;
+            }
+            // SAFETY: `ss_family == AF_INET` and `len >= size_of::<sockaddr_in>()`.
+            let sin =
+                unsafe { *(&storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>() };
+            let port = u16::from_be(sin.sin_port);
+            if display.and_then(parse_x11_display_target) == Some(X11DisplayTarget::TcpPort(port)) {
+                RunLoopFdKind::X11Connection
+            } else {
+                RunLoopFdKind::Other
+            }
+        }
+        libc::AF_INET6 => {
+            if (len as usize) < std::mem::size_of::<libc::sockaddr_in6>() || !socket_is_stream(fd) {
+                return RunLoopFdKind::Other;
+            }
+            // SAFETY: `ss_family == AF_INET6` and `len >= size_of::<sockaddr_in6>()`.
+            let sin6 = unsafe {
+                *(&storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>()
+            };
+            let port = u16::from_be(sin6.sin6_port);
+            if display.and_then(parse_x11_display_target) == Some(X11DisplayTarget::TcpPort(port)) {
+                RunLoopFdKind::X11Connection
+            } else {
+                RunLoopFdKind::Other
+            }
+        }
+        _ => RunLoopFdKind::Other,
+    }
+}
+
+/// Which host COM object a Linux `IRunLoop` registration came through.
+///
+/// Closing an editor clears only [`Self::PlugFrame`] registrations left behind
+/// by a view that failed to unregister during `IPlugView::removed`, preserving
+/// [`Self::HostContext`] registrations until the plugin unloads.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunLoopOwner {
+    HostContext,
+    PlugFrame,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct RunLoopEventHandler {
+    pub id: u64,
+    pub handler: vst3::ComPtr<vst3::Steinberg::Linux::IEventHandler>,
+    pub fd: vst3::Steinberg::Linux::FileDescriptor,
+    pub kind: RunLoopFdKind,
+    pub owner: RunLoopOwner,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct RunLoopTimer {
+    pub id: u64,
     pub handler: vst3::ComPtr<vst3::Steinberg::Linux::ITimerHandler>,
     pub interval_ms: u64,
     pub due: std::time::Instant,
+    pub owner: RunLoopOwner,
+}
+
+/// Shared Linux `IRunLoop` registry backing both `HostApplication` (host
+/// context) and `HostPlugFrame` (editor frame), serviced on the host UI thread
+/// via `Plugin::service_run_loop()` and `ControlLink::service_run_loop()`.
+#[cfg(target_os = "linux")]
+pub struct RunLoopRegistry {
+    pub(crate) handlers: Vec<RunLoopEventHandler>,
+    pub(crate) timers: Vec<RunLoopTimer>,
+    next_id: u64,
+    closed: bool,
+    pub(crate) timer_cursor: usize,
+    pub(crate) handler_cursor: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl Default for RunLoopRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2025,24 +2364,227 @@ impl RunLoopRegistry {
         Self {
             handlers: Vec::new(),
             timers: Vec::new(),
+            next_id: 1,
+            closed: false,
+            timer_cursor: 0,
+            handler_cursor: 0,
         }
+    }
+
+    fn next_registration_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub(crate) fn has_handler(&self, id: u64) -> bool {
+        self.handlers.iter().any(|entry| entry.id == id)
+    }
+
+    pub(crate) fn has_timer(&self, id: u64) -> bool {
+        self.timers.iter().any(|entry| entry.id == id)
     }
 }
 
-// The registry holds COM pointers into plugin code. They are only ever
-// touched from the host's UI thread (registration inside `open_editor`,
-// servicing inside `service_run_loop`, both UI-thread calls); the Send
-// bound is inherited from `PluginInternal: Send` storage, the same
-// pragmatics as the ComPtrs PluginImpl already holds.
+// The registry holds COM pointers into plugin code. Registrations and servicing
+// run under the registry mutex and COM pointers are always released outside the
+// lock before module unload; the `Send` bound is inherited from
+// `PluginInternal: Send` and `HostApplication: Send + Sync` storage.
 #[cfg(target_os = "linux")]
 unsafe impl Send for RunLoopRegistry {}
+
+#[cfg(target_os = "linux")]
+unsafe fn register_run_loop_event_handler(
+    run_loop: &Mutex<RunLoopRegistry>,
+    handler: *mut vst3::Steinberg::Linux::IEventHandler,
+    fd: vst3::Steinberg::Linux::FileDescriptor,
+    owner: RunLoopOwner,
+) -> tresult {
+    let Some(handler_ref) = vst3::ComRef::from_raw(handler) else {
+        return kInvalidArgument;
+    };
+    if fd < 0 {
+        return kInvalidArgument;
+    }
+    // Classify outside the lock so peer-address syscalls never hold the registry mutex.
+    let kind = classify_run_loop_fd(fd);
+    let mut reg = run_loop.lock().unwrap_or_else(|poison| poison.into_inner());
+    if reg.closed {
+        return kResultFalse;
+    }
+    if let Some(index) = reg
+        .handlers
+        .iter()
+        .position(|entry| entry.handler.as_ptr() == handler && entry.fd == fd)
+    {
+        let id = reg.next_registration_id();
+        let existing = &mut reg.handlers[index];
+        existing.kind = kind;
+        existing.owner = owner;
+        existing.id = id;
+        return kResultOk;
+    }
+    if reg.handlers.len() >= MAX_RUN_LOOP_HANDLERS {
+        return kResultFalse;
+    }
+    let id = reg.next_registration_id();
+    reg.handlers.push(RunLoopEventHandler {
+        id,
+        handler: handler_ref.to_com_ptr(),
+        fd,
+        kind,
+        owner,
+    });
+    kResultOk
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn unregister_run_loop_event_handler(
+    run_loop: &Mutex<RunLoopRegistry>,
+    handler: *mut vst3::Steinberg::Linux::IEventHandler,
+) -> tresult {
+    if handler.is_null() {
+        return kInvalidArgument;
+    }
+    let mut removed = Vec::new();
+    {
+        let mut reg = run_loop.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut idx = 0;
+        while idx < reg.handlers.len() {
+            if reg.handlers[idx].handler.as_ptr() == handler {
+                removed.push(reg.handlers.remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+    }
+    // Release plugin COM references strictly outside the registry lock to avoid
+    // deadlocks if a handler's `Release()` re-enters `IRunLoop`.
+    drop(removed);
+    kResultOk
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn register_run_loop_timer(
+    run_loop: &Mutex<RunLoopRegistry>,
+    handler: *mut vst3::Steinberg::Linux::ITimerHandler,
+    milliseconds: vst3::Steinberg::Linux::TimerInterval,
+    owner: RunLoopOwner,
+) -> tresult {
+    let Some(handler_ref) = vst3::ComRef::from_raw(handler) else {
+        return kInvalidArgument;
+    };
+    let interval_ms = milliseconds.max(1);
+    let due = std::time::Instant::now() + std::time::Duration::from_millis(interval_ms);
+    let mut reg = run_loop.lock().unwrap_or_else(|poison| poison.into_inner());
+    if reg.closed {
+        return kResultFalse;
+    }
+    if let Some(index) = reg
+        .timers
+        .iter()
+        .position(|entry| entry.handler.as_ptr() == handler)
+    {
+        let id = reg.next_registration_id();
+        let existing = &mut reg.timers[index];
+        existing.interval_ms = interval_ms;
+        existing.due = due;
+        existing.owner = owner;
+        existing.id = id;
+        return kResultOk;
+    }
+    if reg.timers.len() >= MAX_RUN_LOOP_TIMERS {
+        return kResultFalse;
+    }
+    let id = reg.next_registration_id();
+    reg.timers.push(RunLoopTimer {
+        id,
+        handler: handler_ref.to_com_ptr(),
+        interval_ms,
+        due,
+        owner,
+    });
+    kResultOk
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn unregister_run_loop_timer(
+    run_loop: &Mutex<RunLoopRegistry>,
+    handler: *mut vst3::Steinberg::Linux::ITimerHandler,
+) -> tresult {
+    if handler.is_null() {
+        return kInvalidArgument;
+    }
+    let mut removed = Vec::new();
+    {
+        let mut reg = run_loop.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut idx = 0;
+        while idx < reg.timers.len() {
+            if reg.timers[idx].handler.as_ptr() == handler {
+                removed.push(reg.timers.remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+    }
+    // Release plugin COM references outside the registry lock.
+    drop(removed);
+    kResultOk
+}
+
+/// Remove and release all registrations created through `owner`, keeping any
+/// registrations made through the other host interface intact.
+#[cfg(target_os = "linux")]
+pub(crate) fn clear_run_loop_owner(run_loop: &Mutex<RunLoopRegistry>, owner: RunLoopOwner) {
+    let mut removed_handlers = Vec::new();
+    let mut removed_timers = Vec::new();
+    {
+        let mut reg = run_loop.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut idx = 0;
+        while idx < reg.handlers.len() {
+            if reg.handlers[idx].owner == owner {
+                removed_handlers.push(reg.handlers.remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        let mut idx = 0;
+        while idx < reg.timers.len() {
+            if reg.timers[idx].owner == owner {
+                removed_timers.push(reg.timers.remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+    }
+    drop((removed_handlers, removed_timers));
+}
+
+/// Close the registry against future registrations and release every retained
+/// plugin handler/timer COM reference outside the lock.
+#[cfg(target_os = "linux")]
+pub(crate) fn shutdown_run_loop(run_loop: &Mutex<RunLoopRegistry>) {
+    let (removed_handlers, removed_timers) = {
+        let mut reg = run_loop.lock().unwrap_or_else(|poison| poison.into_inner());
+        reg.closed = true;
+        (
+            std::mem::take(&mut reg.handlers),
+            std::mem::take(&mut reg.timers),
+        )
+    };
+    drop((removed_handlers, removed_timers));
+}
 
 // Host implementation of `IPlugFrame` (all platforms) plus
 // `Linux::IRunLoop` (Linux only). A plugin editor calls `resizeView` to ask
 // the host to resize the window hosting its view (recorded; the host polls
 // take_editor_resize_request), and on Linux registers its event
 // handlers/timers via the IRunLoop half (serviced via
-// `Plugin::service_run_loop`).
+// `Plugin::service_run_loop` / `ControlLink::service_run_loop`).
 pub struct HostPlugFrame {
     requested: Arc<Mutex<Option<(i32, i32)>>>,
     #[cfg(target_os = "linux")]
@@ -2084,29 +2626,14 @@ impl vst3::Steinberg::Linux::IRunLoopTrait for HostPlugFrame {
         handler: *mut vst3::Steinberg::Linux::IEventHandler,
         fd: vst3::Steinberg::Linux::FileDescriptor,
     ) -> tresult {
-        let Some(handler) = vst3::ComRef::from_raw(handler) else {
-            return kInvalidArgument;
-        };
-        match self.run_loop.lock() {
-            Ok(mut reg) => {
-                reg.handlers.push((handler.to_com_ptr(), fd));
-                kResultOk
-            }
-            Err(_) => kInternalError,
-        }
+        register_run_loop_event_handler(&self.run_loop, handler, fd, RunLoopOwner::PlugFrame)
     }
 
     unsafe fn unregisterEventHandler(
         &self,
         handler: *mut vst3::Steinberg::Linux::IEventHandler,
     ) -> tresult {
-        match self.run_loop.lock() {
-            Ok(mut reg) => {
-                reg.handlers.retain(|(h, _)| h.as_ptr() != handler);
-                kResultOk
-            }
-            Err(_) => kInternalError,
-        }
+        unregister_run_loop_event_handler(&self.run_loop, handler)
     }
 
     unsafe fn registerTimer(
@@ -2114,34 +2641,19 @@ impl vst3::Steinberg::Linux::IRunLoopTrait for HostPlugFrame {
         handler: *mut vst3::Steinberg::Linux::ITimerHandler,
         milliseconds: vst3::Steinberg::Linux::TimerInterval,
     ) -> tresult {
-        let Some(handler) = vst3::ComRef::from_raw(handler) else {
-            return kInvalidArgument;
-        };
-        let interval_ms = milliseconds.max(1);
-        match self.run_loop.lock() {
-            Ok(mut reg) => {
-                reg.timers.push(RunLoopTimer {
-                    handler: handler.to_com_ptr(),
-                    interval_ms,
-                    due: std::time::Instant::now() + std::time::Duration::from_millis(interval_ms),
-                });
-                kResultOk
-            }
-            Err(_) => kInternalError,
-        }
+        register_run_loop_timer(
+            &self.run_loop,
+            handler,
+            milliseconds,
+            RunLoopOwner::PlugFrame,
+        )
     }
 
     unsafe fn unregisterTimer(
         &self,
         handler: *mut vst3::Steinberg::Linux::ITimerHandler,
     ) -> tresult {
-        match self.run_loop.lock() {
-            Ok(mut reg) => {
-                reg.timers.retain(|t| t.handler.as_ptr() != handler);
-                kResultOk
-            }
-            Err(_) => kInternalError,
-        }
+        unregister_run_loop_timer(&self.run_loop, handler)
     }
 }
 
@@ -6273,6 +6785,488 @@ mod memory_stream_tests {
                 kResultOk
             );
             assert_eq!(read, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod linux_run_loop_tests {
+    use super::*;
+
+    #[test]
+    fn x11_display_target_parsing() {
+        assert_eq!(
+            parse_x11_display_target(":0"),
+            Some(X11DisplayTarget::UnixDisplay(0))
+        );
+        assert_eq!(
+            parse_x11_display_target(":99.0"),
+            Some(X11DisplayTarget::UnixDisplay(99))
+        );
+        assert_eq!(
+            parse_x11_display_target("unix/:1.2"),
+            Some(X11DisplayTarget::UnixDisplay(1))
+        );
+        assert_eq!(
+            parse_x11_display_target("local/:3"),
+            Some(X11DisplayTarget::UnixDisplay(3))
+        );
+        assert_eq!(
+            parse_x11_display_target("localhost:10.0"),
+            Some(X11DisplayTarget::TcpPort(6010))
+        );
+        assert_eq!(
+            parse_x11_display_target("127.0.0.1:0"),
+            Some(X11DisplayTarget::TcpPort(6000))
+        );
+        assert_eq!(
+            parse_x11_display_target("[::1]:12.1"),
+            Some(X11DisplayTarget::TcpPort(6012))
+        );
+        assert_eq!(
+            parse_x11_display_target("tcp/10.0.0.2:5"),
+            Some(X11DisplayTarget::TcpPort(6005))
+        );
+        assert_eq!(
+            parse_x11_display_target("/tmp/custom-x11-sock"),
+            Some(X11DisplayTarget::UnixPath("/tmp/custom-x11-sock"))
+        );
+
+        assert_eq!(parse_x11_display_target(""), None);
+        assert_eq!(parse_x11_display_target(":"), None);
+        assert_eq!(parse_x11_display_target(":abc"), None);
+        assert_eq!(parse_x11_display_target(":0.abc"), None);
+        assert_eq!(parse_x11_display_target(":0.0.0"), None);
+        assert_eq!(parse_x11_display_target("tcp/:0"), None);
+        assert_eq!(parse_x11_display_target("localhost:65000"), None);
+    }
+
+    #[test]
+    fn x11_unix_socket_path_classification() {
+        // Standard filesystem Unix paths.
+        assert!(is_x11_unix_socket_path(b"/tmp/.X11-unix/X0\0", None));
+        assert!(is_x11_unix_socket_path(b"/tmp/.X11-unix/X99", None));
+
+        // Linux abstract namespace Unix paths (leading NUL byte).
+        assert!(is_x11_unix_socket_path(b"\0/tmp/.X11-unix/X0", None));
+        assert!(is_x11_unix_socket_path(b"\0/tmp/.X11-unix/X42\0", None));
+
+        // Explicit custom Unix socket path in DISPLAY.
+        assert!(is_x11_unix_socket_path(
+            b"/run/user/1000/custom-x11\0",
+            Some("/run/user/1000/custom-x11")
+        ));
+        assert!(!is_x11_unix_socket_path(
+            b"/run/user/1000/custom-x11\0",
+            Some(":0")
+        ));
+
+        // Unnamed sockets (socketpair) and non-X11 Unix sockets must NOT match.
+        assert!(!is_x11_unix_socket_path(b"", None));
+        assert!(!is_x11_unix_socket_path(b"\0", None));
+        assert!(!is_x11_unix_socket_path(b"/tmp/.X11-unix/X", None));
+        assert!(!is_x11_unix_socket_path(b"/tmp/.X11-unix/X0a", None));
+        assert!(!is_x11_unix_socket_path(b"/tmp/.X11-unix/X0/extra", None));
+        assert!(!is_x11_unix_socket_path(b"\0/tmp/.X11-unix/X0\0junk", None));
+        assert!(!is_x11_unix_socket_path(b"/run/user/1000/bus\0", None));
+        assert!(!is_x11_unix_socket_path(b"\0/tmp/not-x11\0", None));
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use super::*;
+        use std::os::fd::AsRawFd;
+        use vst3::Steinberg::Linux::{
+            FileDescriptor, IEventHandler, IEventHandlerTrait, IRunLoop, IRunLoopTrait,
+            ITimerHandler, ITimerHandlerTrait,
+        };
+
+        struct CountingEventHandler {
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl Class for CountingEventHandler {
+            type Interfaces = (IEventHandler,);
+        }
+
+        impl IEventHandlerTrait for CountingEventHandler {
+            unsafe fn onFDIsSet(&self, _fd: FileDescriptor) {}
+        }
+
+        impl Drop for CountingEventHandler {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct ReentrantDropTimerHandler {
+            drops: Arc<AtomicUsize>,
+            reenter_run_loop: Option<ComPtr<IRunLoop>>,
+        }
+
+        impl Class for ReentrantDropTimerHandler {
+            type Interfaces = (ITimerHandler,);
+        }
+
+        impl ITimerHandlerTrait for ReentrantDropTimerHandler {
+            unsafe fn onTimer(&self) {}
+        }
+
+        impl Drop for ReentrantDropTimerHandler {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                if let Some(ref run_loop) = self.reenter_run_loop {
+                    // Re-entering IRunLoop during COM Release must not deadlock.
+                    unsafe {
+                        let _ = run_loop.unregisterTimer(ptr::null_mut());
+                    }
+                }
+            }
+        }
+
+        struct OwnedFd(libc::c_int);
+
+        impl Drop for OwnedFd {
+            fn drop(&mut self) {
+                if self.0 >= 0 {
+                    unsafe {
+                        libc::close(self.0);
+                    }
+                }
+            }
+        }
+
+        fn make_pipe() -> (OwnedFd, OwnedFd) {
+            let mut fds = [-1; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            (OwnedFd(fds[0]), OwnedFd(fds[1]))
+        }
+
+        fn bind_and_connect_abstract_unix(
+            name: &[u8],
+            sock_type: libc::c_int,
+        ) -> (OwnedFd, OwnedFd) {
+            let server = unsafe { libc::socket(libc::AF_UNIX, sock_type, 0) };
+            assert!(server >= 0);
+            let server = OwnedFd(server);
+
+            let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            let sun_path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+            assert!(name.len() < addr.sun_path.len());
+            addr.sun_path[0] = 0;
+            for (dst, &byte) in addr.sun_path[1..1 + name.len()].iter_mut().zip(name) {
+                *dst = byte as c_char;
+            }
+            let addr_len = (sun_path_offset + 1 + name.len()) as libc::socklen_t;
+
+            assert_eq!(
+                unsafe {
+                    libc::bind(
+                        server.0,
+                        (&addr as *const libc::sockaddr_un).cast(),
+                        addr_len,
+                    )
+                },
+                0,
+                "bind abstract unix socket failed: {}",
+                std::io::Error::last_os_error()
+            );
+            if sock_type == libc::SOCK_STREAM {
+                assert_eq!(unsafe { libc::listen(server.0, 4) }, 0);
+            }
+
+            let client = unsafe { libc::socket(libc::AF_UNIX, sock_type, 0) };
+            assert!(client >= 0);
+            let client = OwnedFd(client);
+            assert_eq!(
+                unsafe {
+                    libc::connect(
+                        client.0,
+                        (&addr as *const libc::sockaddr_un).cast(),
+                        addr_len,
+                    )
+                },
+                0,
+                "connect abstract unix socket failed: {}",
+                std::io::Error::last_os_error()
+            );
+            (server, client)
+        }
+
+        #[test]
+        fn host_application_exposes_linux_run_loop_and_shares_registry_with_plug_frame() {
+            let host_app = create_host_application();
+            let shared_registry = host_app.run_loop();
+            let host_ctx = host_app
+                .to_com_ptr::<IHostApplication>()
+                .expect("IHostApplication");
+            let host_run_loop = host_ctx
+                .cast::<IRunLoop>()
+                .expect("HostApplication must expose Steinberg::Linux::IRunLoop");
+
+            let plug_frame =
+                create_host_plug_frame(Arc::new(Mutex::new(None)), shared_registry.clone());
+            let frame_run_loop = plug_frame
+                .to_com_ptr::<IPlugFrame>()
+                .expect("IPlugFrame")
+                .cast::<IRunLoop>()
+                .expect("HostPlugFrame must expose Steinberg::Linux::IRunLoop");
+
+            let (pipe_r1, _pipe_w1) = make_pipe();
+            let (pipe_r2, _pipe_w2) = make_pipe();
+
+            let host_fd_drops = Arc::new(AtomicUsize::new(0));
+            let frame_fd_drops = Arc::new(AtomicUsize::new(0));
+            let host_timer_drops = Arc::new(AtomicUsize::new(0));
+            let frame_timer_drops = Arc::new(AtomicUsize::new(0));
+
+            let host_fd_handler = ComWrapper::new(CountingEventHandler {
+                drops: host_fd_drops.clone(),
+            })
+            .to_com_ptr::<IEventHandler>()
+            .unwrap();
+            let frame_fd_handler = ComWrapper::new(CountingEventHandler {
+                drops: frame_fd_drops.clone(),
+            })
+            .to_com_ptr::<IEventHandler>()
+            .unwrap();
+            let host_timer_handler = ComWrapper::new(ReentrantDropTimerHandler {
+                drops: host_timer_drops.clone(),
+                reenter_run_loop: Some(host_run_loop.clone()),
+            })
+            .to_com_ptr::<ITimerHandler>()
+            .unwrap();
+            let frame_timer_handler = ComWrapper::new(ReentrantDropTimerHandler {
+                drops: frame_timer_drops.clone(),
+                reenter_run_loop: Some(frame_run_loop.clone()),
+            })
+            .to_com_ptr::<ITimerHandler>()
+            .unwrap();
+
+            unsafe {
+                // Invalid arguments rejected.
+                assert_eq!(
+                    host_run_loop.registerEventHandler(ptr::null_mut(), pipe_r1.0),
+                    kInvalidArgument
+                );
+                assert_eq!(
+                    host_run_loop.registerEventHandler(host_fd_handler.as_ptr(), -1),
+                    kInvalidArgument
+                );
+                assert_eq!(
+                    host_run_loop.unregisterEventHandler(ptr::null_mut()),
+                    kInvalidArgument
+                );
+                assert_eq!(
+                    host_run_loop.registerTimer(ptr::null_mut(), 10),
+                    kInvalidArgument
+                );
+                assert_eq!(
+                    host_run_loop.unregisterTimer(ptr::null_mut()),
+                    kInvalidArgument
+                );
+
+                // Register through both host context and plug frame.
+                assert_eq!(
+                    host_run_loop.registerEventHandler(host_fd_handler.as_ptr(), pipe_r1.0),
+                    kResultOk
+                );
+                // Re-registering identical (handler, fd) deduplicates.
+                assert_eq!(
+                    host_run_loop.registerEventHandler(host_fd_handler.as_ptr(), pipe_r1.0),
+                    kResultOk
+                );
+                assert_eq!(
+                    frame_run_loop.registerEventHandler(frame_fd_handler.as_ptr(), pipe_r2.0),
+                    kResultOk
+                );
+                assert_eq!(
+                    host_run_loop.registerTimer(host_timer_handler.as_ptr(), 15),
+                    kResultOk
+                );
+                // Re-registering same timer updates interval instead of duplicating.
+                assert_eq!(
+                    host_run_loop.registerTimer(host_timer_handler.as_ptr(), 25),
+                    kResultOk
+                );
+                assert_eq!(
+                    frame_run_loop.registerTimer(frame_timer_handler.as_ptr(), 20),
+                    kResultOk
+                );
+            }
+
+            {
+                let reg = shared_registry.lock().unwrap();
+                assert_eq!(reg.handlers.len(), 2);
+                assert_eq!(reg.timers.len(), 2);
+                assert_eq!(reg.handlers[0].owner, RunLoopOwner::HostContext);
+                assert_eq!(reg.handlers[1].owner, RunLoopOwner::PlugFrame);
+                assert_eq!(reg.timers[0].owner, RunLoopOwner::HostContext);
+                assert_eq!(reg.timers[0].interval_ms, 25);
+                assert_eq!(reg.timers[1].owner, RunLoopOwner::PlugFrame);
+            }
+
+            // Drop local ComPtrs so the registry owns the only remaining references.
+            drop(host_fd_handler);
+            drop(frame_fd_handler);
+            drop(host_timer_handler);
+            drop(frame_timer_handler);
+            assert_eq!(host_fd_drops.load(Ordering::SeqCst), 0);
+            assert_eq!(frame_fd_drops.load(Ordering::SeqCst), 0);
+            assert_eq!(host_timer_drops.load(Ordering::SeqCst), 0);
+            assert_eq!(frame_timer_drops.load(Ordering::SeqCst), 0);
+
+            // Clearing PlugFrame entries releases only editor registrations (and
+            // runs re-entrant Drop safely outside the mutex lock).
+            clear_run_loop_owner(&shared_registry, RunLoopOwner::PlugFrame);
+            assert_eq!(frame_fd_drops.load(Ordering::SeqCst), 1);
+            assert_eq!(frame_timer_drops.load(Ordering::SeqCst), 1);
+            assert_eq!(host_fd_drops.load(Ordering::SeqCst), 0);
+            assert_eq!(host_timer_drops.load(Ordering::SeqCst), 0);
+
+            // Cross-interface unregistration: unregister a HostContext timer via PlugFrame.
+            {
+                let timer_ptr = shared_registry.lock().unwrap().timers[0].handler.as_ptr();
+                assert_eq!(
+                    unsafe { frame_run_loop.unregisterTimer(timer_ptr) },
+                    kResultOk
+                );
+            }
+            assert_eq!(host_timer_drops.load(Ordering::SeqCst), 1);
+
+            // Shutdown clears remaining HostContext entries and rejects late registrations.
+            host_app.shutdown_run_loop();
+            assert_eq!(host_fd_drops.load(Ordering::SeqCst), 1);
+
+            let late_drops = Arc::new(AtomicUsize::new(0));
+            let late_handler = ComWrapper::new(CountingEventHandler {
+                drops: late_drops.clone(),
+            })
+            .to_com_ptr::<IEventHandler>()
+            .unwrap();
+            assert_eq!(
+                unsafe { host_run_loop.registerEventHandler(late_handler.as_ptr(), pipe_r1.0) },
+                kResultFalse
+            );
+            drop(late_handler);
+            assert_eq!(
+                late_drops.load(Ordering::SeqCst),
+                1,
+                "post-shutdown registration must not retain plugin COM pointers"
+            );
+        }
+
+        #[test]
+        fn classify_real_linux_fds_distinguishes_x11_from_non_x11() {
+            // 1. Pipe -> Other.
+            let (pipe_r, _pipe_w) = make_pipe();
+            assert_eq!(
+                classify_run_loop_fd_with_display(pipe_r.0, Some(":0")),
+                RunLoopFdKind::Other
+            );
+
+            // 2. Unnamed socketpair -> Other.
+            let mut sp = [-1; 2];
+            assert_eq!(
+                unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sp.as_mut_ptr()) },
+                0
+            );
+            let (_sp0, sp1) = (OwnedFd(sp[0]), OwnedFd(sp[1]));
+            assert_eq!(
+                classify_run_loop_fd_with_display(sp1.0, Some(":0")),
+                RunLoopFdKind::Other
+            );
+
+            // 3. Abstract non-X11 Unix stream socket -> Other.
+            let pid = std::process::id();
+            let non_x11_name = format!("/tmp/vst3-host-non-x11-{pid}");
+            let (_non_x11_srv, non_x11_cli) =
+                bind_and_connect_abstract_unix(non_x11_name.as_bytes(), libc::SOCK_STREAM);
+            assert_eq!(
+                classify_run_loop_fd_with_display(non_x11_cli.0, Some(":0")),
+                RunLoopFdKind::Other
+            );
+
+            // 4. Abstract X11 Unix stream socket -> X11Connection.
+            let x11_abstract_name = format!("/tmp/.X11-unix/X{}", 9000 + (pid % 1000));
+            let (_x11_srv, x11_cli) =
+                bind_and_connect_abstract_unix(x11_abstract_name.as_bytes(), libc::SOCK_STREAM);
+            assert_eq!(
+                classify_run_loop_fd_with_display(x11_cli.0, None),
+                RunLoopFdKind::X11Connection
+            );
+
+            // 5. Abstract X11 Unix datagram socket (wrong SO_TYPE) -> Other.
+            let x11_dgram_name = format!("/tmp/.X11-unix/X{}", 8000 + (pid % 1000));
+            let (_dgram_srv, dgram_cli) =
+                bind_and_connect_abstract_unix(x11_dgram_name.as_bytes(), libc::SOCK_DGRAM);
+            assert_eq!(
+                classify_run_loop_fd_with_display(dgram_cli.0, None),
+                RunLoopFdKind::Other
+            );
+
+            // 6. Filesystem custom DISPLAY Unix socket -> X11Connection only when DISPLAY matches.
+            let custom_path = std::env::temp_dir().join(format!("vst3-host-x11-{pid}.sock"));
+            let _ = std::fs::remove_file(&custom_path);
+            let custom_listener =
+                std::os::unix::net::UnixListener::bind(&custom_path).expect("bind unix sock");
+            let custom_stream =
+                std::os::unix::net::UnixStream::connect(&custom_path).expect("connect unix sock");
+            let custom_str = custom_path.to_string_lossy().into_owned();
+            assert_eq!(
+                classify_run_loop_fd_with_display(
+                    custom_stream.as_raw_fd(),
+                    Some(custom_str.as_str())
+                ),
+                RunLoopFdKind::X11Connection
+            );
+            assert_eq!(
+                classify_run_loop_fd_with_display(custom_stream.as_raw_fd(), Some(":0")),
+                RunLoopFdKind::Other
+            );
+            drop(custom_stream);
+            drop(custom_listener);
+            let _ = std::fs::remove_file(&custom_path);
+
+            // 7. Loopback TCP X11 display port -> X11Connection only when DISPLAY matches port.
+            let tcp_listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind tcp loopback");
+            let port = tcp_listener.local_addr().unwrap().port();
+            let tcp_client =
+                std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect tcp loopback");
+            if let Some(display_num) = port.checked_sub(6000) {
+                let matching_display = format!("127.0.0.1:{display_num}.0");
+                assert_eq!(
+                    classify_run_loop_fd_with_display(
+                        tcp_client.as_raw_fd(),
+                        Some(&matching_display)
+                    ),
+                    RunLoopFdKind::X11Connection
+                );
+                let wrong_display = format!("127.0.0.1:{}.0", display_num.wrapping_add(1));
+                assert_eq!(
+                    classify_run_loop_fd_with_display(tcp_client.as_raw_fd(), Some(&wrong_display)),
+                    RunLoopFdKind::Other
+                );
+                assert_eq!(
+                    classify_run_loop_fd_with_display(tcp_client.as_raw_fd(), Some(":0")),
+                    RunLoopFdKind::Other
+                );
+
+                // UDP socket connected to the same port must NOT match TCP X11.
+                let udp_socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind udp");
+                udp_socket
+                    .connect(("127.0.0.1", port))
+                    .expect("connect udp");
+                assert_eq!(
+                    classify_run_loop_fd_with_display(
+                        udp_socket.as_raw_fd(),
+                        Some(&matching_display)
+                    ),
+                    RunLoopFdKind::Other
+                );
+            }
         }
     }
 }
