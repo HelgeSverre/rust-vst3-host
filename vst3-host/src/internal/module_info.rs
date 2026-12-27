@@ -33,7 +33,7 @@ struct RawModuleInfo {
     #[serde(rename = "Classes", default)]
     classes: Vec<RawClassInfo>,
     #[serde(rename = "Compatibility", default)]
-    compatibility: Vec<RawCompatibility>,
+    compatibility: Option<serde_json::Value>,
 }
 
 #[derive(Default, Deserialize)]
@@ -101,14 +101,6 @@ struct RawSnapshot {
     path: String,
 }
 
-#[derive(Deserialize)]
-struct RawCompatibility {
-    #[serde(rename = "New", default)]
-    new_class_id: String,
-    #[serde(rename = "Old", default)]
-    old_class_ids: Vec<String>,
-}
-
 pub(crate) fn read(path: &Path) -> Result<Option<ModuleInfo>> {
     let Some(module_info_path) = find_path(path) else {
         return Ok(None);
@@ -149,6 +141,17 @@ pub(crate) fn read(path: &Path) -> Result<Option<ModuleInfo>> {
             module_info_path.display(),
             MAX_MODULE_INFO_BYTES
         )));
+    }
+
+    // Some shipped bundles include a zero-byte or whitespace-only placeholder `moduleinfo.json`.
+    // It declares no metadata, so treat it as absent and let callers fall back to factory
+    // discovery instead of failing an otherwise loadable plugin.
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        log::warn!(
+            "ignoring empty {}; falling back to factory discovery",
+            module_info_path.display()
+        );
+        return Ok(None);
     }
 
     // Steinberg calls the format JSON5. moduleinfotool output uses JSON with comments and
@@ -297,10 +300,11 @@ pub(crate) fn read_factory_compatibility(
             &mut compatibility_ptr as *mut _ as *mut _,
         );
         if (result != kResultOk && result != kResultTrue) || compatibility_ptr.is_null() {
-            return Err(Error::PluginLoadFailed(format!(
+            log::warn!(
                 "could not instantiate Plugin Compatibility Class as IPluginCompatibility: \
-                 {result:#x}"
-            )));
+                 {result:#x}; loading without compatibility mappings"
+            );
+            return Ok(Vec::new());
         }
         let compatibility = ComPtr::<IPluginCompatibility>::from_raw(compatibility_ptr)
             .ok_or_else(|| {
@@ -322,19 +326,46 @@ pub(crate) fn read_factory_compatibility(
             return Ok(Vec::new());
         }
         let bytes = stream.to_vec();
-        if bytes.len() as u64 > MAX_MODULE_INFO_BYTES {
-            return invalid(format!(
-                "runtime compatibility JSON exceeds the {MAX_MODULE_INFO_BYTES} byte limit"
-            ));
-        }
-        let normalized = normalize_json5(&bytes).map_err(|message| {
-            Error::PluginLoadFailed(format!("invalid compatibility JSON: {message}"))
-        })?;
-        let raw: Vec<RawCompatibility> = serde_json::from_slice(&normalized).map_err(|error| {
-            Error::PluginLoadFailed(format!("invalid compatibility JSON: {error}"))
-        })?;
-        validate_compatibility(raw, &audio_class_ids)
+        parse_runtime_compatibility(&bytes, &audio_class_ids)
     }
+}
+
+fn parse_runtime_compatibility(
+    bytes: &[u8],
+    valid_new_class_ids: &HashSet<String>,
+) -> Result<Vec<ClassCompatibility>> {
+    if bytes.len() as u64 > MAX_MODULE_INFO_BYTES {
+        return invalid(format!(
+            "runtime compatibility JSON exceeds the {MAX_MODULE_INFO_BYTES} byte limit"
+        ));
+    }
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        log::warn!(
+            "ignoring empty runtime compatibility JSON; loading without compatibility mappings"
+        );
+        return Ok(Vec::new());
+    }
+    let normalized = match normalize_json5(bytes) {
+        Ok(normalized) => normalized,
+        Err(message) => {
+            log::warn!(
+                "ignoring malformed runtime compatibility JSON: {message}; \
+                 loading without compatibility mappings"
+            );
+            return Ok(Vec::new());
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&normalized) {
+        Ok(value) => value,
+        Err(error) => {
+            log::warn!(
+                "ignoring malformed runtime compatibility JSON: {error}; \
+                 loading without compatibility mappings"
+            );
+            return Ok(Vec::new());
+        }
+    };
+    validate_compatibility_value("runtime compatibility JSON", value, valid_new_class_ids)
 }
 
 pub(crate) fn resolve_factory_audio_class_id(
@@ -418,12 +449,6 @@ fn validate(raw: RawModuleInfo, source: PathBuf) -> Result<Option<ModuleInfo>> {
         return invalid(format!(
             "Classes has {} entries; limit is {MAX_CLASSES}",
             raw.classes.len()
-        ));
-    }
-    if raw.compatibility.len() > MAX_COMPATIBILITY_ENTRIES {
-        return invalid(format!(
-            "Compatibility has {} entries; limit is {MAX_COMPATIBILITY_ENTRIES}",
-            raw.compatibility.len()
         ));
     }
 
@@ -550,7 +575,10 @@ fn validate(raw: RawModuleInfo, source: PathBuf) -> Result<Option<ModuleInfo>> {
         });
     }
 
-    let compatibility = validate_compatibility(raw.compatibility, &audio_class_ids)?;
+    let compatibility = match raw.compatibility {
+        Some(value) => validate_compatibility_value("moduleinfo.json", value, &audio_class_ids)?,
+        None => Vec::new(),
+    };
 
     Ok(Some(ModuleInfo {
         source,
@@ -567,60 +595,157 @@ fn validate(raw: RawModuleInfo, source: PathBuf) -> Result<Option<ModuleInfo>> {
     }))
 }
 
-fn validate_compatibility(
-    raw: Vec<RawCompatibility>,
+fn json_kind(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// Validate optional compatibility mappings with bounded limits and narrow per-entry fallback.
+///
+/// Size and entry-count limits remain strict errors so hostile payloads cannot bypass bounds.
+/// Individual entries with invalid JSON shapes, malformed class ids, self-references, or
+/// unexported target classes are logged and dropped without failing the rest of the bundle or
+/// discarding sibling valid mappings.
+fn validate_compatibility_value(
+    source_label: &str,
+    value: serde_json::Value,
     valid_new_class_ids: &HashSet<String>,
 ) -> Result<Vec<ClassCompatibility>> {
-    if raw.len() > MAX_COMPATIBILITY_ENTRIES {
+    let serde_json::Value::Array(entries) = value else {
+        log::warn!(
+            "ignoring {source_label} Compatibility: expected an array, got {}",
+            json_kind(&value)
+        );
+        return Ok(Vec::new());
+    };
+    if entries.len() > MAX_COMPATIBILITY_ENTRIES {
         return invalid(format!(
             "Compatibility has {} entries; limit is {MAX_COMPATIBILITY_ENTRIES}",
-            raw.len()
+            entries.len()
         ));
     }
     let mut total_old_ids = 0usize;
-    let mut compatibility = Vec::with_capacity(raw.len());
-    for (index, mapping) in raw.into_iter().enumerate() {
+    let mut compatibility = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.into_iter().enumerate() {
         let prefix = format!("Compatibility[{index}]");
-        let new_class_id = normalize_uid(&format!("{prefix}.New"), &mapping.new_class_id)?;
+        let serde_json::Value::Object(mut map) = entry else {
+            log::warn!(
+                "ignoring {source_label} {prefix}: expected an object, got {}",
+                json_kind(&entry)
+            );
+            continue;
+        };
+
+        // Enforce old-id count limits before skipping malformed or unexported entries so
+        // oversized arrays cannot bypass bounds.
+        let raw_old = match map.remove("Old") {
+            None => Some(Vec::new()),
+            Some(serde_json::Value::Array(values)) => {
+                if values.len() > MAX_OLD_IDS_PER_ENTRY {
+                    return invalid(format!(
+                        "{prefix}.Old has {} entries; limit is {MAX_OLD_IDS_PER_ENTRY}",
+                        values.len()
+                    ));
+                }
+                total_old_ids = total_old_ids.checked_add(values.len()).ok_or_else(|| {
+                    Error::PluginLoadFailed("moduleinfo count overflow".to_string())
+                })?;
+                if total_old_ids > MAX_TOTAL_OLD_IDS {
+                    return invalid(format!(
+                        "Compatibility contains {total_old_ids} old ids; limit is \
+                         {MAX_TOTAL_OLD_IDS}"
+                    ));
+                }
+                Some(values)
+            }
+            Some(other) => {
+                log::warn!(
+                    "ignoring {source_label} {prefix}: Old must be an array, got {}",
+                    json_kind(&other)
+                );
+                None
+            }
+        };
+
+        let raw_new = match map.remove("New") {
+            Some(serde_json::Value::String(value)) => value,
+            Some(other) => {
+                log::warn!(
+                    "ignoring {source_label} {prefix}: New must be a string, got {}",
+                    json_kind(&other)
+                );
+                continue;
+            }
+            None => {
+                log::warn!("ignoring {source_label} {prefix}: missing New class id");
+                continue;
+            }
+        };
+        let new_class_id = match normalize_uid(&format!("{prefix}.New"), &raw_new) {
+            Ok(id) => id,
+            Err(error) => {
+                log::warn!("ignoring {source_label} {prefix}: {error}");
+                continue;
+            }
+        };
+        let Some(raw_old) = raw_old else {
+            continue;
+        };
         // Shipping plugins do this (Spitfire's BBC Symphony Orchestra names a class it does
         // not export). The mapping can never resolve, so it is dropped rather than failing
-        // the whole module. Its old ids are still validated and counted against the limits
-        // below; only the cross-entry checks and the result skip it.
-        let exported = valid_new_class_ids.contains(&new_class_id);
-        if !exported {
+        // the whole module. Its old ids were already counted against the limits above.
+        if !valid_new_class_ids.contains(&new_class_id) {
             log::warn!(
                 "{prefix}.New references class {new_class_id}, which is not a current audio \
                  class; ignoring this mapping"
             );
-        }
-        if mapping.old_class_ids.len() > MAX_OLD_IDS_PER_ENTRY {
-            return invalid(format!(
-                "{prefix}.Old has {} entries; limit is {MAX_OLD_IDS_PER_ENTRY}",
-                mapping.old_class_ids.len()
-            ));
-        }
-        total_old_ids = total_old_ids
-            .checked_add(mapping.old_class_ids.len())
-            .ok_or_else(|| Error::PluginLoadFailed("moduleinfo count overflow".to_string()))?;
-        if total_old_ids > MAX_TOTAL_OLD_IDS {
-            return invalid(format!(
-                "Compatibility contains {total_old_ids} old ids; limit is {MAX_TOTAL_OLD_IDS}"
-            ));
+            continue;
         }
 
-        let mut entry_seen = HashSet::with_capacity(mapping.old_class_ids.len());
-        let mut old_class_ids = Vec::with_capacity(mapping.old_class_ids.len());
-        for (old_index, old) in mapping.old_class_ids.into_iter().enumerate() {
-            let old_class_id = normalize_uid(&format!("{prefix}.Old[{old_index}]"), &old)?;
+        let mut entry_seen = HashSet::with_capacity(raw_old.len());
+        let mut old_class_ids = Vec::with_capacity(raw_old.len());
+        let mut entry_valid = true;
+        for (old_index, old_value) in raw_old.into_iter().enumerate() {
+            let Some(old) = old_value.as_str() else {
+                log::warn!(
+                    "ignoring {source_label} {prefix}: Old[{old_index}] must be a string, got {}",
+                    json_kind(&old_value)
+                );
+                entry_valid = false;
+                break;
+            };
+            let old_class_id = match normalize_uid(&format!("{prefix}.Old[{old_index}]"), old) {
+                Ok(id) => id,
+                Err(error) => {
+                    log::warn!("ignoring {source_label} {prefix}: {error}");
+                    entry_valid = false;
+                    break;
+                }
+            };
             if old_class_id == new_class_id {
-                return invalid(format!("{prefix}.Old contains its own replacement id"));
+                log::warn!(
+                    "ignoring {source_label} {prefix}: Old[{old_index}] contains its own \
+                     replacement id {new_class_id}"
+                );
+                entry_valid = false;
+                break;
             }
             if !entry_seen.insert(old_class_id.clone()) {
-                return invalid(format!("{prefix}.Old duplicates {old_class_id}"));
+                log::warn!(
+                    "{source_label} {prefix}: Old lists {old_class_id} more than once; using it \
+                     once"
+                );
+                continue;
             }
             old_class_ids.push(old_class_id);
         }
-        if exported {
+        if entry_valid {
             compatibility.push(ClassCompatibility {
                 new_class_id,
                 old_class_ids,
@@ -880,13 +1005,24 @@ mod tests {
         }
     }
 
-    fn raw_module(compatibility: Vec<RawCompatibility>) -> RawModuleInfo {
+    fn compat_entry(new_class_id: &str, old_class_ids: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "New": new_class_id,
+            "Old": old_class_ids,
+        })
+    }
+
+    fn raw_module(compatibility: Vec<serde_json::Value>) -> RawModuleInfo {
         RawModuleInfo {
             name: "Test".to_string(),
             version: "1.0".to_string(),
             factory: RawFactoryInfo::default(),
             classes: vec![raw_class(CURRENT_UID)],
-            compatibility,
+            compatibility: if compatibility.is_empty() {
+                None
+            } else {
+                Some(serde_json::Value::Array(compatibility))
+            },
         }
     }
 
@@ -947,12 +1083,53 @@ mod tests {
     }
 
     #[test]
+    fn returns_none_when_moduleinfo_is_absent() {
+        let bundle = TempBundle::new();
+        assert_eq!(read(&bundle.0).expect("absent moduleinfo"), None);
+    }
+
+    #[test]
+    fn treats_empty_and_whitespace_only_moduleinfo_as_absent() {
+        for relative in [
+            "Contents/Resources/moduleinfo.json",
+            "Contents/moduleinfo.json",
+        ] {
+            for content in [b"" as &[u8], b"   \t\r\n  "] {
+                let bundle = TempBundle::new();
+                std::fs::write(bundle.0.join(relative), content).expect("write moduleinfo");
+                assert_eq!(
+                    read(&bundle.0).expect("empty/whitespace moduleinfo should be absent"),
+                    None,
+                    "path={relative}, len={}",
+                    content.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_non_empty_moduleinfo_and_non_files() {
+        let malformed = TempBundle::new();
+        std::fs::write(
+            malformed.0.join("Contents/Resources/moduleinfo.json"),
+            b"{not valid json",
+        )
+        .expect("write malformed moduleinfo");
+        assert!(read(&malformed.0).is_err());
+
+        let dir_as_file = TempBundle::new();
+        std::fs::create_dir_all(dir_as_file.0.join("Contents/Resources/moduleinfo.json"))
+            .expect("create directory in place of moduleinfo.json");
+        assert!(read(&dir_as_file.0).is_err());
+    }
+
+    #[test]
     fn validates_and_resolves_compatibility_mappings() {
         let info = validate(
-            raw_module(vec![RawCompatibility {
-                new_class_id: CURRENT_UID.to_lowercase(),
-                old_class_ids: vec![OLD_UID.to_lowercase()],
-            }]),
+            raw_module(vec![compat_entry(
+                &CURRENT_UID.to_lowercase(),
+                &[&OLD_UID.to_lowercase()],
+            )]),
             PathBuf::from("moduleinfo.json"),
         )
         .expect("valid")
@@ -963,29 +1140,84 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_malformed_old_id() {
-        let invalid_uid = validate(
-            raw_module(vec![RawCompatibility {
-                new_class_id: CURRENT_UID.to_string(),
-                old_class_ids: vec!["short".to_string()],
-            }]),
-            PathBuf::from("moduleinfo.json"),
+    fn drops_a_malformed_old_id_mapping_without_failing_the_module() {
+        const SECOND_UID: &str = "0F1E2D3C4B5A69788796A5B4C3D2E1F0";
+        let mut raw = raw_module(vec![
+            compat_entry(CURRENT_UID, &["short"]),
+            compat_entry(SECOND_UID, &[OLD_UID]),
+        ]);
+        raw.classes.push(raw_class(SECOND_UID));
+
+        let info = validate(raw, PathBuf::from("moduleinfo.json"))
+            .expect("a malformed compatibility entry does not fail the module")
+            .expect("present");
+        assert_eq!(info.compatibility.len(), 1);
+        assert!(info.replaced_class_ids(CURRENT_UID).is_empty());
+        assert_eq!(info.resolve_class_id(OLD_UID), Some(SECOND_UID));
+    }
+
+    #[test]
+    fn drops_malformed_compatibility_shapes_while_preserving_valid_entries() {
+        const SECOND_UID: &str = "0F1E2D3C4B5A69788796A5B4C3D2E1F0";
+        const THIRD_OLD_UID: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let mut raw = raw_module(vec![
+            serde_json::json!("not an object"),
+            serde_json::json!({"New": 123, "Old": [OLD_UID]}),
+            serde_json::json!({"New": "short", "Old": [OLD_UID]}),
+            serde_json::json!({"New": CURRENT_UID, "Old": "not-an-array"}),
+            serde_json::json!({"New": CURRENT_UID, "Old": [42]}),
+            serde_json::json!({"New": CURRENT_UID, "Old": [CURRENT_UID]}),
+            compat_entry(SECOND_UID, &[OLD_UID, OLD_UID, THIRD_OLD_UID]),
+        ]);
+        raw.classes.push(raw_class(SECOND_UID));
+
+        let info = validate(raw, PathBuf::from("moduleinfo.json"))
+            .expect("malformed compatibility entries are dropped individually")
+            .expect("present");
+        assert_eq!(info.compatibility.len(), 1);
+        assert_eq!(info.resolve_class_id(OLD_UID), Some(SECOND_UID));
+        assert_eq!(info.resolve_class_id(THIRD_OLD_UID), Some(SECOND_UID));
+        assert_eq!(
+            info.replaced_class_ids(SECOND_UID),
+            [OLD_UID, THIRD_OLD_UID]
         );
-        assert!(invalid_uid.is_err());
+
+        for non_array in [
+            serde_json::json!(null),
+            serde_json::json!({}),
+            serde_json::json!("none"),
+        ] {
+            let mut bad_section = raw_module(Vec::new());
+            bad_section.compatibility = Some(non_array);
+            let info = validate(bad_section, PathBuf::from("moduleinfo.json"))
+                .expect("non-array Compatibility is dropped")
+                .expect("present");
+            assert!(info.compatibility.is_empty());
+            assert_eq!(info.classes.len(), 1);
+        }
+    }
+
+    #[test]
+    fn keeps_core_metadata_strict_even_with_compatibility_resilience() {
+        let mut bad_core = raw_module(vec![compat_entry(CURRENT_UID, &[OLD_UID])]);
+        bad_core.classes[0].cid = "not-a-valid-cid".to_string();
+        assert!(validate(bad_core, PathBuf::from("moduleinfo.json")).is_err());
+
+        let bundle = TempBundle::new();
+        std::fs::write(
+            bundle.0.join("Contents/Resources/moduleinfo.json"),
+            r#"{"Name":"Broken","Classes":"not-an-array","Compatibility":[]}"#,
+        )
+        .expect("write malformed core moduleinfo");
+        assert!(read(&bundle.0).is_err());
     }
 
     #[test]
     fn keeps_an_old_id_listed_twice_for_the_same_class_once() {
         let info = validate(
             raw_module(vec![
-                RawCompatibility {
-                    new_class_id: CURRENT_UID.to_string(),
-                    old_class_ids: vec![OLD_UID.to_string()],
-                },
-                RawCompatibility {
-                    new_class_id: CURRENT_UID.to_string(),
-                    old_class_ids: vec![OLD_UID.to_string()],
-                },
+                compat_entry(CURRENT_UID, &[OLD_UID]),
+                compat_entry(CURRENT_UID, &[OLD_UID]),
             ]),
             PathBuf::from("moduleinfo.json"),
         )
@@ -1002,14 +1234,8 @@ mod tests {
         const SECOND_UID: &str = "0F1E2D3C4B5A69788796A5B4C3D2E1F0";
         const OTHER_OLD_UID: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         let mut raw = raw_module(vec![
-            RawCompatibility {
-                new_class_id: CURRENT_UID.to_string(),
-                old_class_ids: vec![OLD_UID.to_string(), OTHER_OLD_UID.to_string()],
-            },
-            RawCompatibility {
-                new_class_id: SECOND_UID.to_string(),
-                old_class_ids: vec![OLD_UID.to_string()],
-            },
+            compat_entry(CURRENT_UID, &[OLD_UID, OTHER_OLD_UID]),
+            compat_entry(SECOND_UID, &[OLD_UID]),
         ]);
         raw.classes.push(raw_class(SECOND_UID));
 
@@ -1026,14 +1252,8 @@ mod tests {
     fn ignores_a_mapping_to_a_class_the_module_does_not_export() {
         let info = validate(
             raw_module(vec![
-                RawCompatibility {
-                    new_class_id: "56534553616E746262632073796D7068".to_string(),
-                    old_class_ids: vec![OLD_UID.to_string()],
-                },
-                RawCompatibility {
-                    new_class_id: CURRENT_UID.to_string(),
-                    old_class_ids: vec![OLD_UID.to_string()],
-                },
+                compat_entry("56534553616E746262632073796D7068", &[OLD_UID]),
+                compat_entry(CURRENT_UID, &[OLD_UID]),
             ]),
             PathBuf::from("moduleinfo.json"),
         )
@@ -1043,28 +1263,80 @@ mod tests {
         assert_eq!(info.resolve_class_id(OLD_UID), Some(CURRENT_UID));
     }
 
-    /// A skipped mapping is still part of the file: its old ids are normalized and counted
-    /// against the limits like any other entry's.
+    /// A skipped or malformed mapping still counts against the per-entry and total limits so
+    /// oversized compatibility arrays cannot bypass bounds.
     #[test]
-    fn a_skipped_mapping_still_has_its_old_ids_validated() {
+    fn a_skipped_mapping_still_counts_against_compatibility_limits() {
         let unknown_new = "56534553616E746262632073796D7068";
         let malformed = validate(
-            raw_module(vec![RawCompatibility {
-                new_class_id: unknown_new.to_string(),
-                old_class_ids: vec!["short".to_string()],
-            }]),
+            raw_module(vec![compat_entry(unknown_new, &["short"])]),
             PathBuf::from("moduleinfo.json"),
-        );
-        assert!(malformed.is_err());
+        )
+        .expect("malformed skipped mapping is dropped rather than failing the bundle")
+        .expect("module info");
+        assert!(malformed.compatibility.is_empty());
 
         let over_limit = validate(
-            raw_module(vec![RawCompatibility {
-                new_class_id: unknown_new.to_string(),
-                old_class_ids: vec![OLD_UID.to_string(); MAX_OLD_IDS_PER_ENTRY + 1],
-            }]),
+            raw_module(vec![serde_json::json!({
+                "New": unknown_new,
+                "Old": vec![OLD_UID; MAX_OLD_IDS_PER_ENTRY + 1],
+            })]),
             PathBuf::from("moduleinfo.json"),
         );
         assert!(over_limit.is_err());
+
+        let bad_new_over_limit = validate(
+            raw_module(vec![serde_json::json!({
+                "New": "invalid",
+                "Old": vec![OLD_UID; MAX_OLD_IDS_PER_ENTRY + 1],
+            })]),
+            PathBuf::from("moduleinfo.json"),
+        );
+        assert!(bad_new_over_limit.is_err());
+    }
+
+    #[test]
+    fn runtime_compatibility_drops_bad_entries_and_enforces_limits() {
+        const SECOND_UID: &str = "0F1E2D3C4B5A69788796A5B4C3D2E1F0";
+        let audio_classes = HashSet::from([CURRENT_UID.to_string(), SECOND_UID.to_string()]);
+
+        // Empty / whitespace / invalid JSON / wrong top-level shape degrade cleanly to empty.
+        for payload in [b"" as &[u8], b"  \n\t ", b"{broken json", b"{\"New\": 1}"] {
+            let parsed = parse_runtime_compatibility(payload, &audio_classes)
+                .expect("malformed runtime compatibility does not fail the plugin");
+            assert!(parsed.is_empty());
+        }
+
+        // Valid JSON5 entries survive alongside malformed entries.
+        let mixed = format!(
+            r#"[
+                // malformed entry
+                {{"New": "{CURRENT_UID}", "Old": ["short"]}},
+                "garbage",
+                {{"New": "{SECOND_UID}", "Old": ["{}"],}},
+            ]"#,
+            OLD_UID.to_lowercase()
+        );
+        let parsed = parse_runtime_compatibility(mixed.as_bytes(), &audio_classes)
+            .expect("valid runtime entries survive");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].new_class_id, SECOND_UID);
+        assert_eq!(parsed[0].old_class_ids, [OLD_UID]);
+
+        // Byte-size and entry-count bounds remain strict errors.
+        let oversized = vec![b' '; (MAX_MODULE_INFO_BYTES as usize) + 1];
+        assert!(parse_runtime_compatibility(&oversized, &audio_classes).is_err());
+
+        let too_many = serde_json::Value::Array(vec![
+            compat_entry(CURRENT_UID, &[]);
+            MAX_COMPATIBILITY_ENTRIES + 1
+        ]);
+        assert!(validate_compatibility_value(
+            "runtime compatibility JSON",
+            too_many,
+            &audio_classes
+        )
+        .is_err());
     }
 
     #[test]
