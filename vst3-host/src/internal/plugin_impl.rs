@@ -24,14 +24,17 @@ use vst3::Steinberg::{
 use vst3::{ComPtr, ComWrapper, Interface, Steinberg::Vst::*, Steinberg::*};
 
 #[cfg(target_os = "linux")]
-use super::com_implementations::RunLoopRegistry;
+use super::com_implementations::{
+    clear_run_loop_owner, shutdown_run_loop, RunLoopOwner, RunLoopRegistry,
+    MAX_RUN_LOOP_HANDLERS_PER_TICK, MAX_RUN_LOOP_TIMERS_PER_TICK,
+};
 use super::{
     com_implementations::{
         create_event_list, create_host_application, create_host_plug_frame,
         create_memory_stream_from_with_metadata, create_memory_stream_with_metadata,
         create_state_restore_stream, ComponentHandler, ConnectionPair, HostApplication,
-        HostEventList, HostPlugFrame, ParameterChanges, StreamStateType, MAX_EDITOR_FEEDBACK,
-        MAX_HOST_NOTIFICATIONS, MAX_QUEUED_EVENTS,
+        HostEventList, HostPlugFrame, ParameterChanges, RunLoopFdKind, StreamStateType,
+        MAX_EDITOR_FEEDBACK, MAX_HOST_NOTIFICATIONS, MAX_QUEUED_EVENTS,
     },
     module_loader::{load_module, VstModule},
 };
@@ -2068,6 +2071,8 @@ impl PluginImpl {
             // keep `host_app` scoped to this instance's component/controller and data exchange
             // without overwriting the module-global factory context.
             let host_app = create_host_application();
+            #[cfg(target_os = "linux")]
+            let run_loop = host_app.run_loop();
             let host_ctx = host_app.to_com_ptr::<IHostApplication>();
             let context = host_ctx
                 .as_ref()
@@ -2124,6 +2129,10 @@ impl PluginImpl {
             // The component is live from here: it may have spawned threads and registered
             // callbacks, so every failure below has to run the full ordered teardown before the
             // module unloads. The guard does that until the finished `PluginImpl` takes over.
+            #[cfg(target_os = "linux")]
+            let mut initialized =
+                InitializedComponent::new(component.clone(), Arc::clone(&run_loop));
+            #[cfg(not(target_os = "linux"))]
             let mut initialized = InitializedComponent::new(component.clone());
 
             // VST3 3.7 requires hosts to query this after initialize and before activation.
@@ -2241,10 +2250,9 @@ impl PluginImpl {
             }
 
             // Editor resize plumbing (an IPlugFrame the view can call into),
-            // plus the Linux IRunLoop registry VSTGUI-based editors need.
+            // sharing the Linux IRunLoop registry with `host_app` so both
+            // host-context and editor-frame registrations are serviced together.
             let editor_resize = Arc::new(Mutex::new(None));
-            #[cfg(target_os = "linux")]
-            let run_loop = Arc::new(Mutex::new(RunLoopRegistry::new()));
             #[cfg(target_os = "linux")]
             let plug_frame = create_host_plug_frame(editor_resize.clone(), run_loop.clone());
             #[cfg(not(target_os = "linux"))]
@@ -5689,17 +5697,17 @@ impl ControlShared {
                 }
             }
         }
-        // Drop any run-loop registrations the editor left behind. A well-behaved plugin
-        // unregisters its own handlers and timers during `removed()`, but one that doesn't would
-        // otherwise leave live ComPtrs into a view that no longer exists — and since
-        // `Plugin::service_run_loop` and `ControlLink::service_run_loop` are public with no
-        // editor-open guard, a host driving either from its frame loop would then dispatch
-        // straight into the removed view.
+        // Drop any run-loop registrations the editor left behind through `HostPlugFrame`.
+        // A well-behaved plugin unregisters its own handlers and timers during `removed()`,
+        // but one that doesn't would otherwise leave live ComPtrs into a view that no longer
+        // exists — and since `Plugin::service_run_loop` and `ControlLink::service_run_loop`
+        // are public with no editor-open guard, a host driving either from its frame loop
+        // would then dispatch straight into the removed view.
+        //
+        // Registrations made through `HostApplication` (`RunLoopOwner::HostContext`) belong
+        // to the plugin instance rather than the editor view and are preserved until unload.
         #[cfg(target_os = "linux")]
-        if let Ok(mut reg) = self.editor.run_loop.lock() {
-            reg.handlers.clear();
-            reg.timers.clear();
-        }
+        clear_run_loop_owner(&self.editor.run_loop, RunLoopOwner::PlugFrame);
         close_error.map_or(Ok(()), Err)
     }
 
@@ -5958,53 +5966,162 @@ impl ControlShared {
     }
 }
 
-/// Fire the editor's due `IRunLoop` timers and notify its ready file descriptors, from the
-/// registry the host frame keeps them in. Each callback runs with the registry's lock released:
-/// it may re-enter `registerTimer`/`unregisterTimer` (VSTGUI does), which takes the same lock.
+/// Decide whether a polled Linux `IRunLoop` file descriptor should invoke
+/// `IEventHandler::onFDIsSet`.
+///
+/// - `POLLNVAL` (closed/invalid descriptor) is never dispatched, even for X11
+///   connections, preserving descriptor lifetime across editor close/reopen.
+/// - Any descriptor reporting `POLLIN | POLLERR | POLLHUP` is dispatched.
+/// - An X11 server connection with `revents == 0` (open socket, no kernel-queued
+///   bytes) is still dispatched once per tick so VSTGUI/XCB clients can drain
+///   events already buffered in userspace during synchronous X11 round trips.
+/// - Non-X11 descriptors with `revents == 0` are never dispatched, preventing
+///   UI-thread CPU spin or blocking reads.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn should_dispatch_run_loop_fd(kind: RunLoopFdKind, revents: i16) -> bool {
+    const READY_MASK: i16 = {
+        #[cfg(target_os = "linux")]
+        {
+            libc::POLLIN | libc::POLLERR | libc::POLLHUP
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0x0001 | 0x0008 | 0x0010
+        }
+    };
+    const NVAL_MASK: i16 = {
+        #[cfg(target_os = "linux")]
+        {
+            libc::POLLNVAL
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0x0020
+        }
+    };
+    if revents & NVAL_MASK != 0 {
+        return false;
+    }
+    if revents & READY_MASK != 0 {
+        return true;
+    }
+    matches!(kind, RunLoopFdKind::X11Connection)
+}
+
+/// Fire due `IRunLoop` timers and notify registered file descriptors from the
+/// shared registry backing `HostApplication` and `HostPlugFrame`.
+///
+/// Per-tick work is bounded (`MAX_RUN_LOOP_TIMERS_PER_TICK` timers and
+/// `MAX_RUN_LOOP_HANDLERS_PER_TICK` descriptor notifications, each entry at most
+/// once per tick, round-robin when capped). Every callback runs with the registry
+/// lock released and re-checks liveness before invoking, so re-entrant
+/// `register*`/`unregister*` or editor close cannot deadlock or dispatch into a
+/// removed handler.
 #[cfg(target_os = "linux")]
 fn service_editor_run_loop(run_loop: &Mutex<RunLoopRegistry>) {
     use vst3::Steinberg::Linux::{IEventHandlerTrait, ITimerHandlerTrait};
 
-    // Fire due timers. Snapshot the handlers, then invoke with the lock released.
+    // 1. Fire due timers (bounded per tick, round-robin on cap).
     let now = std::time::Instant::now();
     let mut due = Vec::new();
-    if let Ok(mut reg) = run_loop.lock() {
-        for timer in reg.timers.iter_mut() {
-            if now >= timer.due {
-                timer.due = now + std::time::Duration::from_millis(timer.interval_ms);
-                due.push(timer.handler.clone());
+    {
+        let mut reg = run_loop.lock().unwrap_or_else(|poison| poison.into_inner());
+        if reg.is_closed() {
+            return;
+        }
+        let len = reg.timers.len();
+        if len > 0 {
+            let start = reg.timer_cursor % len;
+            let mut capped_next = None;
+            for offset in 0..len {
+                let idx = (start + offset) % len;
+                let timer = &mut reg.timers[idx];
+                if now >= timer.due {
+                    timer.due = now + std::time::Duration::from_millis(timer.interval_ms);
+                    due.push((timer.id, timer.handler.clone()));
+                    if due.len() >= MAX_RUN_LOOP_TIMERS_PER_TICK {
+                        capped_next = Some((idx + 1) % len);
+                        break;
+                    }
+                }
             }
+            reg.timer_cursor = capped_next.unwrap_or(0);
         }
     }
-    for handler in due {
-        unsafe { handler.onTimer() };
+    for (id, handler) in due {
+        let still_live = {
+            let reg = run_loop.lock().unwrap_or_else(|poison| poison.into_inner());
+            !reg.is_closed() && reg.has_timer(id)
+        };
+        if still_live {
+            unsafe { handler.onTimer() };
+        }
     }
 
-    // Poll registered fds (zero timeout - never blocks the UI thread)
-    // and notify ready ones. Same snapshot-then-invoke pattern.
-    let handlers: Vec<_> = match run_loop.lock() {
-        Ok(reg) => reg.handlers.clone(),
-        Err(_) => return,
+    // 2. Poll registered fds (zero timeout - never blocks the UI thread) and
+    // notify ready descriptors plus valid X11 connections (at most once per tick).
+    let (handlers, start_cursor) = {
+        let reg = run_loop.lock().unwrap_or_else(|poison| poison.into_inner());
+        if reg.is_closed() || reg.handlers.is_empty() {
+            return;
+        }
+        let start = reg.handler_cursor % reg.handlers.len();
+        let snapshot: Vec<_> = reg
+            .handlers
+            .iter()
+            .map(|entry| (entry.id, entry.handler.clone(), entry.fd, entry.kind))
+            .collect();
+        (snapshot, start)
     };
-    if handlers.is_empty() {
-        return;
-    }
+
     let mut fds: Vec<libc::pollfd> = handlers
         .iter()
-        .map(|&(_, fd)| libc::pollfd {
+        .map(|&(_, _, fd, _)| libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
         })
         .collect();
-    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 0) };
-    if ready > 0 {
-        for (pfd, (handler, fd)) in fds.iter().zip(handlers.iter()) {
-            if pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
-                unsafe { handler.onFDIsSet(*fd) };
-            }
+    let mut ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) };
+    if ready < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+        for pfd in &mut fds {
+            pfd.revents = 0;
+        }
+        ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) };
+    }
+    if ready < 0 {
+        return;
+    }
+
+    let len = handlers.len();
+    let mut dispatched = 0usize;
+    let mut next_cursor = 0usize;
+    for offset in 0..len {
+        let idx = (start_cursor + offset) % len;
+        let pfd = &fds[idx];
+        let (id, ref handler, fd, kind) = handlers[idx];
+        if !should_dispatch_run_loop_fd(kind, pfd.revents) {
+            continue;
+        }
+        let still_live = {
+            let reg = run_loop.lock().unwrap_or_else(|poison| poison.into_inner());
+            !reg.is_closed() && reg.has_handler(id)
+        };
+        if !still_live {
+            continue;
+        }
+        unsafe { handler.onFDIsSet(fd) };
+        dispatched += 1;
+        if dispatched >= MAX_RUN_LOOP_HANDLERS_PER_TICK {
+            next_cursor = (idx + 1) % len;
+            break;
         }
     }
+    {
+        let mut reg = run_loop.lock().unwrap_or_else(|poison| poison.into_inner());
+        reg.handler_cursor = next_cursor;
+    }
+    drop(handlers);
 }
 
 /// The cached units, or `None` when none are cached or a control link's drain or restart marked
@@ -6186,10 +6303,25 @@ struct InitializedComponent {
     controller: Option<ComPtr<IEditController>>,
     single_component: bool,
     connection: Option<ConnectionPair>,
+    #[cfg(target_os = "linux")]
+    run_loop: Arc<Mutex<RunLoopRegistry>>,
     armed: bool,
 }
 
 impl InitializedComponent {
+    #[cfg(target_os = "linux")]
+    fn new(component: ComPtr<IComponent>, run_loop: Arc<Mutex<RunLoopRegistry>>) -> Self {
+        Self {
+            component,
+            controller: None,
+            single_component: false,
+            connection: None,
+            run_loop,
+            armed: true,
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn new(component: ComPtr<IComponent>) -> Self {
         Self {
             component,
@@ -6238,6 +6370,8 @@ impl Drop for InitializedComponent {
                 self.connection.as_ref(),
             );
         }
+        #[cfg(target_os = "linux")]
+        shutdown_run_loop(&self.run_loop);
     }
 }
 
@@ -6313,6 +6447,13 @@ impl Drop for PluginImpl {
                 self.connection.as_ref(),
             );
         }
+
+        // Release any host-context (or stray plug-frame) Linux IRunLoop handlers/timers
+        // after `terminate()` has had a chance to unregister them, and strictly BEFORE
+        // `_module` is dropped/unloaded so COM `Release()` never runs against an unloaded
+        // module and any surviving `ControlLink::service_run_loop` becomes a no-op.
+        #[cfg(target_os = "linux")]
+        self._host_app.shutdown_run_loop();
     }
 }
 
@@ -8526,6 +8667,8 @@ mod transport_midi_fixture_tests {
             .to_com_ptr::<IAudioProcessor>()
             .expect("IAudioProcessor");
         let host_app = create_host_application();
+        #[cfg(target_os = "linux")]
+        let run_loop = host_app.run_loop();
         let deferred_controller_sync = Arc::new(ArrayQueue::new(MAX_DEFERRED_CONTROLLER_SYNC));
         let info = PluginInfo {
             path: PathBuf::from("/fake/recording.vst3"),
@@ -8607,7 +8750,7 @@ mod transport_midi_fixture_tests {
             chunk_events: Vec::with_capacity(MAX_QUEUED_EVENTS),
             output_events_owned: Arc::new(ArrayQueue::new(16)),
             #[cfg(target_os = "linux")]
-            run_loop: Arc::new(Mutex::new(RunLoopRegistry::default())),
+            run_loop,
             _module: Box::new(StubModule(PathBuf::from("/fake/recording.vst3"))),
             _host_app: host_app,
             control_thread: thread::current().id(),
@@ -9184,5 +9327,1070 @@ mod transport_midi_fixture_tests {
         runner.stop().unwrap();
         drop(runner);
         assert!(control.service_teardown());
+    }
+}
+
+#[cfg(test)]
+mod linux_run_loop_dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn run_loop_fd_dispatch_policy_rules() {
+        #[cfg(target_os = "linux")]
+        let (pollin, pollerr, pollhup, pollnval) =
+            (libc::POLLIN, libc::POLLERR, libc::POLLHUP, libc::POLLNVAL);
+        #[cfg(not(target_os = "linux"))]
+        let (pollin, pollerr, pollhup, pollnval) = (0x0001i16, 0x0008i16, 0x0010i16, 0x0020i16);
+
+        // X11 connections are dispatched when readable AND when revents == 0 (for
+        // internally buffered XCB/Xlib events), but NEVER when POLLNVAL is set.
+        assert!(should_dispatch_run_loop_fd(RunLoopFdKind::X11Connection, 0));
+        assert!(should_dispatch_run_loop_fd(
+            RunLoopFdKind::X11Connection,
+            pollin
+        ));
+        assert!(should_dispatch_run_loop_fd(
+            RunLoopFdKind::X11Connection,
+            pollhup
+        ));
+        assert!(!should_dispatch_run_loop_fd(
+            RunLoopFdKind::X11Connection,
+            pollnval
+        ));
+        assert!(!should_dispatch_run_loop_fd(
+            RunLoopFdKind::X11Connection,
+            pollin | pollnval
+        ));
+
+        // Non-X11 descriptors are ONLY dispatched when poll reports readiness —
+        // never when unreadable (revents == 0) and never when POLLNVAL.
+        assert!(!should_dispatch_run_loop_fd(RunLoopFdKind::Other, 0));
+        assert!(should_dispatch_run_loop_fd(RunLoopFdKind::Other, pollin));
+        assert!(should_dispatch_run_loop_fd(RunLoopFdKind::Other, pollerr));
+        assert!(should_dispatch_run_loop_fd(RunLoopFdKind::Other, pollhup));
+        assert!(!should_dispatch_run_loop_fd(RunLoopFdKind::Other, pollnval));
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use super::*;
+        use crate::plugin::{Plugin, WindowHandle};
+        use std::collections::VecDeque;
+        use std::os::raw::c_char;
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+        use vst3::Steinberg::Linux::{
+            FileDescriptor, IEventHandler, IEventHandlerTrait, IRunLoop, IRunLoopTrait,
+            ITimerHandler, ITimerHandlerTrait,
+        };
+        use vst3::{Class, ComRef};
+
+        struct OwnedFd(libc::c_int);
+
+        impl OwnedFd {
+            fn close_now(&mut self) {
+                if self.0 >= 0 {
+                    unsafe {
+                        libc::close(self.0);
+                    }
+                    self.0 = -1;
+                }
+            }
+        }
+
+        impl Drop for OwnedFd {
+            fn drop(&mut self) {
+                self.close_now();
+            }
+        }
+
+        fn make_pipe() -> (OwnedFd, OwnedFd) {
+            let mut fds = [-1; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            (OwnedFd(fds[0]), OwnedFd(fds[1]))
+        }
+
+        fn make_x11_abstract_socket_pair(tag: u32) -> (OwnedFd, OwnedFd) {
+            let server = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+            assert!(server >= 0);
+            let server = OwnedFd(server);
+
+            let name = format!("/tmp/.X11-unix/X{}{}", std::process::id() % 10000, tag);
+            let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            let sun_path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+            let bytes = name.as_bytes();
+            addr.sun_path[0] = 0;
+            for (dst, &byte) in addr.sun_path[1..1 + bytes.len()].iter_mut().zip(bytes) {
+                *dst = byte as c_char;
+            }
+            let addr_len = (sun_path_offset + 1 + bytes.len()) as libc::socklen_t;
+
+            assert_eq!(
+                unsafe {
+                    libc::bind(
+                        server.0,
+                        (&addr as *const libc::sockaddr_un).cast(),
+                        addr_len,
+                    )
+                },
+                0,
+                "bind abstract X11 test socket failed: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(unsafe { libc::listen(server.0, 4) }, 0);
+
+            let client = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+            assert!(client >= 0);
+            let client = OwnedFd(client);
+            assert_eq!(
+                unsafe {
+                    libc::connect(
+                        client.0,
+                        (&addr as *const libc::sockaddr_un).cast(),
+                        addr_len,
+                    )
+                },
+                0,
+                "connect abstract X11 test socket failed: {}",
+                std::io::Error::last_os_error()
+            );
+            (server, client)
+        }
+
+        struct DropOrderModule {
+            path: PathBuf,
+            log: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl VstModule for DropOrderModule {
+            fn get_factory(&self) -> Result<*mut IPluginFactory> {
+                Err(Error::Other("stub".into()))
+            }
+
+            fn path(&self) -> &Path {
+                &self.path
+            }
+        }
+
+        impl Drop for DropOrderModule {
+            fn drop(&mut self) {
+                self.log.lock().unwrap().push("module_drop");
+            }
+        }
+
+        struct RecordingTimer {
+            label: &'static str,
+            fires: Arc<AtomicUsize>,
+            drop_log: Arc<Mutex<Vec<&'static str>>>,
+            unregister_other: Mutex<Option<(ComPtr<IRunLoop>, *mut ITimerHandler)>>,
+        }
+
+        unsafe impl Send for RecordingTimer {}
+        unsafe impl Sync for RecordingTimer {}
+
+        impl Class for RecordingTimer {
+            type Interfaces = (ITimerHandler,);
+        }
+
+        impl ITimerHandlerTrait for RecordingTimer {
+            unsafe fn onTimer(&self) {
+                self.fires.fetch_add(1, Ordering::SeqCst);
+                if let Some((run_loop, other)) = self.unregister_other.lock().unwrap().take() {
+                    let _ = run_loop.unregisterTimer(other);
+                }
+            }
+        }
+
+        impl Drop for RecordingTimer {
+            fn drop(&mut self) {
+                self.drop_log.lock().unwrap().push(self.label);
+            }
+        }
+
+        struct RecordingFdHandler {
+            label: &'static str,
+            calls: Arc<AtomicUsize>,
+            buffered_events: Arc<Mutex<VecDeque<&'static str>>>,
+            drained_events: Arc<Mutex<Vec<&'static str>>>,
+            drain_one_byte_on_call: bool,
+            drop_log: Arc<Mutex<Vec<&'static str>>>,
+            unregister_other: Mutex<Option<(ComPtr<IRunLoop>, *mut IEventHandler)>>,
+        }
+
+        unsafe impl Send for RecordingFdHandler {}
+        unsafe impl Sync for RecordingFdHandler {}
+
+        impl Class for RecordingFdHandler {
+            type Interfaces = (IEventHandler,);
+        }
+
+        impl IEventHandlerTrait for RecordingFdHandler {
+            unsafe fn onFDIsSet(&self, fd: FileDescriptor) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.drain_one_byte_on_call {
+                    let mut byte = 0u8;
+                    let _ = libc::read(fd, (&mut byte as *mut u8).cast(), 1);
+                }
+                if let Some(ev) = self.buffered_events.lock().unwrap().pop_front() {
+                    self.drained_events.lock().unwrap().push(ev);
+                }
+                if let Some((run_loop, other)) = self.unregister_other.lock().unwrap().take() {
+                    let _ = run_loop.unregisterEventHandler(other);
+                }
+            }
+        }
+
+        impl Drop for RecordingFdHandler {
+            fn drop(&mut self) {
+                self.drop_log.lock().unwrap().push(self.label);
+            }
+        }
+
+        struct FakeRunLoopView {
+            x11_fd: FileDescriptor,
+            x11_calls: Arc<AtomicUsize>,
+            x11_buffered: Arc<Mutex<VecDeque<&'static str>>>,
+            x11_drained: Arc<Mutex<Vec<&'static str>>>,
+            pipe_fd: FileDescriptor,
+            pipe_calls: Arc<AtomicUsize>,
+            editor_timer_fires: Arc<AtomicUsize>,
+            drop_log: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl Class for FakeRunLoopView {
+            type Interfaces = (IPlugView,);
+        }
+
+        impl IPlugViewTrait for FakeRunLoopView {
+            unsafe fn isPlatformTypeSupported(&self, _type: FIDString) -> tresult {
+                kResultOk
+            }
+
+            unsafe fn attached(&self, _parent: *mut std::ffi::c_void, _type: FIDString) -> tresult {
+                kResultOk
+            }
+
+            unsafe fn removed(&self) -> tresult {
+                // Deliberately omit unregistering to prove `close_editor` cleans up
+                // plug-frame registrations without touching host-context ones.
+                kResultOk
+            }
+
+            unsafe fn onWheel(&self, _distance: f32) -> tresult {
+                kResultFalse
+            }
+
+            unsafe fn onKeyDown(
+                &self,
+                _key: char16,
+                _key_code: int16,
+                _modifiers: int16,
+            ) -> tresult {
+                kResultFalse
+            }
+
+            unsafe fn onKeyUp(&self, _key: char16, _key_code: int16, _modifiers: int16) -> tresult {
+                kResultFalse
+            }
+
+            unsafe fn getSize(&self, size: *mut ViewRect) -> tresult {
+                if size.is_null() {
+                    return kInvalidArgument;
+                }
+                *size = ViewRect {
+                    left: 0,
+                    top: 0,
+                    right: 320,
+                    bottom: 240,
+                };
+                kResultOk
+            }
+
+            unsafe fn onSize(&self, _new_size: *mut ViewRect) -> tresult {
+                kResultOk
+            }
+
+            unsafe fn onFocus(&self, _state: TBool) -> tresult {
+                kResultOk
+            }
+
+            unsafe fn setFrame(&self, frame: *mut IPlugFrame) -> tresult {
+                if let Some(frame_ref) = ComRef::<IPlugFrame>::from_raw(frame) {
+                    if let Some(run_loop) = frame_ref.cast::<IRunLoop>() {
+                        let x11_handler = ComWrapper::new(RecordingFdHandler {
+                            label: "editor_x11_drop",
+                            calls: self.x11_calls.clone(),
+                            buffered_events: self.x11_buffered.clone(),
+                            drained_events: self.x11_drained.clone(),
+                            drain_one_byte_on_call: false,
+                            drop_log: self.drop_log.clone(),
+                            unregister_other: Mutex::new(None),
+                        })
+                        .to_com_ptr::<IEventHandler>()
+                        .unwrap();
+                        let pipe_handler = ComWrapper::new(RecordingFdHandler {
+                            label: "editor_pipe_drop",
+                            calls: self.pipe_calls.clone(),
+                            buffered_events: Arc::new(Mutex::new(VecDeque::new())),
+                            drained_events: Arc::new(Mutex::new(Vec::new())),
+                            drain_one_byte_on_call: true,
+                            drop_log: self.drop_log.clone(),
+                            unregister_other: Mutex::new(None),
+                        })
+                        .to_com_ptr::<IEventHandler>()
+                        .unwrap();
+                        let timer = ComWrapper::new(RecordingTimer {
+                            label: "editor_timer_drop",
+                            fires: self.editor_timer_fires.clone(),
+                            drop_log: self.drop_log.clone(),
+                            unregister_other: Mutex::new(None),
+                        })
+                        .to_com_ptr::<ITimerHandler>()
+                        .unwrap();
+
+                        assert_eq!(
+                            run_loop.registerEventHandler(x11_handler.as_ptr(), self.x11_fd),
+                            kResultOk
+                        );
+                        assert_eq!(
+                            run_loop.registerEventHandler(pipe_handler.as_ptr(), self.pipe_fd),
+                            kResultOk
+                        );
+                        assert_eq!(run_loop.registerTimer(timer.as_ptr(), 1), kResultOk);
+                    }
+                }
+                kResultOk
+            }
+
+            unsafe fn canResize(&self) -> tresult {
+                kResultFalse
+            }
+
+            unsafe fn checkSizeConstraint(&self, _rect: *mut ViewRect) -> tresult {
+                kResultOk
+            }
+        }
+
+        struct RunLoopFixturePlugin {
+            host_pipe_fd: FileDescriptor,
+            host_pipe_calls: Arc<AtomicUsize>,
+            host_timer_fires: Arc<AtomicUsize>,
+            editor_x11_fd: Arc<AtomicI32>,
+            editor_x11_calls: Arc<AtomicUsize>,
+            editor_x11_buffered: Arc<Mutex<VecDeque<&'static str>>>,
+            editor_x11_drained: Arc<Mutex<Vec<&'static str>>>,
+            editor_pipe_fd: FileDescriptor,
+            editor_pipe_calls: Arc<AtomicUsize>,
+            editor_timer_fires: Arc<AtomicUsize>,
+            drop_log: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl Class for RunLoopFixturePlugin {
+            type Interfaces = (IComponent, IAudioProcessor, IEditController);
+        }
+
+        impl IPluginBaseTrait for RunLoopFixturePlugin {
+            unsafe fn initialize(&self, context: *mut FUnknown) -> tresult {
+                let Some(ctx) = ComRef::<FUnknown>::from_raw(context) else {
+                    return kInvalidArgument;
+                };
+                let Some(run_loop) = ctx.cast::<IRunLoop>() else {
+                    return kNoInterface;
+                };
+                let pipe_handler = ComWrapper::new(RecordingFdHandler {
+                    label: "host_pipe_drop",
+                    calls: self.host_pipe_calls.clone(),
+                    buffered_events: Arc::new(Mutex::new(VecDeque::new())),
+                    drained_events: Arc::new(Mutex::new(Vec::new())),
+                    drain_one_byte_on_call: true,
+                    drop_log: self.drop_log.clone(),
+                    unregister_other: Mutex::new(None),
+                })
+                .to_com_ptr::<IEventHandler>()
+                .unwrap();
+                let timer = ComWrapper::new(RecordingTimer {
+                    label: "host_timer_drop",
+                    fires: self.host_timer_fires.clone(),
+                    drop_log: self.drop_log.clone(),
+                    unregister_other: Mutex::new(None),
+                })
+                .to_com_ptr::<ITimerHandler>()
+                .unwrap();
+
+                assert_eq!(
+                    run_loop.registerEventHandler(pipe_handler.as_ptr(), self.host_pipe_fd),
+                    kResultOk
+                );
+                assert_eq!(run_loop.registerTimer(timer.as_ptr(), 1), kResultOk);
+                kResultOk
+            }
+
+            unsafe fn terminate(&self) -> tresult {
+                // Deliberately leave host-context registrations behind to verify
+                // `PluginImpl::drop` releases them strictly before `_module` drops.
+                kResultOk
+            }
+        }
+
+        impl IComponentTrait for RunLoopFixturePlugin {
+            unsafe fn getControllerClassId(&self, _class_id: *mut TUID) -> tresult {
+                kNotImplemented
+            }
+            unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
+                kResultOk
+            }
+            unsafe fn getBusCount(&self, _type: MediaType, _dir: BusDirection) -> int32 {
+                0
+            }
+            unsafe fn getBusInfo(
+                &self,
+                _type: MediaType,
+                _dir: BusDirection,
+                _index: int32,
+                _bus: *mut BusInfo,
+            ) -> tresult {
+                kResultFalse
+            }
+            unsafe fn getRoutingInfo(
+                &self,
+                _in_info: *mut RoutingInfo,
+                _out_info: *mut RoutingInfo,
+            ) -> tresult {
+                kNotImplemented
+            }
+            unsafe fn activateBus(
+                &self,
+                _type: MediaType,
+                _dir: BusDirection,
+                _index: int32,
+                _state: TBool,
+            ) -> tresult {
+                kResultOk
+            }
+            unsafe fn setActive(&self, _state: TBool) -> tresult {
+                kResultOk
+            }
+            unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+                kResultOk
+            }
+            unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+                kResultOk
+            }
+        }
+
+        impl IAudioProcessorTrait for RunLoopFixturePlugin {
+            unsafe fn setBusArrangements(
+                &self,
+                _inputs: *mut SpeakerArrangement,
+                _num_ins: int32,
+                _outputs: *mut SpeakerArrangement,
+                _num_outs: int32,
+            ) -> tresult {
+                kResultOk
+            }
+            unsafe fn getBusArrangement(
+                &self,
+                _dir: BusDirection,
+                _index: int32,
+                _arr: *mut SpeakerArrangement,
+            ) -> tresult {
+                kResultFalse
+            }
+            unsafe fn canProcessSampleSize(&self, symbolic_sample_size: int32) -> tresult {
+                if symbolic_sample_size == SymbolicSampleSizes_::kSample32 as i32 {
+                    kResultTrue
+                } else {
+                    kResultFalse
+                }
+            }
+            unsafe fn getLatencySamples(&self) -> uint32 {
+                0
+            }
+            unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+                kResultOk
+            }
+            unsafe fn setProcessing(&self, _state: TBool) -> tresult {
+                kResultOk
+            }
+            unsafe fn process(&self, _data: *mut ProcessData) -> tresult {
+                kResultOk
+            }
+            unsafe fn getTailSamples(&self) -> uint32 {
+                0
+            }
+        }
+
+        impl IEditControllerTrait for RunLoopFixturePlugin {
+            unsafe fn setComponentState(&self, _state: *mut IBStream) -> tresult {
+                kResultOk
+            }
+            unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+                kResultOk
+            }
+            unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+                kResultOk
+            }
+            unsafe fn getParameterCount(&self) -> int32 {
+                0
+            }
+            unsafe fn getParameterInfo(
+                &self,
+                _param_index: int32,
+                _info: *mut ParameterInfo,
+            ) -> tresult {
+                kResultFalse
+            }
+            unsafe fn getParamStringByValue(
+                &self,
+                _id: ParamID,
+                _value_normalized: ParamValue,
+                _string: *mut String128,
+            ) -> tresult {
+                kResultFalse
+            }
+            unsafe fn getParamValueByString(
+                &self,
+                _id: ParamID,
+                _string: *mut TChar,
+                _value_normalized: *mut ParamValue,
+            ) -> tresult {
+                kResultFalse
+            }
+            unsafe fn normalizedParamToPlain(
+                &self,
+                _id: ParamID,
+                value_normalized: ParamValue,
+            ) -> ParamValue {
+                value_normalized
+            }
+            unsafe fn plainParamToNormalized(
+                &self,
+                _id: ParamID,
+                plain_value: ParamValue,
+            ) -> ParamValue {
+                plain_value
+            }
+            unsafe fn getParamNormalized(&self, _id: ParamID) -> ParamValue {
+                0.0
+            }
+            unsafe fn setParamNormalized(&self, _id: ParamID, _value: ParamValue) -> tresult {
+                kResultOk
+            }
+            unsafe fn setComponentHandler(&self, _handler: *mut IComponentHandler) -> tresult {
+                kResultOk
+            }
+            unsafe fn createView(&self, _name: FIDString) -> *mut IPlugView {
+                ComWrapper::new(FakeRunLoopView {
+                    x11_fd: self.editor_x11_fd.load(Ordering::SeqCst),
+                    x11_calls: self.editor_x11_calls.clone(),
+                    x11_buffered: self.editor_x11_buffered.clone(),
+                    x11_drained: self.editor_x11_drained.clone(),
+                    pipe_fd: self.editor_pipe_fd,
+                    pipe_calls: self.editor_pipe_calls.clone(),
+                    editor_timer_fires: self.editor_timer_fires.clone(),
+                    drop_log: self.drop_log.clone(),
+                })
+                .to_com_ptr::<IPlugView>()
+                .unwrap()
+                .into_raw()
+            }
+        }
+
+        #[test]
+        fn linux_host_context_and_plug_frame_run_loop_servicing_and_unload_cleanup() {
+            let (host_pipe_r, host_pipe_w) = make_pipe();
+            let (editor_pipe_r, editor_pipe_w) = make_pipe();
+            let (_x11_srv_1, mut x11_cli_1) = make_x11_abstract_socket_pair(1);
+
+            let drop_log = Arc::new(Mutex::new(Vec::new()));
+            let host_pipe_calls = Arc::new(AtomicUsize::new(0));
+            let host_timer_fires = Arc::new(AtomicUsize::new(0));
+            let editor_x11_fd = Arc::new(AtomicI32::new(x11_cli_1.0));
+            let editor_x11_calls = Arc::new(AtomicUsize::new(0));
+            let editor_x11_buffered = Arc::new(Mutex::new(VecDeque::from([
+                "Expose#1",
+                "ConfigureNotify#1",
+            ])));
+            let editor_x11_drained = Arc::new(Mutex::new(Vec::new()));
+            let editor_pipe_calls = Arc::new(AtomicUsize::new(0));
+            let editor_timer_fires = Arc::new(AtomicUsize::new(0));
+
+            let com_obj = ComWrapper::new(RunLoopFixturePlugin {
+                host_pipe_fd: host_pipe_r.0,
+                host_pipe_calls: host_pipe_calls.clone(),
+                host_timer_fires: host_timer_fires.clone(),
+                editor_x11_fd: editor_x11_fd.clone(),
+                editor_x11_calls: editor_x11_calls.clone(),
+                editor_x11_buffered: editor_x11_buffered.clone(),
+                editor_x11_drained: editor_x11_drained.clone(),
+                editor_pipe_fd: editor_pipe_r.0,
+                editor_pipe_calls: editor_pipe_calls.clone(),
+                editor_timer_fires: editor_timer_fires.clone(),
+                drop_log: drop_log.clone(),
+            });
+            let component = com_obj.to_com_ptr::<IComponent>().unwrap();
+            let processor = com_obj.to_com_ptr::<IAudioProcessor>().unwrap();
+            let controller = com_obj.to_com_ptr::<IEditController>().unwrap();
+
+            let host_app = create_host_application();
+            let run_loop = host_app.run_loop();
+            let host_ctx = host_app.to_com_ptr::<IHostApplication>().unwrap();
+            assert_eq!(
+                unsafe { component.initialize(host_ctx.as_ptr().cast::<FUnknown>()) },
+                kResultOk
+            );
+
+            let editor_resize = Arc::new(Mutex::new(None));
+            let plug_frame = create_host_plug_frame(editor_resize.clone(), run_loop.clone());
+            let deferred_controller_sync = Arc::new(ArrayQueue::new(MAX_DEFERRED_CONTROLLER_SYNC));
+            let info = PluginInfo {
+                path: PathBuf::from("/fake/runloop-fixture.vst3"),
+                name: "RunLoopFixture".into(),
+                vendor: "Test".into(),
+                version: "1.0".into(),
+                category: "Instrument".into(),
+                uid: "11112222333344445555666677778888".into(),
+                audio_inputs: 0,
+                audio_outputs: 0,
+                has_midi_input: false,
+                has_midi_output: false,
+                has_gui: true,
+            };
+            let control = Arc::new(ControlShared {
+                controller: Mutex::new(Some(controller.clone())),
+                deferred: Arc::clone(&deferred_controller_sync),
+                data_exchange: host_app.data_exchange(),
+                dirty: Arc::new(AtomicBool::new(false)),
+                notifications: Arc::new(Mutex::new(Vec::new())),
+                spare: Mutex::new(Vec::with_capacity(MAX_HOST_NOTIFICATIONS)),
+                units_stale: AtomicBool::new(false),
+                component: Mutex::new(Some(component.clone())),
+                restart: Arc::new(AtomicI32::new(0)),
+                lifecycle: AtomicI32::new(0),
+                stale: AtomicU8::new(0),
+                generation: AtomicU64::new(0),
+                control_thread: thread::current().id(),
+                editor: EditorShared {
+                    view: Mutex::new(EditorView {
+                        view: None,
+                        scale: 1.0,
+                    }),
+                    plug_frame,
+                    editor_resize,
+                    run_loop: run_loop.clone(),
+                    has_gui: true,
+                },
+                class_uid: info.uid.clone(),
+                single_component: true,
+            });
+            let internal = PluginImpl {
+                component,
+                processor,
+                controller: Some(controller),
+                single_component: true,
+                info: info.clone(),
+                compatibility: Vec::new(),
+                transport: crate::transport::TransportState::default(),
+                continuous_samples: 0,
+                latency: 0,
+                tail: 0,
+                is_active: false,
+                is_processing: false,
+                sample_rate: 48_000.0,
+                block_size: 512,
+                applied_setup: None,
+                process_mode: crate::plugin::ProcessMode::Realtime,
+                process_context_requirements: None,
+                prefetchable_support: None,
+                sample_size: ProcessingSampleSize::F32,
+                bus_activation: BusActivationState::default(),
+                note_tracker: NoteReleaseTracker::new(),
+                midi_mapping_cache: MidiMappingCache::default(),
+                program_change_cache: Vec::new(),
+                live_controllers: ArrayQueue::new(16),
+                cache_generations: CacheGenerations::default(),
+                defer_cache_rebuilds: false,
+                unit_cache: Mutex::new(None),
+                process_data: None,
+                component_handler: None,
+                connection: None,
+                pending_param_changes: Vec::new(),
+                dropped_param_changes: 0,
+                gui_param_changes_for_host: Arc::new(Mutex::new(Vec::new())),
+                heard_edits: Vec::new(),
+                output_param_feedback: Arc::new(ArrayQueue::new(16)),
+                output_param_changes: ComWrapper::new(ParameterChanges::default()),
+                deferred_controller_sync,
+                control,
+                input_events: create_event_list(),
+                output_events: create_event_list(),
+                chunk_events: Vec::new(),
+                output_events_owned: Arc::new(ArrayQueue::new(16)),
+                run_loop,
+                _module: Box::new(DropOrderModule {
+                    path: PathBuf::from("/fake/runloop-fixture.vst3"),
+                    log: drop_log.clone(),
+                }),
+                _host_app: host_app,
+                control_thread: thread::current().id(),
+            };
+            let mut plugin = Plugin {
+                info,
+                compatibility: Vec::new(),
+                is_processing: false,
+                sample_rate: 48_000.0,
+                block_size: 512,
+                audio_levels: Arc::new(Mutex::new(crate::audio::AudioLevels::new(2))),
+                parameter_change_callback: None,
+                audio_callback: None,
+                internal: Some(Box::new(internal)),
+            };
+            let link = plugin.control_link().expect("in-process control link");
+
+            // 1. Before editor opens: host-context timer fires when due; unreadable
+            // host-context pipe does NOT spin.
+            thread::sleep(Duration::from_millis(5));
+            link.service_run_loop();
+            assert_eq!(host_timer_fires.load(Ordering::SeqCst), 1);
+            assert_eq!(host_pipe_calls.load(Ordering::SeqCst), 0);
+
+            // Make host-context pipe readable -> serviced by Plugin::service_run_loop.
+            let b = [1u8];
+            assert_eq!(
+                unsafe { libc::write(host_pipe_w.0, b.as_ptr().cast(), 1) },
+                1
+            );
+            plugin.service_run_loop();
+            assert_eq!(host_pipe_calls.load(Ordering::SeqCst), 1);
+            // Once drained, further ticks must NOT spin the pipe.
+            plugin.service_run_loop();
+            assert_eq!(host_pipe_calls.load(Ordering::SeqCst), 1);
+
+            // 2. Open editor: registers X11 socket (0 bytes on wire, 2 internally
+            // buffered events), non-X11 pipe (unreadable), and editor timer.
+            let fake_parent = WindowHandle::from_x11(0x1234);
+            plugin.open_editor(fake_parent).expect("open editor");
+            thread::sleep(Duration::from_millis(5));
+
+            // Two ticks drain both internally buffered X11 events (once per tick)
+            // without any bytes on the socket, while non-X11 pipes stay at 0 spins.
+            link.service_run_loop();
+            assert_eq!(editor_x11_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(editor_pipe_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(host_pipe_calls.load(Ordering::SeqCst), 1);
+            assert!(editor_timer_fires.load(Ordering::SeqCst) >= 1);
+            assert!(host_timer_fires.load(Ordering::SeqCst) >= 2);
+
+            link.service_run_loop();
+            assert_eq!(editor_x11_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                *editor_x11_drained.lock().unwrap(),
+                vec!["Expose#1", "ConfigureNotify#1"]
+            );
+            assert_eq!(editor_pipe_calls.load(Ordering::SeqCst), 0);
+
+            // Writing a byte to the non-X11 editor pipe triggers it exactly once.
+            assert_eq!(
+                unsafe { libc::write(editor_pipe_w.0, b.as_ptr().cast(), 1) },
+                1
+            );
+            link.service_run_loop();
+            assert_eq!(editor_pipe_calls.load(Ordering::SeqCst), 1);
+            link.service_run_loop();
+            assert_eq!(editor_pipe_calls.load(Ordering::SeqCst), 1);
+
+            // 3. Close editor and close its X11 socket: plug-frame registrations are
+            // cleaned up immediately, while host-context registrations keep running.
+            plugin.close_editor().expect("close editor");
+            x11_cli_1.close_now();
+            {
+                let drops = drop_log.lock().unwrap();
+                assert!(drops.contains(&"editor_x11_drop"));
+                assert!(drops.contains(&"editor_pipe_drop"));
+                assert!(drops.contains(&"editor_timer_drop"));
+                assert!(!drops.contains(&"host_pipe_drop"));
+                assert!(!drops.contains(&"host_timer_drop"));
+            }
+
+            let x11_calls_before = editor_x11_calls.load(Ordering::SeqCst);
+            let editor_timer_before = editor_timer_fires.load(Ordering::SeqCst);
+            let host_timer_before = host_timer_fires.load(Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(5));
+            link.service_run_loop();
+            assert_eq!(editor_x11_calls.load(Ordering::SeqCst), x11_calls_before);
+            assert_eq!(
+                editor_timer_fires.load(Ordering::SeqCst),
+                editor_timer_before
+            );
+            assert!(
+                host_timer_fires.load(Ordering::SeqCst) > host_timer_before,
+                "host-context timer must continue firing after editor close"
+            );
+
+            // 4. Reopen editor with a fresh X11 socket and verify buffered events drain again.
+            let (_x11_srv_2, x11_cli_2) = make_x11_abstract_socket_pair(2);
+            editor_x11_fd.store(x11_cli_2.0, Ordering::SeqCst);
+            editor_x11_buffered.lock().unwrap().push_back("Expose#2");
+            plugin
+                .open_editor(WindowHandle::from_x11(0x1234))
+                .expect("reopen editor");
+            link.service_run_loop();
+            assert_eq!(
+                *editor_x11_drained.lock().unwrap(),
+                vec!["Expose#1", "ConfigureNotify#1", "Expose#2"]
+            );
+            plugin.close_editor().expect("close reopened editor");
+
+            // 5. Unload plugin: remaining host-context COM objects must drop strictly
+            // BEFORE the module unloads, and a surviving ControlLink becomes a no-op.
+            drop(plugin);
+            {
+                let drops = drop_log.lock().unwrap();
+                let module_pos = drops
+                    .iter()
+                    .position(|&entry| entry == "module_drop")
+                    .expect("module dropped");
+                let host_pipe_pos = drops
+                    .iter()
+                    .position(|&entry| entry == "host_pipe_drop")
+                    .expect("host pipe handler dropped");
+                let host_timer_pos = drops
+                    .iter()
+                    .position(|&entry| entry == "host_timer_drop")
+                    .expect("host timer handler dropped");
+                assert!(
+                    host_pipe_pos < module_pos && host_timer_pos < module_pos,
+                    "host-context run-loop handlers must drop before module unload: {drops:?}"
+                );
+            }
+
+            let host_timer_after_unload = host_timer_fires.load(Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(5));
+            link.service_run_loop();
+            assert_eq!(
+                host_timer_fires.load(Ordering::SeqCst),
+                host_timer_after_unload
+            );
+        }
+
+        #[test]
+        fn linux_run_loop_skips_pollnval_bounds_per_tick_work_and_handles_reentrant_unregister() {
+            // 1. Closed X11 fd (POLLNVAL) must never be dispatched.
+            let host_app = create_host_application();
+            let run_loop_reg = host_app.run_loop();
+            let run_loop = host_app
+                .to_com_ptr::<IHostApplication>()
+                .unwrap()
+                .cast::<IRunLoop>()
+                .unwrap();
+
+            let (_srv, mut cli) = make_x11_abstract_socket_pair(3);
+            let x11_calls = Arc::new(AtomicUsize::new(0));
+            let x11_handler = ComWrapper::new(RecordingFdHandler {
+                label: "nval_x11",
+                calls: x11_calls.clone(),
+                buffered_events: Arc::new(Mutex::new(VecDeque::new())),
+                drained_events: Arc::new(Mutex::new(Vec::new())),
+                drain_one_byte_on_call: false,
+                drop_log: Arc::new(Mutex::new(Vec::new())),
+                unregister_other: Mutex::new(None),
+            })
+            .to_com_ptr::<IEventHandler>()
+            .unwrap();
+            assert_eq!(
+                unsafe { run_loop.registerEventHandler(x11_handler.as_ptr(), cli.0) },
+                kResultOk
+            );
+            // Close the underlying fd without unregistering -> poll() reports POLLNVAL.
+            cli.close_now();
+            service_editor_run_loop(&run_loop_reg);
+            assert_eq!(
+                x11_calls.load(Ordering::SeqCst),
+                0,
+                "POLLNVAL on a closed X11 fd must not invoke onFDIsSet"
+            );
+            host_app.shutdown_run_loop();
+
+            // 2. Bounded per-tick timer and handler dispatch with round-robin fairness.
+            let host_app = create_host_application();
+            let run_loop_reg = host_app.run_loop();
+            let run_loop = host_app
+                .to_com_ptr::<IHostApplication>()
+                .unwrap()
+                .cast::<IRunLoop>()
+                .unwrap();
+
+            let total = MAX_RUN_LOOP_TIMERS_PER_TICK + 16;
+            let timer_fires = Arc::new(AtomicUsize::new(0));
+            let mut timer_holders = Vec::with_capacity(total);
+            for _ in 0..total {
+                let t = ComWrapper::new(RecordingTimer {
+                    label: "bounded_timer",
+                    fires: timer_fires.clone(),
+                    drop_log: Arc::new(Mutex::new(Vec::new())),
+                    unregister_other: Mutex::new(None),
+                })
+                .to_com_ptr::<ITimerHandler>()
+                .unwrap();
+                assert_eq!(
+                    unsafe { run_loop.registerTimer(t.as_ptr(), 1_000) },
+                    kResultOk
+                );
+                timer_holders.push(t);
+            }
+            // Force all timers due simultaneously.
+            {
+                let mut reg = run_loop_reg.lock().unwrap();
+                let past = std::time::Instant::now() - Duration::from_secs(1);
+                for timer in &mut reg.timers {
+                    timer.due = past;
+                }
+            }
+            service_editor_run_loop(&run_loop_reg);
+            assert_eq!(
+                timer_fires.load(Ordering::SeqCst),
+                MAX_RUN_LOOP_TIMERS_PER_TICK,
+                "single tick must cap timer work at MAX_RUN_LOOP_TIMERS_PER_TICK"
+            );
+            service_editor_run_loop(&run_loop_reg);
+            assert_eq!(
+                timer_fires.load(Ordering::SeqCst),
+                total,
+                "deferred timers must complete on the next tick without starvation"
+            );
+
+            // Bounded FD handler dispatch (80 live X11 sockets -> 64 on tick 1, 16 on tick 2).
+            let handler_total = MAX_RUN_LOOP_HANDLERS_PER_TICK + 16;
+            let (_x11_srv, x11_cli) = make_x11_abstract_socket_pair(4);
+            let mut dup_fds = Vec::with_capacity(handler_total);
+            let mut per_handler_calls = Vec::with_capacity(handler_total);
+            let mut handler_holders = Vec::with_capacity(handler_total);
+            for _ in 0..handler_total {
+                let dup_fd = unsafe { libc::dup(x11_cli.0) };
+                assert!(dup_fd >= 0);
+                dup_fds.push(OwnedFd(dup_fd));
+                let calls = Arc::new(AtomicUsize::new(0));
+                let h = ComWrapper::new(RecordingFdHandler {
+                    label: "bounded_fd",
+                    calls: calls.clone(),
+                    buffered_events: Arc::new(Mutex::new(VecDeque::new())),
+                    drained_events: Arc::new(Mutex::new(Vec::new())),
+                    drain_one_byte_on_call: false,
+                    drop_log: Arc::new(Mutex::new(Vec::new())),
+                    unregister_other: Mutex::new(None),
+                })
+                .to_com_ptr::<IEventHandler>()
+                .unwrap();
+                assert_eq!(
+                    unsafe { run_loop.registerEventHandler(h.as_ptr(), dup_fd) },
+                    kResultOk
+                );
+                per_handler_calls.push(calls);
+                handler_holders.push(h);
+            }
+            service_editor_run_loop(&run_loop_reg);
+            let tick1_total: usize = per_handler_calls
+                .iter()
+                .map(|c| c.load(Ordering::SeqCst))
+                .sum();
+            assert_eq!(tick1_total, MAX_RUN_LOOP_HANDLERS_PER_TICK);
+            service_editor_run_loop(&run_loop_reg);
+            assert!(
+                per_handler_calls
+                    .iter()
+                    .all(|c| c.load(Ordering::SeqCst) >= 1),
+                "every registered X11 handler must be serviced across ticks via round-robin"
+            );
+            host_app.shutdown_run_loop();
+            drop(handler_holders);
+            drop(timer_holders);
+            drop(dup_fds);
+
+            // 3. Re-entrant unregistration during callback skips the unregistered peer.
+            let host_app = create_host_application();
+            let run_loop_reg = host_app.run_loop();
+            let run_loop = host_app
+                .to_com_ptr::<IHostApplication>()
+                .unwrap()
+                .cast::<IRunLoop>()
+                .unwrap();
+
+            let timer_a_fires = Arc::new(AtomicUsize::new(0));
+            let timer_b_fires = Arc::new(AtomicUsize::new(0));
+            let timer_b = ComWrapper::new(RecordingTimer {
+                label: "reentrant_timer_b",
+                fires: timer_b_fires.clone(),
+                drop_log: Arc::new(Mutex::new(Vec::new())),
+                unregister_other: Mutex::new(None),
+            })
+            .to_com_ptr::<ITimerHandler>()
+            .unwrap();
+            let timer_a = ComWrapper::new(RecordingTimer {
+                label: "reentrant_timer_a",
+                fires: timer_a_fires.clone(),
+                drop_log: Arc::new(Mutex::new(Vec::new())),
+                unregister_other: Mutex::new(Some((run_loop.clone(), timer_b.as_ptr()))),
+            })
+            .to_com_ptr::<ITimerHandler>()
+            .unwrap();
+            unsafe {
+                assert_eq!(run_loop.registerTimer(timer_a.as_ptr(), 1), kResultOk);
+                assert_eq!(run_loop.registerTimer(timer_b.as_ptr(), 1), kResultOk);
+            }
+
+            let (_x11_srv_r, x11_cli_r) = make_x11_abstract_socket_pair(5);
+            let fd_a_calls = Arc::new(AtomicUsize::new(0));
+            let fd_b_calls = Arc::new(AtomicUsize::new(0));
+            let fd_b = ComWrapper::new(RecordingFdHandler {
+                label: "reentrant_fd_b",
+                calls: fd_b_calls.clone(),
+                buffered_events: Arc::new(Mutex::new(VecDeque::new())),
+                drained_events: Arc::new(Mutex::new(Vec::new())),
+                drain_one_byte_on_call: false,
+                drop_log: Arc::new(Mutex::new(Vec::new())),
+                unregister_other: Mutex::new(None),
+            })
+            .to_com_ptr::<IEventHandler>()
+            .unwrap();
+            let fd_a = ComWrapper::new(RecordingFdHandler {
+                label: "reentrant_fd_a",
+                calls: fd_a_calls.clone(),
+                buffered_events: Arc::new(Mutex::new(VecDeque::new())),
+                drained_events: Arc::new(Mutex::new(Vec::new())),
+                drain_one_byte_on_call: false,
+                drop_log: Arc::new(Mutex::new(Vec::new())),
+                unregister_other: Mutex::new(Some((run_loop.clone(), fd_b.as_ptr()))),
+            })
+            .to_com_ptr::<IEventHandler>()
+            .unwrap();
+            unsafe {
+                assert_eq!(
+                    run_loop.registerEventHandler(fd_a.as_ptr(), x11_cli_r.0),
+                    kResultOk
+                );
+                assert_eq!(
+                    run_loop.registerEventHandler(fd_b.as_ptr(), x11_cli_r.0),
+                    kResultOk
+                );
+            }
+
+            thread::sleep(Duration::from_millis(5));
+            service_editor_run_loop(&run_loop_reg);
+            assert_eq!(timer_a_fires.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                timer_b_fires.load(Ordering::SeqCst),
+                0,
+                "timer unregistered re-entrantly during the same tick must not fire"
+            );
+            assert_eq!(fd_a_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                fd_b_calls.load(Ordering::SeqCst),
+                0,
+                "event handler unregistered re-entrantly during the same tick must not fire"
+            );
+            host_app.shutdown_run_loop();
+        }
     }
 }
