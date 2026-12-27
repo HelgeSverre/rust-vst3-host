@@ -2,7 +2,7 @@
 
 | Platform | Loading & audio | Plugin editor window | Notes |
 | --- | --- | --- | --- |
-| macOS | Working, exercised against real third-party plugins and the bundled TestSynth | Standalone window + embedded-in-egui (`PluginWindow`, `EmbeddedEditor`) | Primary development platform. |
+| macOS | Working, exercised against real third-party plugins and the bundled TestSynth | Standalone window + native embedded (`PluginWindow`, `EmbeddedEditor`) | Primary development platform. |
 | Windows | Builds + tested in CI with the bundled TestSynth | Standalone window exercised in CI; embedding implemented but not covered by the editor smoke test | Loading uses the Win32 module path. |
 | Linux | Builds + tested in CI with the bundled TestSynth | X11 standalone window exercised under Xvfb; embedding implemented but not covered by the editor smoke test | Native editor support requires X11/XCB; Wayland handles are unsupported. |
 
@@ -11,7 +11,7 @@ and opens its editor on macOS, Windows, and Linux (under Xvfb), including resize
 regression tests. Third-party-plugin compatibility is still primarily exercised on macOS;
 the CI fixture is not a guarantee that every vendor plugin works on every platform.
 
-- **Editor embedding into egui** (`EmbeddedEditor`) is implemented for macOS, Windows, and
+- **Native editor embedding** (`EmbeddedEditor`, feature `native-embed` / `egui-widgets`) is implemented for macOS, Windows, and
   Linux/X11. macOS is verified interactively; the Windows and Linux embedding paths remain
   experimental. Wayland window handles return an error.
 - **Process isolation** (the helper binary) is exercised on macOS; the IPC is platform-neutral

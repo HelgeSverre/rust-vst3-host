@@ -68,7 +68,7 @@ pub mod window;
 
 pub mod discovery;
 
-#[cfg(feature = "egui-widgets")]
+#[cfg(feature = "native-embed")]
 pub mod embed;
 
 #[cfg(feature = "cpal-backend")]
@@ -91,8 +91,11 @@ pub use discovery::{
     probe_plugin_info_isolated, BusInfo, BusLayout, ClassInfo, DetailedPluginInfo, FactoryClasses,
     FactoryInfo, PluginReport, SafeDiscoveryReport, SafeDiscoverySkip, DEFAULT_PROBE_TIMEOUT,
 };
-#[cfg(feature = "egui-widgets")]
-pub use embed::{EditorRect, EmbeddedEditor};
+#[cfg(feature = "native-embed")]
+pub use embed::{
+    EditorFocusController, EditorFocusPolicy, EditorKeyEvent, EditorKeyModifiers, EditorRect,
+    EmbeddedEditor, KeyRelease, KeyRoute, KeyboardOwner,
+};
 pub use error::{Error, Result};
 pub use host::{DiscoveryProgress, ProbeResult, Vst3Host, Vst3HostBuilder};
 pub use midi::{
