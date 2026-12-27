@@ -1,7 +1,10 @@
 //! VST3 plugin wrapper with safe API
 
 use crate::{
-    audio::{AudioBuffers, AudioBusLayout, AudioLevels, BusAudioBuffers},
+    audio::{
+        AudioBuffers, AudioBusConfig, AudioBusLayout, AudioLevels, BusAudioBuffers, EventBusLayout,
+        PlanarAudioBuffers, PlanarInPlaceBuffers, PluginBusTopology,
+    },
     error::{Error, Result},
     midi::{
         MidiChannel, MidiEvent, PluginEvent, PluginEventData, MAX_EVENT_PAYLOAD_BYTES,
@@ -85,7 +88,7 @@ impl OutputEventConsumer {
 }
 
 /// Information about a VST3 plugin
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PluginInfo {
     /// Full path to the VST3 bundle/file
     pub path: std::path::PathBuf,
@@ -109,6 +112,335 @@ pub struct PluginInfo {
     pub has_midi_output: bool,
     /// Whether the plugin has a GUI
     pub has_gui: bool,
+}
+
+/// How a loaded [`Plugin`] instance is currently hosted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum HostingMode {
+    /// Loaded directly in the host process.
+    InProcess,
+    /// Loaded inside an out-of-process `vst3-host-helper` worker over IPC.
+    OutOfProcess,
+}
+
+/// Whether a loaded VST3 plugin combines its processor and edit controller into one COM object
+/// or instantiates a separate `IEditController`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum ControllerArchitecture {
+    /// One COM object implements both `IComponent` and `IEditController`.
+    SingleComponent,
+    /// `IComponent` and `IEditController` are distinct COM objects (potentially linked via
+    /// `IConnectionPoint`).
+    SplitComponent,
+    /// The plugin exposes no `IEditController` (headless DSP processor only).
+    ProcessorOnly,
+}
+
+/// Active sample precision negotiated with the plugin's `IAudioProcessor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum SamplePrecision {
+    /// 32-bit floating-point samples (`kSample32`).
+    F32,
+    /// 64-bit floating-point samples (`kSample64`).
+    F64,
+}
+
+/// Policy controlling whether the host speculatively calls `IEditController::createView`
+/// during discovery, load, or capability/size queries before an editor is actually attached.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum EditorProbePolicy {
+    /// Probe `createView("editor")` during load (and on uncached `has_editor` /
+    /// `get_editor_size` / `editor_can_resize` calls), releasing the unattached probe view.
+    /// This is the backwards-compatible default.
+    #[default]
+    ProbeOnLoad,
+    /// Never create speculative/throwaway `IPlugView` instances during load, discovery, or
+    /// capability/size queries. `IEditController::createView` is invoked only when the host
+    /// opens and attaches a real editor via [`Plugin::open_editor`] (or
+    /// [`ControlLink::open_editor`]), and sizing comes strictly from the attached view.
+    ///
+    /// Because no probe runs at load, [`PluginInfo::has_gui`] stays `false` and
+    /// [`Plugin::editor_capability`] reports [`EditorCapability::Unprobed`] (when an edit
+    /// controller exists) instead of treating no-probe as proof of GUI support.
+    Lazy,
+}
+
+/// Observed editor view availability for a loaded plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum EditorCapability {
+    /// An editor view was confirmed (by a load-time probe or a successful [`Plugin::open_editor`]).
+    Supported,
+    /// An edit controller exists, but speculative `createView` probing was skipped under
+    /// [`EditorProbePolicy::Lazy`]. Call [`Plugin::open_editor`] to attempt creating and
+    /// attaching a real view.
+    Unprobed,
+    /// No edit controller exists, or creating an `"editor"` view returned null.
+    Unsupported,
+}
+
+/// Owned live control/DSP capability and hosting-mode snapshot for a loaded [`Plugin`].
+///
+/// Exposes hosting mode, component/controller architecture, independent-controller support,
+/// sample precision, in-place eligibility, editor capability, and optional VST3 interface
+/// support without leaking raw COM handles.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PluginCapabilities {
+    /// In-process vs out-of-process helper hosting.
+    pub hosting_mode: HostingMode,
+    /// Single-component vs split processor/controller vs processor-only.
+    pub controller_architecture: ControllerArchitecture,
+    /// Whether the plugin exposes an independent `IEditController` distinct from `IComponent`.
+    pub supports_independent_controller: bool,
+    /// Whether the processor and controller are linked over `IConnectionPoint`.
+    pub has_connection_point: bool,
+    /// Whether [`Plugin::control_link`] is available for split control-thread servicing.
+    pub supports_control_link: bool,
+    /// Active sample precision negotiated with `IAudioProcessor`.
+    pub sample_precision: SamplePrecision,
+    /// Whether the processor advertises 32-bit float processing (`kSample32`).
+    pub supports_f32: bool,
+    /// Whether the processor advertises 64-bit float processing (`kSample64`).
+    pub supports_f64: bool,
+    /// Whether the active audio bus layout and sample format currently qualify for zero-copy
+    /// in-place processing through [`Plugin::process_planar_in_place`].
+    pub supports_in_place_processing: bool,
+    /// Editor probe policy active for this plugin instance.
+    pub editor_probe_policy: EditorProbePolicy,
+    /// Observed editor availability without triggering a speculative `createView`.
+    pub editor_capability: EditorCapability,
+    /// Whether the plugin exposes `IUnitInfo`.
+    pub supports_units: bool,
+    /// Whether the plugin exposes `INoteExpressionController`.
+    pub supports_note_expression: bool,
+    /// Whether the plugin exposes `IMidiMapping` or `IMidiMapping2`.
+    pub supports_midi_mapping: bool,
+    /// Whether the plugin exposes `IKeyswitchController`.
+    pub supports_keyswitches: bool,
+    /// Current `IPrefetchableSupport` value, if declared by the processor.
+    pub prefetchable_support: Option<u32>,
+    /// Current processing latency in samples.
+    pub latency_samples: u32,
+    /// Current tail length in samples.
+    pub tail_samples: u32,
+}
+
+/// Refreshable owned metadata snapshot of a loaded [`Plugin`]: live [`PluginInfo`], live
+/// audio/event bus topology, and control/DSP capability metadata.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PluginMetadata {
+    /// Live [`PluginInfo`] snapshot reflecting current bus counts, MIDI flags, and GUI state.
+    pub info: PluginInfo,
+    /// Live audio and event bus topology.
+    pub topology: PluginBusTopology,
+    /// Live control/DSP capability and hosting-mode snapshot.
+    pub capabilities: PluginCapabilities,
+}
+
+/// Validate a borrowed out-of-place [`PlanarAudioBuffers`] against the current audio bus layout.
+pub(crate) fn validate_planar_buffers_against_layout(
+    layout: &AudioBusLayout,
+    buffers: &PlanarAudioBuffers<'_, '_, '_>,
+) -> Result<()> {
+    if buffers.inputs.len() != layout.inputs.len() {
+        return Err(Error::InvalidParameter(format!(
+            "input bus count mismatch: expected {}, got {}",
+            layout.inputs.len(),
+            buffers.inputs.len()
+        )));
+    }
+    if buffers.outputs.len() != layout.outputs.len() {
+        return Err(Error::InvalidParameter(format!(
+            "output bus count mismatch: expected {}, got {}",
+            layout.outputs.len(),
+            buffers.outputs.len()
+        )));
+    }
+    for (index, (supplied, expected)) in buffers.inputs.iter().zip(&layout.inputs).enumerate() {
+        if supplied.active != expected.active {
+            return Err(Error::InvalidParameter(format!(
+                "input bus {index} activation is stale: expected {}, got {}",
+                expected.active, supplied.active
+            )));
+        }
+        if expected.active {
+            if supplied.channels.len() != expected.channel_count {
+                return Err(Error::InvalidParameter(format!(
+                    "input bus {index} channel count mismatch: expected {}, got {}",
+                    expected.channel_count,
+                    supplied.channels.len()
+                )));
+            }
+            for (ch_index, channel) in supplied.channels.iter().enumerate() {
+                if channel.len() < buffers.num_samples {
+                    return Err(Error::InvalidParameter(format!(
+                        "input bus {index} channel {ch_index} is too short: need {} frames, got {}",
+                        buffers.num_samples,
+                        channel.len()
+                    )));
+                }
+            }
+        } else if !supplied.channels.is_empty() && supplied.channels.len() != expected.channel_count
+        {
+            return Err(Error::InvalidParameter(format!(
+                "inactive input bus {index} channel count mismatch: expected 0 or {}, got {}",
+                expected.channel_count,
+                supplied.channels.len()
+            )));
+        }
+    }
+    for (index, (supplied, expected)) in buffers.outputs.iter().zip(&layout.outputs).enumerate() {
+        if supplied.active != expected.active {
+            return Err(Error::InvalidParameter(format!(
+                "output bus {index} activation is stale: expected {}, got {}",
+                expected.active, supplied.active
+            )));
+        }
+        if expected.active {
+            if supplied.channels.len() != expected.channel_count {
+                return Err(Error::InvalidParameter(format!(
+                    "output bus {index} channel count mismatch: expected {}, got {}",
+                    expected.channel_count,
+                    supplied.channels.len()
+                )));
+            }
+            for (ch_index, channel) in supplied.channels.iter().enumerate() {
+                if channel.len() < buffers.num_samples {
+                    return Err(Error::InvalidParameter(format!(
+                        "output bus {index} channel {ch_index} is too short: need {} frames, got {}",
+                        buffers.num_samples,
+                        channel.len()
+                    )));
+                }
+            }
+        } else if !supplied.channels.is_empty() && supplied.channels.len() != expected.channel_count
+        {
+            return Err(Error::InvalidParameter(format!(
+                "inactive output bus {index} channel count mismatch: expected 0 or {}, got {}",
+                expected.channel_count,
+                supplied.channels.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `layout` satisfies the bus-shape requirements for in-place processing (each output
+/// bus `i` matches input bus `i` in activation state and channel count; any remaining input
+/// buses are passed as read-only `aux_inputs`).
+pub(crate) fn audio_layout_supports_in_place(layout: &AudioBusLayout) -> bool {
+    layout.outputs.len() <= layout.inputs.len()
+        && layout
+            .outputs
+            .iter()
+            .zip(&layout.inputs)
+            .all(|(output, input)| {
+                output.active == input.active && output.channel_count == input.channel_count
+            })
+}
+
+/// Validate borrowed [`PlanarInPlaceBuffers`] against the current audio bus layout.
+pub(crate) fn validate_planar_in_place_against_layout(
+    layout: &AudioBusLayout,
+    buffers: &PlanarInPlaceBuffers<'_, '_, '_>,
+) -> Result<()> {
+    if !audio_layout_supports_in_place(layout) {
+        return Err(Error::InvalidParameter(format!(
+            "audio bus layout does not support in-place processing (inputs: {}, outputs: {}); \
+             use process_planar for asymmetric or mismatched bus shapes",
+            layout.inputs.len(),
+            layout.outputs.len()
+        )));
+    }
+    if buffers.buses.len() != layout.outputs.len() {
+        return Err(Error::InvalidParameter(format!(
+            "in-place bus count mismatch: expected {}, got {}",
+            layout.outputs.len(),
+            buffers.buses.len()
+        )));
+    }
+    let expected_aux = layout.inputs.len() - layout.outputs.len();
+    if buffers.aux_inputs.len() != expected_aux {
+        return Err(Error::InvalidParameter(format!(
+            "auxiliary input bus count mismatch: expected {expected_aux}, got {}",
+            buffers.aux_inputs.len()
+        )));
+    }
+    for (index, (supplied, expected)) in buffers.buses.iter().zip(&layout.outputs).enumerate() {
+        if supplied.active != expected.active {
+            return Err(Error::InvalidParameter(format!(
+                "in-place bus {index} activation is stale: expected {}, got {}",
+                expected.active, supplied.active
+            )));
+        }
+        if expected.active {
+            if supplied.channels.len() != expected.channel_count {
+                return Err(Error::InvalidParameter(format!(
+                    "in-place bus {index} channel count mismatch: expected {}, got {}",
+                    expected.channel_count,
+                    supplied.channels.len()
+                )));
+            }
+            for (ch_index, channel) in supplied.channels.iter().enumerate() {
+                if channel.len() < buffers.num_samples {
+                    return Err(Error::InvalidParameter(format!(
+                        "in-place bus {index} channel {ch_index} is too short: need {} frames, got {}",
+                        buffers.num_samples,
+                        channel.len()
+                    )));
+                }
+            }
+        } else if !supplied.channels.is_empty() && supplied.channels.len() != expected.channel_count
+        {
+            return Err(Error::InvalidParameter(format!(
+                "inactive in-place bus {index} channel count mismatch: expected 0 or {}, got {}",
+                expected.channel_count,
+                supplied.channels.len()
+            )));
+        }
+    }
+    let aux_start = layout.outputs.len();
+    for (offset, (supplied, expected)) in buffers
+        .aux_inputs
+        .iter()
+        .zip(&layout.inputs[aux_start..])
+        .enumerate()
+    {
+        let bus_index = aux_start + offset;
+        if supplied.active != expected.active {
+            return Err(Error::InvalidParameter(format!(
+                "auxiliary input bus {bus_index} activation is stale: expected {}, got {}",
+                expected.active, supplied.active
+            )));
+        }
+        if expected.active {
+            if supplied.channels.len() != expected.channel_count {
+                return Err(Error::InvalidParameter(format!(
+                    "auxiliary input bus {bus_index} channel count mismatch: expected {}, got {}",
+                    expected.channel_count,
+                    supplied.channels.len()
+                )));
+            }
+            for (ch_index, channel) in supplied.channels.iter().enumerate() {
+                if channel.len() < buffers.num_samples {
+                    return Err(Error::InvalidParameter(format!(
+                        "auxiliary input bus {bus_index} channel {ch_index} is too short: need {} frames, got {}",
+                        buffers.num_samples,
+                        channel.len()
+                    )));
+                }
+            }
+        } else if !supplied.channels.is_empty() && supplied.channels.len() != expected.channel_count
+        {
+            return Err(Error::InvalidParameter(format!(
+                "inactive auxiliary input bus {bus_index} channel count mismatch: expected 0 or {}, got {}",
+                expected.channel_count,
+                supplied.channels.len()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A saved plugin preset: the plugin's identity plus its opaque state blob.
@@ -458,10 +790,18 @@ impl ControlLink {
         self.shared.take_cache_rebuild()
     }
 
-    /// Whether the plugin has an editor, without the `Plugin`: its load-time answer, an open
-    /// editor, or else a probe view built and released. On the thread that loaded the plugin.
+    /// Whether the plugin has a confirmed editor, without the `Plugin`: its confirmed
+    /// load-time/open state, an open editor, or — under [`EditorProbePolicy::ProbeOnLoad`] — a
+    /// probe view built and released. Under [`EditorProbePolicy::Lazy`], never calls
+    /// `createView` and returns `false` while [`Self::editor_capability`] is
+    /// [`EditorCapability::Unprobed`]. On the thread that loaded the plugin.
     pub fn has_editor(&self) -> bool {
         self.shared.has_editor()
+    }
+
+    /// Observed editor availability without creating a speculative view.
+    pub fn editor_capability(&self) -> EditorCapability {
+        self.shared.editor_capability()
     }
 
     /// Build the editor's view and attach it to `parent`, as [`Plugin::open_editor`] does, but
@@ -988,6 +1328,182 @@ pub(crate) trait PluginInternal: Send {
             "bus-aware audio processing is not supported for this plugin".to_string(),
         ))
     }
+    /// Process borrowed planar audio buffers.
+    ///
+    /// Default implementation validates against [`Self::audio_bus_layout`] and delegates to
+    /// [`Self::process_buses`] for backends that marshal audio over owned buffers (such as
+    /// process isolation). In-process [`PluginImpl`] overrides this with the prepared engine.
+    fn process_planar(&mut self, buffers: &mut PlanarAudioBuffers<'_, '_, '_>) -> Result<()> {
+        let layout = self.audio_bus_layout()?;
+        validate_planar_buffers_against_layout(&layout, buffers)?;
+        let mut owned = BusAudioBuffers::new(&layout, buffers.num_samples, 44100.0);
+        for (dst_bus, src_bus) in owned.inputs.iter_mut().zip(buffers.inputs.iter()) {
+            if src_bus.active {
+                for (dst, src) in dst_bus.channels.iter_mut().zip(src_bus.channels.iter()) {
+                    dst[..buffers.num_samples].copy_from_slice(&src[..buffers.num_samples]);
+                }
+            }
+        }
+        self.process_buses(&mut owned)?;
+        for (dst_bus, src_bus) in buffers.outputs.iter_mut().zip(owned.outputs.iter()) {
+            if dst_bus.active {
+                for (dst, src) in dst_bus.channels.iter_mut().zip(src_bus.channels.iter()) {
+                    dst[..buffers.num_samples].copy_from_slice(&src[..buffers.num_samples]);
+                }
+            } else {
+                for dst in dst_bus.channels.iter_mut() {
+                    let count = buffers.num_samples.min(dst.len());
+                    dst[..count].fill(0.0);
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Process borrowed planar audio buffers in place when the active layout matches.
+    ///
+    /// Default implementation validates in-place compatibility against [`Self::audio_bus_layout`]
+    /// and delegates through [`Self::process_buses`]; in-process [`PluginImpl`] overrides this
+    /// with true zero-copy in-place processing when compatible.
+    fn process_planar_in_place(
+        &mut self,
+        buffers: &mut PlanarInPlaceBuffers<'_, '_, '_>,
+    ) -> Result<()> {
+        let layout = self.audio_bus_layout()?;
+        validate_planar_in_place_against_layout(&layout, buffers)?;
+        let mut owned = BusAudioBuffers::new(&layout, buffers.num_samples, 44100.0);
+        for (bus_idx, src_bus) in buffers.buses.iter().enumerate() {
+            if src_bus.active {
+                for (dst, src) in owned.inputs[bus_idx]
+                    .channels
+                    .iter_mut()
+                    .zip(src_bus.channels.iter())
+                {
+                    dst[..buffers.num_samples].copy_from_slice(&src[..buffers.num_samples]);
+                }
+            }
+        }
+        let aux_start = buffers.buses.len();
+        for (offset, src_bus) in buffers.aux_inputs.iter().enumerate() {
+            if src_bus.active {
+                for (dst, src) in owned.inputs[aux_start + offset]
+                    .channels
+                    .iter_mut()
+                    .zip(src_bus.channels.iter())
+                {
+                    dst[..buffers.num_samples].copy_from_slice(&src[..buffers.num_samples]);
+                }
+            }
+        }
+        self.process_buses(&mut owned)?;
+        for (dst_bus, src_bus) in buffers.buses.iter_mut().zip(owned.outputs.iter()) {
+            if dst_bus.active {
+                for (dst, src) in dst_bus.channels.iter_mut().zip(src_bus.channels.iter()) {
+                    dst[..buffers.num_samples].copy_from_slice(&src[..buffers.num_samples]);
+                }
+            } else {
+                for dst in dst_bus.channels.iter_mut() {
+                    let count = buffers.num_samples.min(dst.len());
+                    dst[..count].fill(0.0);
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Whether the active audio bus layout and sample precision currently support zero-copy
+    /// in-place processing.
+    fn supports_in_place_processing(&self) -> bool {
+        false
+    }
+    /// Query live event (MIDI) input/output bus topology.
+    fn event_bus_layout(&self) -> Result<EventBusLayout> {
+        Ok(EventBusLayout::default())
+    }
+    /// Query complete live audio + event bus topology.
+    fn bus_topology(&self) -> Result<PluginBusTopology> {
+        let event = self.event_bus_layout()?;
+        let audio = self.audio_bus_layout().unwrap_or(AudioBusLayout {
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+        });
+        let arrangements = self.bus_arrangements().ok();
+        let map_audio =
+            |buses: Vec<AudioBusConfig>, arrs: Option<&[crate::audio::SpeakerArrangement]>| {
+                buses
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, bus)| crate::audio::AudioBusInfo {
+                        index,
+                        name: String::new(),
+                        channel_count: bus.channel_count,
+                        bus_type: if index == 0 {
+                            crate::audio::BusType::Main
+                        } else {
+                            crate::audio::BusType::Aux
+                        },
+                        flags: 0,
+                        active: bus.active,
+                        arrangement: arrs
+                            .and_then(|list| list.get(index).copied())
+                            .unwrap_or(crate::audio::SpeakerArrangement::EMPTY),
+                    })
+                    .collect()
+            };
+        Ok(PluginBusTopology {
+            audio_inputs: map_audio(
+                audio.inputs,
+                arrangements.as_ref().map(|a| a.inputs.as_slice()),
+            ),
+            audio_outputs: map_audio(
+                audio.outputs,
+                arrangements.as_ref().map(|a| a.outputs.as_slice()),
+            ),
+            event_inputs: event.inputs,
+            event_outputs: event.outputs,
+        })
+    }
+    /// Query live control/DSP capability and hosting-mode metadata.
+    fn capabilities(&self) -> Result<PluginCapabilities> {
+        Ok(PluginCapabilities {
+            hosting_mode: HostingMode::InProcess,
+            controller_architecture: ControllerArchitecture::ProcessorOnly,
+            supports_independent_controller: false,
+            has_connection_point: false,
+            supports_control_link: self.control_link().is_some(),
+            sample_precision: SamplePrecision::F32,
+            supports_f32: true,
+            supports_f64: false,
+            supports_in_place_processing: self.supports_in_place_processing(),
+            editor_probe_policy: self.editor_probe_policy(),
+            editor_capability: self.editor_capability(),
+            supports_units: false,
+            supports_note_expression: false,
+            supports_midi_mapping: false,
+            supports_keyswitches: false,
+            prefetchable_support: None,
+            latency_samples: self.latency_samples(),
+            tail_samples: self.tail_samples(),
+        })
+    }
+    /// Return refreshed live [`PluginInfo`] when maintained by the implementation.
+    fn live_info(&self) -> Option<PluginInfo> {
+        None
+    }
+    /// Refresh cached metadata from the live component/processor (e.g. after IO restart).
+    fn refresh_live_metadata(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Observed editor capability without creating a speculative view.
+    fn editor_capability(&self) -> EditorCapability {
+        if self.is_editor_open() || self.has_editor() {
+            EditorCapability::Supported
+        } else {
+            EditorCapability::Unsupported
+        }
+    }
+    /// Editor probe policy configured for this plugin instance.
+    fn editor_probe_policy(&self) -> EditorProbePolicy {
+        EditorProbePolicy::ProbeOnLoad
+    }
     /// Re-run `setupProcessing` for a new sample rate / block size. Defaults to unsupported
     /// for implementations that don't support it.
     fn reconfigure(&mut self, _sample_rate: f64, _block_size: usize) -> Result<()> {
@@ -1441,9 +1957,106 @@ pub(crate) trait PluginInternal: Send {
 }
 
 impl Plugin {
+    fn sync_live_info(&mut self) {
+        if let Some(info) = self.internal.as_ref().and_then(|i| i.live_info()) {
+            self.info = info;
+        }
+    }
+
     /// Get plugin information
     pub fn info(&self) -> &PluginInfo {
         &self.info
+    }
+
+    /// Query the plugin's live event (MIDI) input and output bus topology.
+    ///
+    /// Preserves every VST3 event bus index along with its live name, channel count, bus role
+    /// (`Main` vs `Aux`), raw flags, and current activation state. Re-query after
+    /// [`Self::set_bus_active`] or [`Self::service_host_requests`] (on `kIoChanged` /
+    /// `kIoTitlesChanged`).
+    pub fn event_bus_layout(&self) -> Result<EventBusLayout> {
+        self.internal
+            .as_ref()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .event_bus_layout()
+    }
+
+    /// Query the plugin's complete live audio and event bus topology.
+    ///
+    /// Combines per-bus live audio metadata (names, roles, speaker arrangements, activation)
+    /// and live event bus metadata without altering existing [`Self::audio_bus_layout`] or
+    /// [`Self::bus_arrangements`] APIs.
+    pub fn bus_topology(&self) -> Result<PluginBusTopology> {
+        self.internal
+            .as_ref()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .bus_topology()
+    }
+
+    /// Query live control/DSP capability and hosting-mode metadata without exposing raw COM
+    /// pointers.
+    pub fn capabilities(&self) -> Result<PluginCapabilities> {
+        self.internal
+            .as_ref()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .capabilities()
+    }
+
+    /// Build an owned live metadata snapshot (identity, bus topology, and capabilities).
+    ///
+    /// Call [`Self::refresh_metadata`] when you also want [`Self::info`] updated in place
+    /// after an IO restart or reconfiguration.
+    pub fn metadata(&self) -> Result<PluginMetadata> {
+        let internal = self
+            .internal
+            .as_ref()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?;
+        let info = internal.live_info().unwrap_or_else(|| self.info.clone());
+        let topology = internal.bus_topology()?;
+        let capabilities = internal.capabilities()?;
+        Ok(PluginMetadata {
+            info,
+            topology,
+            capabilities,
+        })
+    }
+
+    /// Refresh live metadata from the plugin after reconfiguration or IO restarts, updating
+    /// [`Self::info`] in place and returning the fresh owned [`PluginMetadata`] snapshot.
+    pub fn refresh_metadata(&mut self) -> Result<PluginMetadata> {
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .refresh_live_metadata()?;
+        self.sync_live_info();
+        self.metadata()
+    }
+
+    /// Observed editor availability without triggering a speculative `createView`.
+    ///
+    /// Under [`EditorProbePolicy::Lazy`], returns [`EditorCapability::Unprobed`] when an edit
+    /// controller exists but no view has been opened yet, transitioning to
+    /// [`EditorCapability::Supported`] after a successful [`Self::open_editor`] or
+    /// [`EditorCapability::Unsupported`] if `createView` returns null.
+    pub fn editor_capability(&self) -> EditorCapability {
+        self.internal
+            .as_ref()
+            .map_or(EditorCapability::Unsupported, |i| i.editor_capability())
+    }
+
+    /// Editor probe policy active for this loaded plugin.
+    pub fn editor_probe_policy(&self) -> EditorProbePolicy {
+        self.internal
+            .as_ref()
+            .map_or(EditorProbePolicy::ProbeOnLoad, |i| i.editor_probe_policy())
+    }
+
+    /// Whether the plugin's current active audio bus layout and negotiated sample precision
+    /// support zero-copy in-place processing via [`Self::process_planar_in_place`].
+    pub fn supports_in_place_processing(&self) -> bool {
+        self.internal
+            .as_ref()
+            .is_some_and(|i| i.supports_in_place_processing())
     }
 
     /// Current/retired class-id replacement mappings advertised by this plug-in.
@@ -1507,6 +2120,7 @@ impl Plugin {
 
         self.sample_rate = sample_rate;
         self.block_size = block_size;
+        self.sync_live_info();
         Ok(())
     }
 
@@ -1561,7 +2175,9 @@ impl Plugin {
         self.internal
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
-            .set_bus_arrangements(inputs, outputs)
+            .set_bus_arrangements(inputs, outputs)?;
+        self.sync_live_info();
+        Ok(())
     }
 
     /// Activate or deactivate a single bus on the plugin (`IComponent::activateBus`).
@@ -1596,7 +2212,9 @@ impl Plugin {
         self.internal
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
-            .set_bus_active(media_type, direction, bus_index, active)
+            .set_bus_active(media_type, direction, bus_index, active)?;
+        self.sync_live_info();
+        Ok(())
     }
 
     /// Get all parameters
@@ -2654,6 +3272,61 @@ impl Plugin {
         Ok(())
     }
 
+    /// Process borrowed bus-aware planar audio slices through the prepared processing engine.
+    ///
+    /// Unlike [`Self::process_bus_audio`], callers borrow their own planar channel slices
+    /// (`&[f32]` inputs, `&mut [f32]` outputs) without allocating owned `Vec<Vec<f32>>` wrappers.
+    /// Active `f32` outputs are wired directly to the caller's `&mut [f32]` slices with zero
+    /// output copy, while inputs are copied into internal storage so immutable `&[f32]` slices
+    /// remain protected even against misbehaving plugins and `f64`-only processors convert
+    /// transparently. Inactive buses always point to independent internal scratch buffers, and
+    /// `num_samples == 0` performs a VST3 zero-frame event/parameter flush.
+    pub fn process_planar(&mut self, buffers: &mut PlanarAudioBuffers<'_, '_, '_>) -> Result<()> {
+        if !self.is_processing {
+            return Err(Error::NotProcessing);
+        }
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .process_planar(buffers)?;
+        if let Ok(mut levels) = self.audio_levels.lock() {
+            levels.update_from_planar_outputs(buffers.outputs, buffers.num_samples);
+            if let Some(ref callback) = self.audio_callback {
+                callback(&levels);
+            }
+        }
+        Ok(())
+    }
+
+    /// Process borrowed planar audio slices in place through the prepared processing engine.
+    ///
+    /// Each bus `i` in `buffers.buses` serves as both input bus `i` and output bus `i`; any
+    /// additional read-only input buses (such as sidechains) are supplied in
+    /// `buffers.aux_inputs`. True zero-copy in-place processing is used in-process ONLY when
+    /// compatible bus shapes, `f32` sample precision, and Rust's exclusive `&mut [f32]`
+    /// aliasing contracts are all satisfied — inactive buses still use independent scratch
+    /// buffers, `f64`-only processors fall back safely through internal `f64` buffers, and
+    /// mismatched bus shapes return an error instead of risking UB.
+    pub fn process_planar_in_place(
+        &mut self,
+        buffers: &mut PlanarInPlaceBuffers<'_, '_, '_>,
+    ) -> Result<()> {
+        if !self.is_processing {
+            return Err(Error::NotProcessing);
+        }
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .process_planar_in_place(buffers)?;
+        if let Ok(mut levels) = self.audio_levels.lock() {
+            levels.update_from_planar_in_place(buffers.buses, buffers.num_samples);
+            if let Some(ref callback) = self.audio_callback {
+                callback(&levels);
+            }
+        }
+        Ok(())
+    }
+
     /// Get current output levels.
     ///
     /// Recovers automatically if the audio thread panicked while holding the lock
@@ -2702,7 +3375,13 @@ impl Plugin {
         self.audio_callback = Some(Box::new(callback));
     }
 
-    /// Check if the plugin has an editor GUI
+    /// Check if the plugin has a confirmed editor GUI.
+    ///
+    /// Under the default [`EditorProbePolicy::ProbeOnLoad`], this returns the load-time probe
+    /// result (or probes `createView("editor")` if uncached). Under [`EditorProbePolicy::Lazy`],
+    /// this **never** calls `createView`: it returns `false` while [`Self::editor_capability`]
+    /// is [`EditorCapability::Unprobed`], and `true` only once an editor has been successfully
+    /// opened via [`Self::open_editor`].
     pub fn has_editor(&self) -> bool {
         self.internal
             .as_ref()
@@ -2710,12 +3389,20 @@ impl Plugin {
             .unwrap_or(false)
     }
 
-    /// Open the plugin editor window
+    /// Open the plugin editor window.
+    ///
+    /// Under [`EditorProbePolicy::Lazy`], this is the **only** call that invokes
+    /// `IEditController::createView`; sizing comes from the attached view via
+    /// [`Self::attached_editor_size`] / [`Self::get_editor_size`]. On success, editor
+    /// capability transitions to [`EditorCapability::Supported`] and [`PluginInfo::has_gui`]
+    /// becomes `true`.
     pub fn open_editor(&mut self, parent: WindowHandle) -> Result<()> {
         self.internal
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
-            .open_editor(parent.0)
+            .open_editor(parent.0)?;
+        self.sync_live_info();
+        Ok(())
     }
 
     /// Drive the Linux `IRunLoop` services (timers and file-descriptor
@@ -2740,8 +3427,12 @@ impl Plugin {
 
     /// Get the preferred editor size.
     ///
-    /// When no editor is open, this may create and immediately release a temporary view. For a
-    /// query guaranteed not to instantiate a view, use [`Self::attached_editor_size`].
+    /// When an editor is open, returns the attached view's size without creating a new view.
+    /// When no editor is open:
+    /// - Under [`EditorProbePolicy::ProbeOnLoad`] (default), creates and immediately releases a
+    ///   temporary view to query its size.
+    /// - Under [`EditorProbePolicy::Lazy`], returns an error rather than creating a throwaway
+    ///   view; open the editor first and query [`Self::attached_editor_size`].
     pub fn get_editor_size(&self) -> Result<(i32, i32)> {
         self.internal
             .as_ref()
@@ -2784,10 +3475,11 @@ impl Plugin {
 
     /// Whether the plugin editor accepts host-driven resize requests.
     ///
-    /// With an editor open this reads the live view. With no editor open it has to *create* a
-    /// throwaway view to ask. View creation can take seconds for some plugins, so cache the
-    /// answer rather than calling it per UI frame, or use [`Self::attached_editor_can_resize`]
-    /// when only an already-open editor should be inspected.
+    /// With an editor open this reads the live view. With no editor open:
+    /// - Under [`EditorProbePolicy::ProbeOnLoad`] (default), creates and releases a throwaway
+    ///   view to ask; cache the answer rather than calling it per UI frame.
+    /// - Under [`EditorProbePolicy::Lazy`], returns `false` without creating a view; inspect
+    ///   [`Self::attached_editor_can_resize`] after opening the editor.
     pub fn editor_can_resize(&self) -> bool {
         self.internal
             .as_ref()
@@ -2979,10 +3671,13 @@ impl Plugin {
     /// A latency or IO restart [`ControlLink::take_restart_flags`] took is applied here too,
     /// though it is not returned again: the link reported it.
     pub fn service_host_requests(&mut self) -> Result<RestartFlags> {
-        self.internal
+        let flags = self
+            .internal
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
-            .service_host_requests()
+            .service_host_requests()?;
+        self.sync_live_info();
+        Ok(flags)
     }
 
     /// Take the MIDI events the plugin has emitted (e.g. from an arpeggiator or MPE

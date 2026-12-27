@@ -53,6 +53,365 @@ impl AudioBuffers {
     }
 }
 
+/// Role of a VST3 audio or event bus (`Steinberg::Vst::BusTypes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum BusType {
+    /// Primary bus (`kMain`, raw value `0`).
+    Main,
+    /// Secondary / auxiliary bus such as a sidechain or extra MIDI port (`kAux`, raw value `1`).
+    Aux,
+}
+
+impl BusType {
+    /// Convert a raw VST3 `BusType` value (`0` = main, non-zero = aux).
+    pub const fn from_raw(raw: i32) -> Self {
+        if raw == 0 {
+            Self::Main
+        } else {
+            Self::Aux
+        }
+    }
+
+    /// Return the raw VST3 `BusType` integer (`0` for main, `1` for aux).
+    pub const fn raw(self) -> i32 {
+        match self {
+            Self::Main => 0,
+            Self::Aux => 1,
+        }
+    }
+}
+
+/// Live metadata and activation state of one VST3 audio bus.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AudioBusInfo {
+    /// Zero-based VST3 bus index within its direction (`kInput` or `kOutput`).
+    pub index: usize,
+    /// Bus display name reported by `IComponent::getBusInfo`.
+    pub name: String,
+    /// Number of channels advertised for this bus.
+    pub channel_count: usize,
+    /// Role of the bus (`Main` vs `Aux`).
+    pub bus_type: BusType,
+    /// Raw VST3 `BusInfo::BusFlags` bitmask (e.g. `kDefaultActive`).
+    pub flags: u32,
+    /// Whether the bus is currently active in the component.
+    pub active: bool,
+    /// Current speaker arrangement reported by `IAudioProcessor::getBusArrangement`.
+    pub arrangement: SpeakerArrangement,
+}
+
+impl AudioBusInfo {
+    /// Whether this bus declares the VST3 `kDefaultActive` flag.
+    #[allow(clippy::unnecessary_cast)]
+    pub const fn is_default_active(&self) -> bool {
+        self.flags & vst3::Steinberg::Vst::BusInfo_::BusFlags_::kDefaultActive as u32 != 0
+    }
+
+    /// Whether this is a main (`kMain`) bus.
+    pub const fn is_main(&self) -> bool {
+        matches!(self.bus_type, BusType::Main)
+    }
+
+    /// Whether this is an auxiliary (`kAux`) bus.
+    pub const fn is_aux(&self) -> bool {
+        matches!(self.bus_type, BusType::Aux)
+    }
+}
+
+/// Live metadata and activation state of one VST3 event (MIDI) bus.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EventBusInfo {
+    /// Zero-based VST3 bus index within its direction (`kInput` or `kOutput`).
+    pub index: usize,
+    /// Bus display name reported by `IComponent::getBusInfo`.
+    pub name: String,
+    /// Number of MIDI channels advertised for this bus.
+    pub channel_count: usize,
+    /// Role of the bus (`Main` vs `Aux`).
+    pub bus_type: BusType,
+    /// Raw VST3 `BusInfo::BusFlags` bitmask (e.g. `kDefaultActive`).
+    pub flags: u32,
+    /// Whether the bus is currently active in the component.
+    pub active: bool,
+}
+
+impl EventBusInfo {
+    /// Whether this bus declares the VST3 `kDefaultActive` flag.
+    #[allow(clippy::unnecessary_cast)]
+    pub const fn is_default_active(&self) -> bool {
+        self.flags & vst3::Steinberg::Vst::BusInfo_::BusFlags_::kDefaultActive as u32 != 0
+    }
+
+    /// Whether this is a main (`kMain`) bus.
+    pub const fn is_main(&self) -> bool {
+        matches!(self.bus_type, BusType::Main)
+    }
+
+    /// Whether this is an auxiliary (`kAux`) bus.
+    pub const fn is_aux(&self) -> bool {
+        matches!(self.bus_type, BusType::Aux)
+    }
+}
+
+/// Current live event (MIDI) bus topology of a loaded plugin, preserving every VST3 bus index.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EventBusLayout {
+    /// Event input buses in VST3 bus-index order.
+    pub inputs: Vec<EventBusInfo>,
+    /// Event output buses in VST3 bus-index order.
+    pub outputs: Vec<EventBusInfo>,
+}
+
+impl EventBusLayout {
+    /// Iterate over currently active event input buses in index order.
+    pub fn active_inputs(&self) -> impl Iterator<Item = &EventBusInfo> {
+        self.inputs.iter().filter(|bus| bus.active)
+    }
+
+    /// Iterate over currently active event output buses in index order.
+    pub fn active_outputs(&self) -> impl Iterator<Item = &EventBusInfo> {
+        self.outputs.iter().filter(|bus| bus.active)
+    }
+
+    /// Whether at least one event input bus is active.
+    pub fn has_active_input(&self) -> bool {
+        self.inputs.iter().any(|bus| bus.active)
+    }
+
+    /// Whether at least one event output bus is active.
+    pub fn has_active_output(&self) -> bool {
+        self.outputs.iter().any(|bus| bus.active)
+    }
+
+    /// Look up an event input bus by its VST3 bus index.
+    pub fn input(&self, index: usize) -> Option<&EventBusInfo> {
+        self.inputs.get(index)
+    }
+
+    /// Look up an event output bus by its VST3 bus index.
+    pub fn output(&self, index: usize) -> Option<&EventBusInfo> {
+        self.outputs.get(index)
+    }
+}
+
+/// Complete live audio and event bus topology of a loaded plugin.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PluginBusTopology {
+    /// Audio input buses in VST3 bus-index order.
+    pub audio_inputs: Vec<AudioBusInfo>,
+    /// Audio output buses in VST3 bus-index order.
+    pub audio_outputs: Vec<AudioBusInfo>,
+    /// Event input buses in VST3 bus-index order.
+    pub event_inputs: Vec<EventBusInfo>,
+    /// Event output buses in VST3 bus-index order.
+    pub event_outputs: Vec<EventBusInfo>,
+}
+
+impl PluginBusTopology {
+    /// Project the audio buses into the compact [`AudioBusLayout`] shape.
+    pub fn audio_bus_layout(&self) -> AudioBusLayout {
+        let project = |buses: &[AudioBusInfo]| {
+            buses
+                .iter()
+                .map(|bus| AudioBusConfig {
+                    channel_count: bus.channel_count,
+                    active: bus.active,
+                })
+                .collect()
+        };
+        AudioBusLayout {
+            inputs: project(&self.audio_inputs),
+            outputs: project(&self.audio_outputs),
+        }
+    }
+
+    /// Project the event buses into an [`EventBusLayout`].
+    pub fn event_bus_layout(&self) -> EventBusLayout {
+        EventBusLayout {
+            inputs: self.event_inputs.clone(),
+            outputs: self.event_outputs.clone(),
+        }
+    }
+}
+
+/// Borrowed read-only planar sample slices for one VST3 input audio bus.
+#[derive(Debug, Clone, Copy)]
+pub struct PlanarInputBus<'a, 'b> {
+    /// Whether this bus is expected to be active in the component.
+    pub active: bool,
+    /// Per-channel sample slices in channel order (`channels[ch][frame]`).
+    ///
+    /// For an active bus, every slice must contain at least `num_samples` samples. For an
+    /// inactive bus, `channels` may be empty or match the advertised channel count; its samples
+    /// are never read by the processor.
+    pub channels: &'a [&'b [f32]],
+}
+
+impl<'a, 'b> PlanarInputBus<'a, 'b> {
+    /// Construct a borrowed input bus descriptor with an explicit activation flag.
+    pub const fn new(active: bool, channels: &'a [&'b [f32]]) -> Self {
+        Self { active, channels }
+    }
+
+    /// Construct an active borrowed input bus.
+    pub const fn active(channels: &'a [&'b [f32]]) -> Self {
+        Self {
+            active: true,
+            channels,
+        }
+    }
+
+    /// Construct an inactive borrowed input bus.
+    pub const fn inactive(channels: &'a [&'b [f32]]) -> Self {
+        Self {
+            active: false,
+            channels,
+        }
+    }
+}
+
+/// Borrowed mutable planar sample slices for one VST3 output audio bus.
+#[derive(Debug)]
+pub struct PlanarOutputBus<'a, 'b> {
+    /// Whether this bus is expected to be active in the component.
+    pub active: bool,
+    /// Per-channel mutable sample slices in channel order (`channels[ch][frame]`).
+    ///
+    /// For an active bus, every slice must contain at least `num_samples` samples. For an
+    /// inactive bus, `channels` may be empty or match the advertised channel count; any provided
+    /// slices are silenced and never handed to the processor.
+    pub channels: &'a mut [&'b mut [f32]],
+}
+
+impl<'a, 'b> PlanarOutputBus<'a, 'b> {
+    /// Construct a borrowed output bus descriptor with an explicit activation flag.
+    pub fn new(active: bool, channels: &'a mut [&'b mut [f32]]) -> Self {
+        Self { active, channels }
+    }
+
+    /// Construct an active borrowed output bus.
+    pub fn active(channels: &'a mut [&'b mut [f32]]) -> Self {
+        Self {
+            active: true,
+            channels,
+        }
+    }
+
+    /// Construct an inactive borrowed output bus.
+    pub fn inactive(channels: &'a mut [&'b mut [f32]]) -> Self {
+        Self {
+            active: false,
+            channels,
+        }
+    }
+}
+
+/// Borrowed mutable planar sample slices for one VST3 audio bus processed in place.
+///
+/// On entry, active channel slices hold the bus's input samples; on return, they hold the
+/// processor's output samples. Because Rust's borrow checker proves every `&mut [f32]` is
+/// exclusively owned and pairwise disjoint, the host can safely expose the same backing memory
+/// as both input and output to an `f32` VST3 processor when bus shapes match.
+#[derive(Debug)]
+pub struct PlanarInPlaceBus<'a, 'b> {
+    /// Whether this bus is expected to be active on both input and output sides.
+    pub active: bool,
+    /// Per-channel mutable sample slices in channel order (`channels[ch][frame]`).
+    pub channels: &'a mut [&'b mut [f32]],
+}
+
+impl<'a, 'b> PlanarInPlaceBus<'a, 'b> {
+    /// Construct a borrowed in-place bus descriptor with an explicit activation flag.
+    pub fn new(active: bool, channels: &'a mut [&'b mut [f32]]) -> Self {
+        Self { active, channels }
+    }
+
+    /// Construct an active borrowed in-place bus.
+    pub fn active(channels: &'a mut [&'b mut [f32]]) -> Self {
+        Self {
+            active: true,
+            channels,
+        }
+    }
+
+    /// Construct an inactive borrowed in-place bus.
+    pub fn inactive(channels: &'a mut [&'b mut [f32]]) -> Self {
+        Self {
+            active: false,
+            channels,
+        }
+    }
+}
+
+/// Borrowed bus-aware planar audio buffers for out-of-place processing through
+/// [`crate::Plugin::process_planar`].
+#[derive(Debug)]
+pub struct PlanarAudioBuffers<'bus, 'a, 'b> {
+    /// Input buses in VST3 bus-index order.
+    pub inputs: &'bus [PlanarInputBus<'a, 'b>],
+    /// Output buses in VST3 bus-index order.
+    pub outputs: &'bus mut [PlanarOutputBus<'a, 'b>],
+    /// Number of sample frames to process across all active buses (`0` performs a flush).
+    pub num_samples: usize,
+}
+
+impl<'bus, 'a, 'b> PlanarAudioBuffers<'bus, 'a, 'b> {
+    /// Create borrowed planar buffers for `num_samples` frames.
+    pub fn new(
+        inputs: &'bus [PlanarInputBus<'a, 'b>],
+        outputs: &'bus mut [PlanarOutputBus<'a, 'b>],
+        num_samples: usize,
+    ) -> Self {
+        Self {
+            inputs,
+            outputs,
+            num_samples,
+        }
+    }
+}
+
+/// Borrowed bus-aware planar audio buffers for safe in-place processing through
+/// [`crate::Plugin::process_planar_in_place`].
+///
+/// Each entry `buses[i]` supplies both input bus `i` and output bus `i`. When the plugin has
+/// additional read-only input buses beyond `buses.len()` (for example a sidechain input bus),
+/// supply them in [`Self::aux_inputs`] in bus-index order starting at `buses.len()`.
+#[derive(Debug)]
+pub struct PlanarInPlaceBuffers<'bus, 'a, 'b> {
+    /// In-place buses in VST3 bus-index order (`0..buses.len()`).
+    pub buses: &'bus mut [PlanarInPlaceBus<'a, 'b>],
+    /// Optional additional read-only input buses (such as sidechains) starting at index
+    /// `buses.len()`.
+    pub aux_inputs: &'bus [PlanarInputBus<'a, 'b>],
+    /// Number of sample frames to process across all active buses (`0` performs a flush).
+    pub num_samples: usize,
+}
+
+impl<'bus, 'a, 'b> PlanarInPlaceBuffers<'bus, 'a, 'b> {
+    /// Create borrowed in-place planar buffers with no extra auxiliary input buses.
+    pub fn new(buses: &'bus mut [PlanarInPlaceBus<'a, 'b>], num_samples: usize) -> Self {
+        Self {
+            buses,
+            aux_inputs: &[],
+            num_samples,
+        }
+    }
+
+    /// Create borrowed in-place planar buffers with additional read-only input buses (such as
+    /// sidechains) starting at index `buses.len()`.
+    pub fn with_aux_inputs(
+        buses: &'bus mut [PlanarInPlaceBus<'a, 'b>],
+        aux_inputs: &'bus [PlanarInputBus<'a, 'b>],
+        num_samples: usize,
+    ) -> Self {
+        Self {
+            buses,
+            aux_inputs,
+            num_samples,
+        }
+    }
+}
+
 /// Configuration of one VST3 audio bus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AudioBusConfig {
@@ -225,25 +584,62 @@ impl AudioLevels {
 
     /// Update levels from active output buses, preserving bus/channel order.
     pub fn update_from_bus_buffers(&mut self, buses: &[AudioBusBuffer]) {
+        self.update_from_channel_iter(
+            buses
+                .iter()
+                .filter(|bus| bus.active)
+                .flat_map(|bus| bus.channels.iter().map(Vec::as_slice)),
+            None,
+        );
+    }
+
+    /// Update levels from active borrowed planar output buses, preserving bus/channel order.
+    pub fn update_from_planar_outputs(&mut self, buses: &[PlanarOutputBus<'_, '_>], frames: usize) {
+        self.update_from_channel_iter(
+            buses
+                .iter()
+                .filter(|bus| bus.active)
+                .flat_map(|bus| bus.channels.iter().map(|ch| &**ch)),
+            Some(frames),
+        );
+    }
+
+    /// Update levels from active borrowed in-place planar buses, preserving bus/channel order.
+    pub fn update_from_planar_in_place(
+        &mut self,
+        buses: &[PlanarInPlaceBus<'_, '_>],
+        frames: usize,
+    ) {
+        self.update_from_channel_iter(
+            buses
+                .iter()
+                .filter(|bus| bus.active)
+                .flat_map(|bus| bus.channels.iter().map(|ch| &**ch)),
+            Some(frames),
+        );
+    }
+
+    fn update_from_channel_iter<'a>(
+        &mut self,
+        channels: impl Iterator<Item = &'a [f32]>,
+        frame_limit: Option<usize>,
+    ) {
         let mut level_index = 0usize;
-        for channel in buses
-            .iter()
-            .filter(|bus| bus.active)
-            .flat_map(|bus| &bus.channels)
-        {
+        for channel in channels {
             let Some(level) = self.channels.get_mut(level_index) else {
                 break;
             };
-            let peak = channel
-                .iter()
-                .map(|sample| sample.abs())
-                .fold(0.0, f32::max);
-            let sum_squares: f32 = channel.iter().map(|sample| sample * sample).sum();
+            let slice = match frame_limit {
+                Some(limit) => &channel[..limit.min(channel.len())],
+                None => channel,
+            };
+            let peak = slice.iter().map(|sample| sample.abs()).fold(0.0, f32::max);
+            let sum_squares: f32 = slice.iter().map(|sample| sample * sample).sum();
             level.peak = peak;
-            level.rms = if channel.is_empty() {
+            level.rms = if slice.is_empty() {
                 0.0
             } else {
-                (sum_squares / channel.len() as f32).sqrt()
+                (sum_squares / slice.len() as f32).sqrt()
             };
             level.peak_hold = level.peak_hold.max(peak);
             level_index += 1;
@@ -1155,5 +1551,122 @@ mod meter_tests {
                 w.capacity
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod topology_and_planar_tests {
+    use super::*;
+
+    #[test]
+    fn bus_type_and_event_bus_layout_helpers() {
+        assert_eq!(BusType::from_raw(0), BusType::Main);
+        assert_eq!(BusType::from_raw(1), BusType::Aux);
+        assert_eq!(BusType::Main.raw(), 0);
+        assert_eq!(BusType::Aux.raw(), 1);
+
+        let layout = EventBusLayout {
+            inputs: vec![
+                EventBusInfo {
+                    index: 0,
+                    name: "Main MIDI".into(),
+                    channel_count: 16,
+                    bus_type: BusType::Main,
+                    flags: 1,
+                    active: true,
+                },
+                EventBusInfo {
+                    index: 1,
+                    name: "Aux Control".into(),
+                    channel_count: 4,
+                    bus_type: BusType::Aux,
+                    flags: 0,
+                    active: false,
+                },
+            ],
+            outputs: vec![EventBusInfo {
+                index: 0,
+                name: "Arp Out".into(),
+                channel_count: 16,
+                bus_type: BusType::Main,
+                flags: 1,
+                active: true,
+            }],
+        };
+
+        assert!(layout.inputs[0].is_main());
+        assert!(layout.inputs[0].is_default_active());
+        assert!(layout.inputs[1].is_aux());
+        assert!(!layout.inputs[1].is_default_active());
+        assert!(layout.has_active_input());
+        assert!(layout.has_active_output());
+        assert_eq!(layout.active_inputs().count(), 1);
+        assert_eq!(layout.active_outputs().count(), 1);
+        assert_eq!(layout.input(1).unwrap().name, "Aux Control");
+        assert_eq!(layout.output(0).unwrap().name, "Arp Out");
+
+        let topology = PluginBusTopology {
+            audio_inputs: vec![AudioBusInfo {
+                index: 0,
+                name: "Audio In".into(),
+                channel_count: 2,
+                bus_type: BusType::Main,
+                flags: 1,
+                active: true,
+                arrangement: SpeakerArrangement::STEREO,
+            }],
+            audio_outputs: vec![AudioBusInfo {
+                index: 0,
+                name: "Audio Out".into(),
+                channel_count: 2,
+                bus_type: BusType::Main,
+                flags: 1,
+                active: true,
+                arrangement: SpeakerArrangement::STEREO,
+            }],
+            event_inputs: layout.inputs.clone(),
+            event_outputs: layout.outputs.clone(),
+        };
+
+        let projected_audio = topology.audio_bus_layout();
+        assert_eq!(projected_audio.inputs.len(), 1);
+        assert_eq!(projected_audio.inputs[0].channel_count, 2);
+        assert!(projected_audio.inputs[0].active);
+        assert_eq!(topology.event_bus_layout(), layout);
+
+        let json = serde_json::to_string(&topology).expect("serialize topology");
+        let back: PluginBusTopology = serde_json::from_str(&json).expect("deserialize topology");
+        assert_eq!(back, topology);
+    }
+
+    #[test]
+    fn audio_levels_update_from_planar_outputs_and_in_place() {
+        let mut levels = AudioLevels::new(2);
+        let mut l = [0.25f32, -0.5, 1.0, 0.0];
+        let mut r = [0.5f32, 0.5, 0.0, 0.0];
+        let mut chs: [&mut [f32]; 2] = [&mut l, &mut r];
+        let mut inactive: [&mut [f32]; 0] = [];
+        let buses = [
+            PlanarOutputBus::active(&mut chs),
+            PlanarOutputBus::inactive(&mut inactive),
+        ];
+        // Limit to first 2 frames so the 1.0 at frame 2 is excluded.
+        levels.update_from_planar_outputs(&buses, 2);
+        assert!((levels.channels[0].peak - 0.5).abs() < 1e-6);
+        assert!((levels.channels[1].peak - 0.5).abs() < 1e-6);
+        assert!((levels.channels[1].rms - 0.5).abs() < 1e-6);
+
+        // Zero frames must yield finite 0.0 (no NaN).
+        levels.update_from_planar_outputs(&buses, 0);
+        assert_eq!(levels.channels[0].peak, 0.0);
+        assert_eq!(levels.channels[0].rms, 0.0);
+
+        let mut ip_l = [0.75f32, 0.0];
+        let mut ip_r = [-0.25f32, 0.0];
+        let mut ip_chs: [&mut [f32]; 2] = [&mut ip_l, &mut ip_r];
+        let ip_buses = [PlanarInPlaceBus::active(&mut ip_chs)];
+        levels.update_from_planar_in_place(&ip_buses, 2);
+        assert!((levels.channels[0].peak - 0.75).abs() < 1e-6);
+        assert!((levels.channels[1].peak - 0.25).abs() < 1e-6);
     }
 }

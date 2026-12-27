@@ -1,12 +1,20 @@
 //! Internal VST3 plugin implementation
 
 use crate::{
-    audio::{AudioBuffers, AudioBusBuffer, AudioBusConfig, AudioBusLayout, BusAudioBuffers},
+    audio::{
+        AudioBuffers, AudioBusBuffer, AudioBusConfig, AudioBusInfo, AudioBusLayout,
+        BusAudioBuffers, BusType as PublicBusType, EventBusInfo, EventBusLayout,
+        PlanarAudioBuffers, PlanarInPlaceBuffers, PlanarInputBus, PlanarOutputBus,
+        PluginBusTopology, SpeakerArrangement as PublicSpeakerArrangement,
+    },
     error::{Error, Result},
     midi::{MidiChannel, MidiEvent, PluginEvent},
     parameters::{Parameter, ParameterChange},
     plugin::{
-        decode_state_snapshot, encode_state_snapshot, PluginInfo, PluginInternal, StateContext,
+        audio_layout_supports_in_place, decode_state_snapshot, encode_state_snapshot,
+        validate_planar_buffers_against_layout, validate_planar_in_place_against_layout,
+        ControllerArchitecture, EditorCapability, EditorProbePolicy, HostingMode,
+        PluginCapabilities, PluginInfo, PluginInternal, SamplePrecision, StateContext,
         StateSnapshot,
     },
 };
@@ -500,6 +508,12 @@ pub struct PluginImpl {
     /// Current IPrefetchableSupport value, or `None` for pre-3.6 processors.
     prefetchable_support: Option<u32>,
     sample_size: ProcessingSampleSize,
+    /// Whether `IAudioProcessor::canProcessSampleSize(kSample32)` succeeded at load.
+    supports_f32: bool,
+    /// Whether `IAudioProcessor::canProcessSampleSize(kSample64)` succeeded at load.
+    supports_f64: bool,
+    /// Editor probe policy configured for this plugin instance.
+    editor_probe_policy: EditorProbePolicy,
     bus_activation: BusActivationState,
     /// Bounded, allocation-free release tracker for per-voice `NoteId` notes, ordinary MIDI
     /// voices (including duplicates on the same pitch), and deferred release/panic obligations.
@@ -606,12 +620,14 @@ struct HostProcessData {
     // them every block — keeping the steady-state audio path allocation-free.
 }
 
-enum CallerAudioBuffers<'a> {
-    Flat(&'a mut AudioBuffers),
-    Buses(&'a mut BusAudioBuffers),
+enum CallerAudioBuffers<'c, 'bus, 'a, 'b> {
+    Flat(&'c mut AudioBuffers),
+    Buses(&'c mut BusAudioBuffers),
+    Planar(&'c mut PlanarAudioBuffers<'bus, 'a, 'b>),
+    PlanarInPlace(&'c mut PlanarInPlaceBuffers<'bus, 'a, 'b>),
 }
 
-impl CallerAudioBuffers<'_> {
+impl CallerAudioBuffers<'_, '_, '_, '_> {
     fn frame_count(&self, fallback: usize) -> usize {
         match self {
             Self::Flat(buffers) => buffers
@@ -629,6 +645,8 @@ impl CallerAudioBuffers<'_> {
                 .map(Vec::len)
                 .next()
                 .unwrap_or(buffers.block_size),
+            Self::Planar(buffers) => buffers.num_samples,
+            Self::PlanarInPlace(buffers) => buffers.num_samples,
         }
     }
 }
@@ -645,6 +663,64 @@ struct TypedSampleBuffers<T> {
     output_scratch: Vec<T>,
     input_channel_ptrs: SendChannelPtrs<T>,
     output_channel_ptrs: SendChannelPtrs<T>,
+    /// Preallocated scratch pointer tables for zero-copy borrowed planar and in-place calls,
+    /// keeping steady-state audio processing allocation-free while preserving `input_channel_ptrs`
+    /// and `output_channel_ptrs` intact for restoration after every chunk.
+    borrowed_input_ptrs: SendChannelPtrs<T>,
+    borrowed_output_ptrs: SendChannelPtrs<T>,
+}
+
+/// RAII guard restoring `AudioBusBuffers::channelBuffers32` back to `HostSampleBuffers`'s
+/// internal pointer tables after a zero-copy planar or in-place `IAudioProcessor::process` call.
+///
+/// Stores raw pointers rather than `&mut` references so no Rust mutable borrow aliases
+/// `ProcessData::inputs` / `ProcessData::outputs` during the FFI call.
+struct RestoreBusPointersGuard {
+    input_buses: *mut AudioBusBuffers,
+    input_bus_len: usize,
+    output_buses: *mut AudioBusBuffers,
+    output_bus_len: usize,
+    samples: *mut HostSampleBuffers,
+    restore_inputs: bool,
+    restore_outputs: bool,
+}
+
+impl Drop for RestoreBusPointersGuard {
+    fn drop(&mut self) {
+        if !self.restore_inputs && !self.restore_outputs {
+            return;
+        }
+        // SAFETY: The guard is created and dropped within a single `process_chunk` stack frame
+        // while `HostProcessData` is exclusively borrowed, and after `self.processor.process`
+        // has returned. The bus slices and `HostSampleBuffers` never reallocate during the call.
+        unsafe {
+            if let HostSampleBuffers::F32(samples) = &mut *self.samples {
+                if self.restore_inputs && self.input_bus_len > 0 {
+                    let buses =
+                        std::slice::from_raw_parts_mut(self.input_buses, self.input_bus_len);
+                    for (bus, pointers) in buses.iter_mut().zip(&mut samples.input_channel_ptrs.0) {
+                        bus.__field0.channelBuffers32 = if pointers.is_empty() {
+                            ptr::null_mut()
+                        } else {
+                            pointers.as_mut_ptr()
+                        };
+                    }
+                }
+                if self.restore_outputs && self.output_bus_len > 0 {
+                    let buses =
+                        std::slice::from_raw_parts_mut(self.output_buses, self.output_bus_len);
+                    for (bus, pointers) in buses.iter_mut().zip(&mut samples.output_channel_ptrs.0)
+                    {
+                        bus.__field0.channelBuffers32 = if pointers.is_empty() {
+                            ptr::null_mut()
+                        } else {
+                            pointers.as_mut_ptr()
+                        };
+                    }
+                }
+            }
+        }
+    }
 }
 
 enum HostSampleBuffers {
@@ -754,6 +830,8 @@ fn build_typed_sample_buffers<T: Default + Clone>(
     let (inputs, input_scratch, input_channel_ptrs) = side(block_size, input_buses, input_active);
     let (outputs, output_scratch, output_channel_ptrs) =
         side(block_size, output_buses, output_active);
+    let borrowed_input_ptrs = SendChannelPtrs(input_channel_ptrs.0.clone());
+    let borrowed_output_ptrs = SendChannelPtrs(output_channel_ptrs.0.clone());
     TypedSampleBuffers {
         inputs,
         outputs,
@@ -761,6 +839,8 @@ fn build_typed_sample_buffers<T: Default + Clone>(
         output_scratch,
         input_channel_ptrs,
         output_channel_ptrs,
+        borrowed_input_ptrs,
+        borrowed_output_ptrs,
     }
 }
 
@@ -940,6 +1020,126 @@ impl HostSampleBuffers {
         }
     }
 
+    fn copy_inputs_from_planar(
+        &mut self,
+        inputs: &[PlanarInputBus<'_, '_>],
+        frame_offset: usize,
+        frames: usize,
+        buses: &[AudioBusBuffers],
+        active: &[bool],
+    ) {
+        match self {
+            Self::F32(samples) => copy_planar_inputs_to(
+                &mut samples.inputs,
+                inputs,
+                frame_offset,
+                frames,
+                buses,
+                active,
+                |sample| sample,
+            ),
+            Self::F64(samples) => copy_planar_inputs_to(
+                &mut samples.inputs,
+                inputs,
+                frame_offset,
+                frames,
+                buses,
+                active,
+                f64::from,
+            ),
+        }
+    }
+
+    fn copy_inputs_from_planar_in_place(
+        &mut self,
+        in_place: &PlanarInPlaceBuffers<'_, '_, '_>,
+        frame_offset: usize,
+        frames: usize,
+        buses: &[AudioBusBuffers],
+        active: &[bool],
+    ) {
+        match self {
+            Self::F32(samples) => copy_planar_in_place_inputs_to(
+                &mut samples.inputs,
+                in_place,
+                frame_offset,
+                frames,
+                buses,
+                active,
+                |sample| sample,
+            ),
+            Self::F64(samples) => copy_planar_in_place_inputs_to(
+                &mut samples.inputs,
+                in_place,
+                frame_offset,
+                frames,
+                buses,
+                active,
+                f64::from,
+            ),
+        }
+    }
+
+    fn copy_outputs_to_planar(
+        &self,
+        outputs: &mut [PlanarOutputBus<'_, '_>],
+        frame_offset: usize,
+        frames: usize,
+        buses: &[AudioBusBuffers],
+        active: &[bool],
+    ) {
+        match self {
+            Self::F32(samples) => copy_bus_outputs_to_planar(
+                &samples.outputs,
+                outputs,
+                frame_offset,
+                frames,
+                buses,
+                active,
+                |sample| sample,
+            ),
+            Self::F64(samples) => copy_bus_outputs_to_planar(
+                &samples.outputs,
+                outputs,
+                frame_offset,
+                frames,
+                buses,
+                active,
+                |sample| sample as f32,
+            ),
+        }
+    }
+
+    fn copy_outputs_to_planar_in_place(
+        &self,
+        outputs: &mut [crate::audio::PlanarInPlaceBus<'_, '_>],
+        frame_offset: usize,
+        frames: usize,
+        buses: &[AudioBusBuffers],
+        active: &[bool],
+    ) {
+        match self {
+            Self::F32(samples) => copy_bus_outputs_to_planar_in_place(
+                &samples.outputs,
+                outputs,
+                frame_offset,
+                frames,
+                buses,
+                active,
+                |sample| sample,
+            ),
+            Self::F64(samples) => copy_bus_outputs_to_planar_in_place(
+                &samples.outputs,
+                outputs,
+                frame_offset,
+                frames,
+                buses,
+                active,
+                |sample| sample as f32,
+            ),
+        }
+    }
+
     fn copy_outputs_to_buses(
         &self,
         outputs: &mut [AudioBusBuffer],
@@ -968,6 +1168,206 @@ impl HostSampleBuffers {
                 |sample| sample as f32,
             ),
         }
+    }
+}
+
+fn copy_planar_inputs_to<T: Copy + Default>(
+    destinations: &mut [Vec<T>],
+    inputs: &[PlanarInputBus<'_, '_>],
+    frame_offset: usize,
+    frames: usize,
+    buses: &[AudioBusBuffers],
+    active: &[bool],
+    convert: impl Fn(f32) -> T,
+) {
+    let mut destination_index = 0usize;
+    for (bus_index, bus) in buses.iter().enumerate() {
+        if !active.get(bus_index).copied().unwrap_or(false) {
+            continue;
+        }
+        let source_bus = inputs.get(bus_index);
+        for channel in 0..bus.numChannels.max(0) as usize {
+            let Some(destination) = destinations.get_mut(destination_index) else {
+                return;
+            };
+            let source = source_bus.and_then(|bus| bus.channels.get(channel).copied());
+            let start = source
+                .map(|source| frame_offset.min(source.len()))
+                .unwrap_or(0);
+            let count = source
+                .map(|source| {
+                    frames
+                        .min(destination.len())
+                        .min(source.len().saturating_sub(start))
+                })
+                .unwrap_or(0);
+            if let Some(source) = source {
+                for (to, from) in destination[..count]
+                    .iter_mut()
+                    .zip(&source[start..start + count])
+                {
+                    *to = convert(*from);
+                }
+            }
+            let clear_end = frames.min(destination.len());
+            destination[count..clear_end].fill(T::default());
+            destination_index += 1;
+        }
+    }
+}
+
+fn copy_planar_in_place_inputs_to<T: Copy + Default>(
+    destinations: &mut [Vec<T>],
+    in_place: &PlanarInPlaceBuffers<'_, '_, '_>,
+    frame_offset: usize,
+    frames: usize,
+    buses: &[AudioBusBuffers],
+    active: &[bool],
+    convert: impl Fn(f32) -> T,
+) {
+    let mut destination_index = 0usize;
+    let in_place_count = in_place.buses.len();
+    for (bus_index, bus) in buses.iter().enumerate() {
+        if !active.get(bus_index).copied().unwrap_or(false) {
+            continue;
+        }
+        for channel in 0..bus.numChannels.max(0) as usize {
+            let Some(destination) = destinations.get_mut(destination_index) else {
+                return;
+            };
+            let source: Option<&[f32]> = if bus_index < in_place_count {
+                in_place.buses[bus_index]
+                    .channels
+                    .get(channel)
+                    .map(|ch| &**ch)
+            } else {
+                in_place
+                    .aux_inputs
+                    .get(bus_index - in_place_count)
+                    .and_then(|aux| aux.channels.get(channel).copied())
+            };
+            let start = source
+                .map(|source| frame_offset.min(source.len()))
+                .unwrap_or(0);
+            let count = source
+                .map(|source| {
+                    frames
+                        .min(destination.len())
+                        .min(source.len().saturating_sub(start))
+                })
+                .unwrap_or(0);
+            if let Some(source) = source {
+                for (to, from) in destination[..count]
+                    .iter_mut()
+                    .zip(&source[start..start + count])
+                {
+                    *to = convert(*from);
+                }
+            }
+            let clear_end = frames.min(destination.len());
+            destination[count..clear_end].fill(T::default());
+            destination_index += 1;
+        }
+    }
+}
+
+fn copy_bus_outputs_to_planar<T: Copy>(
+    samples: &[Vec<T>],
+    outputs: &mut [PlanarOutputBus<'_, '_>],
+    frame_offset: usize,
+    frames: usize,
+    buses: &[AudioBusBuffers],
+    active: &[bool],
+    convert: impl Fn(T) -> f32,
+) {
+    let mut sample_index = 0usize;
+    for (bus_index, bus) in buses.iter().enumerate() {
+        let is_active = active.get(bus_index).copied().unwrap_or(false);
+        let Some(destination_bus) = outputs.get_mut(bus_index) else {
+            return;
+        };
+        if !is_active {
+            for destination in destination_bus.channels.iter_mut() {
+                let start = frame_offset.min(destination.len());
+                let clear_count = frames.min(destination.len().saturating_sub(start));
+                destination[start..start + clear_count].fill(0.0);
+            }
+            continue;
+        }
+        let channels = bus.numChannels.max(0) as usize;
+        for channel in 0..channels {
+            let Some(destination) = destination_bus.channels.get_mut(channel) else {
+                return;
+            };
+            let start = frame_offset.min(destination.len());
+            let clear_count = frames.min(destination.len().saturating_sub(start));
+            let source = samples.get(sample_index + channel);
+            let count = source
+                .map(|source| clear_count.min(source.len()))
+                .unwrap_or(0);
+            if channel < 64 && bus.silenceFlags & (1u64 << channel) != 0 {
+                destination[start..start + count].fill(0.0);
+            } else if let Some(source) = source {
+                for (to, from) in destination[start..start + count]
+                    .iter_mut()
+                    .zip(&source[..count])
+                {
+                    *to = convert(*from);
+                }
+            }
+            destination[start + count..start + clear_count].fill(0.0);
+        }
+        sample_index += channels;
+    }
+}
+
+fn copy_bus_outputs_to_planar_in_place<T: Copy>(
+    samples: &[Vec<T>],
+    outputs: &mut [crate::audio::PlanarInPlaceBus<'_, '_>],
+    frame_offset: usize,
+    frames: usize,
+    buses: &[AudioBusBuffers],
+    active: &[bool],
+    convert: impl Fn(T) -> f32,
+) {
+    let mut sample_index = 0usize;
+    for (bus_index, bus) in buses.iter().enumerate() {
+        let is_active = active.get(bus_index).copied().unwrap_or(false);
+        let Some(destination_bus) = outputs.get_mut(bus_index) else {
+            return;
+        };
+        if !is_active {
+            for destination in destination_bus.channels.iter_mut() {
+                let start = frame_offset.min(destination.len());
+                let clear_count = frames.min(destination.len().saturating_sub(start));
+                destination[start..start + clear_count].fill(0.0);
+            }
+            continue;
+        }
+        let channels = bus.numChannels.max(0) as usize;
+        for channel in 0..channels {
+            let Some(destination) = destination_bus.channels.get_mut(channel) else {
+                return;
+            };
+            let start = frame_offset.min(destination.len());
+            let clear_count = frames.min(destination.len().saturating_sub(start));
+            let source = samples.get(sample_index + channel);
+            let count = source
+                .map(|source| clear_count.min(source.len()))
+                .unwrap_or(0);
+            if channel < 64 && bus.silenceFlags & (1u64 << channel) != 0 {
+                destination[start..start + count].fill(0.0);
+            } else if let Some(source) = source {
+                for (to, from) in destination[start..start + count]
+                    .iter_mut()
+                    .zip(&source[..count])
+                {
+                    *to = convert(*from);
+                }
+            }
+            destination[start + count..start + clear_count].fill(0.0);
+        }
+        sample_index += channels;
     }
 }
 
@@ -2018,11 +2418,29 @@ impl PluginImpl {
             .find(|mapping| mapping.unit_id == unit_id)
     }
 
-    /// Load a VST3 plugin with an explicit component↔controller connection policy.
+    /// Load a VST3 plugin with an explicit component↔controller connection policy and default
+    /// editor probe policy (`EditorProbePolicy::ProbeOnLoad`).
+    #[allow(dead_code)]
     pub fn load_with_connection_policy(
         path: &std::path::Path,
         requested_class_id: Option<&str>,
         connection_policy: crate::host::ConnectionPolicy,
+    ) -> Result<Self> {
+        Self::load_with_options(
+            path,
+            requested_class_id,
+            connection_policy,
+            EditorProbePolicy::ProbeOnLoad,
+        )
+    }
+
+    /// Load a VST3 plugin with explicit component↔controller connection and editor-probing
+    /// policies.
+    pub fn load_with_options(
+        path: &std::path::Path,
+        requested_class_id: Option<&str>,
+        connection_policy: crate::host::ConnectionPolicy,
+        editor_probe_policy: EditorProbePolicy,
     ) -> Result<Self> {
         let requested_class_id = requested_class_id
             .map(|requested| -> Result<String> {
@@ -2156,7 +2574,7 @@ impl PluginImpl {
             let processor = component.cast::<IAudioProcessor>().ok_or_else(|| {
                 Error::InterfaceError("Component does not implement IAudioProcessor".to_string())
             })?;
-            let sample_size = Self::select_sample_size(&processor)?;
+            let (sample_size, supports_f32, supports_f64) = Self::select_sample_size(&processor)?;
             log::debug!("IAudioProcessor interface obtained");
 
             // Create component handler for parameter change notifications
@@ -2269,26 +2687,38 @@ impl PluginImpl {
             // reload (or respawn under isolation) to get this same component back.
             let info = Self::extract_plugin_info(path, &factory, &component, class_index)?;
 
-            let has_gui = controller.is_some() && {
-                if let Some(ref ctrl) = controller {
-                    let view_type = c"editor".as_ptr();
-                    let view_ptr = ctrl.createView(view_type);
-                    if !view_ptr.is_null() {
-                        // Release the probe view; never call `removed()` on it — that pairs with
-                        // `attached()`, and an unmatched `removed()` crashes some plugins that
-                        // initialize their close state only on attach.
-                        let _ = ComPtr::<IPlugView>::from_raw(view_ptr);
-                        true
+            let editor_capability = match editor_probe_policy {
+                EditorProbePolicy::Lazy => {
+                    if controller.is_some() {
+                        EditorCapability::Unprobed
                     } else {
-                        false
+                        EditorCapability::Unsupported
                     }
-                } else {
-                    false
+                }
+                EditorProbePolicy::ProbeOnLoad => {
+                    let supported = controller.as_ref().is_some_and(|ctrl| {
+                        let view_type = c"editor".as_ptr();
+                        let view_ptr = ctrl.createView(view_type);
+                        if !view_ptr.is_null() {
+                            // Release the probe view; never call `removed()` on it — that pairs
+                            // with `attached()`, and an unmatched `removed()` crashes some plugins
+                            // that initialize their close state only on attach.
+                            let _ = ComPtr::<IPlugView>::from_raw(view_ptr);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if supported {
+                        EditorCapability::Supported
+                    } else {
+                        EditorCapability::Unsupported
+                    }
                 }
             };
 
             let mut updated_info = info;
-            updated_info.has_gui = has_gui;
+            updated_info.has_gui = editor_capability == EditorCapability::Supported;
 
             host_app.configure_data_exchange(
                 processor.as_ptr(),
@@ -2327,7 +2757,8 @@ impl PluginImpl {
                     editor_resize,
                     #[cfg(target_os = "linux")]
                     run_loop: run_loop.clone(),
-                    has_gui: updated_info.has_gui,
+                    probe_policy: editor_probe_policy,
+                    capability: AtomicU8::new(encode_editor_capability(editor_capability)),
                 },
                 class_uid: updated_info.uid.clone(),
                 single_component,
@@ -2349,6 +2780,9 @@ impl PluginImpl {
                 process_context_requirements,
                 prefetchable_support,
                 sample_size,
+                supports_f32,
+                supports_f64,
+                editor_probe_policy,
                 bus_activation: BusActivationState::default(),
                 note_tracker: NoteReleaseTracker::new(),
                 midi_mapping_cache: MidiMappingCache::default(),
@@ -2623,14 +3057,16 @@ impl PluginImpl {
 
     unsafe fn select_sample_size(
         processor: &ComPtr<IAudioProcessor>,
-    ) -> Result<ProcessingSampleSize> {
+    ) -> Result<(ProcessingSampleSize, bool, bool)> {
         let sample32 = SymbolicSampleSizes_::kSample32 as i32;
-        if processor.canProcessSampleSize(sample32) == kResultOk {
-            return Ok(ProcessingSampleSize::F32);
-        }
         let sample64 = SymbolicSampleSizes_::kSample64 as i32;
-        if processor.canProcessSampleSize(sample64) == kResultOk {
-            return Ok(ProcessingSampleSize::F64);
+        let supports_f32 = processor.canProcessSampleSize(sample32) == kResultOk;
+        let supports_f64 = processor.canProcessSampleSize(sample64) == kResultOk;
+        if supports_f32 {
+            return Ok((ProcessingSampleSize::F32, supports_f32, supports_f64));
+        }
+        if supports_f64 {
+            return Ok((ProcessingSampleSize::F64, supports_f32, supports_f64));
         }
         Err(Error::InterfaceError(
             "plugin supports neither 32-bit nor 64-bit processing".to_string(),
@@ -2715,6 +3151,8 @@ impl PluginImpl {
                         output_scratch: Vec::new(),
                         input_channel_ptrs: SendChannelPtrs(Vec::new()),
                         output_channel_ptrs: SendChannelPtrs(Vec::new()),
+                        borrowed_input_ptrs: SendChannelPtrs(Vec::new()),
+                        borrowed_output_ptrs: SendChannelPtrs(Vec::new()),
                     }),
                     ProcessingSampleSize::F64 => HostSampleBuffers::F64(TypedSampleBuffers {
                         inputs: Vec::new(),
@@ -2723,6 +3161,8 @@ impl PluginImpl {
                         output_scratch: Vec::new(),
                         input_channel_ptrs: SendChannelPtrs(Vec::new()),
                         output_channel_ptrs: SendChannelPtrs(Vec::new()),
+                        borrowed_input_ptrs: SendChannelPtrs(Vec::new()),
+                        borrowed_output_ptrs: SendChannelPtrs(Vec::new()),
                     }),
                 },
                 input_bus_buffers: Vec::new(),
@@ -2927,7 +3367,7 @@ impl PluginImpl {
     /// past the end of the caller's block.
     fn process_chunk(
         &mut self,
-        buffers: &mut CallerAudioBuffers<'_>,
+        buffers: &mut CallerAudioBuffers<'_, '_, '_, '_>,
         frame_offset: usize,
         frames: usize,
         is_last: bool,
@@ -2987,10 +3427,21 @@ impl PluginImpl {
                     );
                 }
 
+                // Whether this chunk wired borrowed caller slices directly into `ProcessData`
+                // (zero-copy `f32` outputs, or true zero-copy `f32` in-place).
+                let mut direct_inputs = false;
+                let mut direct_outputs = false;
+
                 match buffers {
                     CallerAudioBuffers::Flat(buffers) => {
                         data.sample_buffers
-                            .copy_inputs_from(&buffers.inputs, frame_offset, frames)
+                            .copy_inputs_from(&buffers.inputs, frame_offset, frames);
+                        data.sample_buffers.clear_outputs();
+                        data.sample_buffers.update_input_silence_flags(
+                            &mut data.input_bus_buffers,
+                            &self.bus_activation.audio_inputs,
+                            frames,
+                        );
                     }
                     CallerAudioBuffers::Buses(buffers) => {
                         data.sample_buffers.copy_inputs_from_buses(
@@ -2999,23 +3450,197 @@ impl PluginImpl {
                             frames,
                             &data.input_bus_buffers,
                             &self.bus_activation.audio_inputs,
-                        )
+                        );
+                        data.sample_buffers.clear_outputs();
+                        data.sample_buffers.update_input_silence_flags(
+                            &mut data.input_bus_buffers,
+                            &self.bus_activation.audio_inputs,
+                            frames,
+                        );
+                    }
+                    CallerAudioBuffers::Planar(planar) => {
+                        data.sample_buffers.copy_inputs_from_planar(
+                            planar.inputs,
+                            frame_offset,
+                            frames,
+                            &data.input_bus_buffers,
+                            &self.bus_activation.audio_inputs,
+                        );
+                        data.sample_buffers.update_input_silence_flags(
+                            &mut data.input_bus_buffers,
+                            &self.bus_activation.audio_inputs,
+                            frames,
+                        );
+                        if frames > 0 {
+                            if let HostSampleBuffers::F32(samples) = &mut data.sample_buffers {
+                                for (bus_idx, bus_buf) in
+                                    data.output_bus_buffers.iter_mut().enumerate()
+                                {
+                                    let is_active = self
+                                        .bus_activation
+                                        .audio_outputs
+                                        .get(bus_idx)
+                                        .copied()
+                                        .unwrap_or(false);
+                                    let ptrs = &mut samples.borrowed_output_ptrs.0[bus_idx];
+                                    if is_active {
+                                        let caller_bus = &mut planar.outputs[bus_idx];
+                                        for (ch_idx, ch_slice) in
+                                            caller_bus.channels.iter_mut().enumerate()
+                                        {
+                                            let slice =
+                                                &mut ch_slice[frame_offset..frame_offset + frames];
+                                            slice.fill(0.0);
+                                            ptrs[ch_idx] = slice.as_mut_ptr();
+                                        }
+                                    } else {
+                                        ptrs.fill(samples.output_scratch.as_mut_ptr());
+                                        for ch_slice in planar.outputs[bus_idx].channels.iter_mut()
+                                        {
+                                            let start = frame_offset.min(ch_slice.len());
+                                            let count =
+                                                frames.min(ch_slice.len().saturating_sub(start));
+                                            ch_slice[start..start + count].fill(0.0);
+                                        }
+                                    }
+                                    bus_buf.__field0.channelBuffers32 = if ptrs.is_empty() {
+                                        ptr::null_mut()
+                                    } else {
+                                        ptrs.as_mut_ptr()
+                                    };
+                                }
+                                direct_outputs = true;
+                            } else {
+                                data.sample_buffers.clear_outputs();
+                            }
+                        } else {
+                            data.sample_buffers.clear_outputs();
+                        }
+                    }
+                    CallerAudioBuffers::PlanarInPlace(in_place) => {
+                        if frames > 0 {
+                            if let HostSampleBuffers::F32(samples) = &mut data.sample_buffers {
+                                // Copy any active auxiliary read-only input buses into internal
+                                // `samples.inputs` so `&[f32]` immutability is strictly preserved
+                                // while the matched main/in-place buses run true zero-copy in-place.
+                                let in_place_count = in_place.buses.len();
+                                let mut sample_input_idx = 0usize;
+                                for (bus_idx, bus_buf) in
+                                    data.input_bus_buffers.iter_mut().enumerate()
+                                {
+                                    let is_active = self
+                                        .bus_activation
+                                        .audio_inputs
+                                        .get(bus_idx)
+                                        .copied()
+                                        .unwrap_or(false);
+                                    let channels = bus_buf.numChannels.max(0) as usize;
+                                    let in_ptrs = &mut samples.borrowed_input_ptrs.0[bus_idx];
+
+                                    if bus_idx < in_place_count {
+                                        let out_ptrs = &mut samples.borrowed_output_ptrs.0[bus_idx];
+                                        if is_active {
+                                            let caller_bus = &mut in_place.buses[bus_idx];
+                                            let mut silence_mask = 0u64;
+                                            for (ch_idx, ch_slice) in
+                                                caller_bus.channels.iter_mut().enumerate()
+                                            {
+                                                let slice = &mut ch_slice
+                                                    [frame_offset..frame_offset + frames];
+                                                if ch_idx < 64
+                                                    && slice.iter().all(|&sample| sample == 0.0)
+                                                {
+                                                    silence_mask |= 1u64 << ch_idx;
+                                                }
+                                                // Derive ONE raw pointer from the exclusively
+                                                // borrowed `&mut [f32]` and expose it to both
+                                                // input and output pointer tables for VST3
+                                                // in-place processing; no Rust reference to
+                                                // `in_place` is used again until after `process`
+                                                // returns and pointers are restored.
+                                                let ptr = slice.as_mut_ptr();
+                                                in_ptrs[ch_idx] = ptr;
+                                                out_ptrs[ch_idx] = ptr;
+                                            }
+                                            bus_buf.silenceFlags = silence_mask;
+                                            sample_input_idx += channels;
+                                        } else {
+                                            in_ptrs.fill(samples.input_scratch.as_mut_ptr());
+                                            out_ptrs.fill(samples.output_scratch.as_mut_ptr());
+                                            bus_buf.silenceFlags =
+                                                channel_mask(bus_buf.numChannels);
+                                            for ch_slice in
+                                                in_place.buses[bus_idx].channels.iter_mut()
+                                            {
+                                                let start = frame_offset.min(ch_slice.len());
+                                                let count = frames
+                                                    .min(ch_slice.len().saturating_sub(start));
+                                                ch_slice[start..start + count].fill(0.0);
+                                            }
+                                        }
+                                        data.output_bus_buffers[bus_idx]
+                                            .__field0
+                                            .channelBuffers32 = if out_ptrs.is_empty() {
+                                            ptr::null_mut()
+                                        } else {
+                                            out_ptrs.as_mut_ptr()
+                                        };
+                                    } else if is_active {
+                                        let aux_bus =
+                                            &in_place.aux_inputs[bus_idx - in_place_count];
+                                        let mut silence_mask = 0u64;
+                                        for ch_idx in 0..channels {
+                                            let dst =
+                                                &mut samples.inputs[sample_input_idx + ch_idx];
+                                            let src = &aux_bus.channels[ch_idx]
+                                                [frame_offset..frame_offset + frames];
+                                            dst[..frames].copy_from_slice(src);
+                                            if ch_idx < 64
+                                                && src.iter().all(|&sample| sample == 0.0)
+                                            {
+                                                silence_mask |= 1u64 << ch_idx;
+                                            }
+                                            in_ptrs[ch_idx] = dst.as_mut_ptr();
+                                        }
+                                        bus_buf.silenceFlags = silence_mask;
+                                        sample_input_idx += channels;
+                                    } else {
+                                        in_ptrs.fill(samples.input_scratch.as_mut_ptr());
+                                        bus_buf.silenceFlags = channel_mask(bus_buf.numChannels);
+                                    }
+
+                                    bus_buf.__field0.channelBuffers32 = if in_ptrs.is_empty() {
+                                        ptr::null_mut()
+                                    } else {
+                                        in_ptrs.as_mut_ptr()
+                                    };
+                                }
+                                direct_inputs = true;
+                                direct_outputs = true;
+                            } else {
+                                data.sample_buffers.copy_inputs_from_planar_in_place(
+                                    in_place,
+                                    frame_offset,
+                                    frames,
+                                    &data.input_bus_buffers,
+                                    &self.bus_activation.audio_inputs,
+                                );
+                                data.sample_buffers.clear_outputs();
+                                data.sample_buffers.update_input_silence_flags(
+                                    &mut data.input_bus_buffers,
+                                    &self.bus_activation.audio_inputs,
+                                    frames,
+                                );
+                            }
+                        } else {
+                            data.sample_buffers.clear_outputs();
+                        }
                     }
                 }
-                data.sample_buffers.clear_outputs();
-                data.sample_buffers.update_input_silence_flags(
-                    &mut data.input_bus_buffers,
-                    &self.bus_activation.audio_inputs,
-                    frames,
-                );
                 prepare_output_silence_flags(
                     &mut data.output_bus_buffers,
                     &self.bus_activation.audio_outputs,
                 );
-
-                // Channel pointers and process-data input/output pointers were wired once in
-                // prepare_buffers (buffer addresses are stable), so there's nothing to rebuild
-                // here — keeping the steady-state path allocation-free.
 
                 // A zero-sample flush carries events/parameter queues only. The VST3 process
                 // contract requires no audio buses or pointers for that call.
@@ -3025,9 +3650,21 @@ impl PluginImpl {
                 {
                     data.process_context.systemTime = current_system_time_nanos();
                 }
-                self._host_app.enter_data_exchange_process();
-                let process_result = self.processor.process(&mut data.process_data);
-                self._host_app.leave_data_exchange_process();
+                let process_result = {
+                    let _restore_guard = RestoreBusPointersGuard {
+                        input_buses: data.input_bus_buffers.as_mut_ptr(),
+                        input_bus_len: data.input_bus_buffers.len(),
+                        output_buses: data.output_bus_buffers.as_mut_ptr(),
+                        output_bus_len: data.output_bus_buffers.len(),
+                        samples: &mut data.sample_buffers as *mut HostSampleBuffers,
+                        restore_inputs: direct_inputs,
+                        restore_outputs: direct_outputs,
+                    };
+                    self._host_app.enter_data_exchange_process();
+                    let result = self.processor.process(&mut data.process_data);
+                    self._host_app.leave_data_exchange_process();
+                    result
+                };
                 restore_process_audio_io(&mut data.process_data, saved_audio_io);
 
                 // Everything from here to the output copy is per-block cleanup and MUST run even
@@ -3086,11 +3723,13 @@ impl PluginImpl {
                     // with silence) rather than copying out whatever the failed call left behind.
                     Err(Error::ProcessFailed(process_result))
                 } else {
-                    data.sample_buffers.update_output_silence_flags(
-                        &mut data.output_bus_buffers,
-                        &self.bus_activation.audio_outputs,
-                        frames,
-                    );
+                    if !direct_outputs {
+                        data.sample_buffers.update_output_silence_flags(
+                            &mut data.output_bus_buffers,
+                            &self.bus_activation.audio_outputs,
+                            frames,
+                        );
+                    }
                     match buffers {
                         CallerAudioBuffers::Flat(buffers) => data.sample_buffers.copy_outputs_to(
                             &mut buffers.outputs,
@@ -3108,6 +3747,72 @@ impl PluginImpl {
                                 &self.bus_activation.audio_outputs,
                             )
                         }
+                        CallerAudioBuffers::Planar(planar) => {
+                            if direct_outputs {
+                                for (bus_idx, bus_buf) in data.output_bus_buffers.iter().enumerate()
+                                {
+                                    if self
+                                        .bus_activation
+                                        .audio_outputs
+                                        .get(bus_idx)
+                                        .copied()
+                                        .unwrap_or(false)
+                                    {
+                                        for (ch_idx, ch_slice) in
+                                            planar.outputs[bus_idx].channels.iter_mut().enumerate()
+                                        {
+                                            if ch_idx < 64
+                                                && bus_buf.silenceFlags & (1u64 << ch_idx) != 0
+                                            {
+                                                ch_slice[frame_offset..frame_offset + frames]
+                                                    .fill(0.0);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if frames > 0 {
+                                data.sample_buffers.copy_outputs_to_planar(
+                                    planar.outputs,
+                                    frame_offset,
+                                    frames,
+                                    &data.output_bus_buffers,
+                                    &self.bus_activation.audio_outputs,
+                                );
+                            }
+                        }
+                        CallerAudioBuffers::PlanarInPlace(in_place) => {
+                            if direct_outputs {
+                                for (bus_idx, bus_buf) in data.output_bus_buffers.iter().enumerate()
+                                {
+                                    if self
+                                        .bus_activation
+                                        .audio_outputs
+                                        .get(bus_idx)
+                                        .copied()
+                                        .unwrap_or(false)
+                                    {
+                                        for (ch_idx, ch_slice) in
+                                            in_place.buses[bus_idx].channels.iter_mut().enumerate()
+                                        {
+                                            if ch_idx < 64
+                                                && bus_buf.silenceFlags & (1u64 << ch_idx) != 0
+                                            {
+                                                ch_slice[frame_offset..frame_offset + frames]
+                                                    .fill(0.0);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if frames > 0 {
+                                data.sample_buffers.copy_outputs_to_planar_in_place(
+                                    in_place.buses,
+                                    frame_offset,
+                                    frames,
+                                    &data.output_bus_buffers,
+                                    &self.bus_activation.audio_outputs,
+                                );
+                            }
+                        }
                     }
                     Ok(())
                 }
@@ -3122,7 +3827,11 @@ impl PluginImpl {
     /// `total` is the caller's block length, already known non-zero by the caller; the empty
     /// block is handled separately (some plugins use a zero-sample call to flush pending
     /// parameter changes).
-    fn process_chunks(&mut self, buffers: &mut CallerAudioBuffers<'_>, total: usize) -> Result<()> {
+    fn process_chunks(
+        &mut self,
+        buffers: &mut CallerAudioBuffers<'_, '_, '_, '_>,
+        total: usize,
+    ) -> Result<()> {
         // `.max(1)`: a zero block size would make every chunk empty and never advance `offset`,
         // spinning forever on the audio thread. `Vst3HostBuilder::build` rejects 0, but
         // `block_size` is plain state and this loop must terminate regardless.
@@ -3214,7 +3923,199 @@ impl PluginImpl {
         )
     }
 
-    fn process_buffer_view(&mut self, buffers: &mut CallerAudioBuffers<'_>) -> Result<()> {
+    fn current_event_bus_layout(&self) -> Result<EventBusLayout> {
+        unsafe {
+            let read_side = |direction: i32, active_states: &[bool]| -> Vec<EventBusInfo> {
+                let count = self.component.getBusCount(kEvent as i32, direction).max(0);
+                let mut out = Vec::with_capacity(count as usize);
+                for index in 0..count {
+                    let mut info: BusInfo = std::mem::zeroed();
+                    let active = active_states.get(index as usize).copied().unwrap_or(false);
+                    if self
+                        .component
+                        .getBusInfo(kEvent as i32, direction, index, &mut info)
+                        == kResultOk
+                    {
+                        out.push(EventBusInfo {
+                            index: index as usize,
+                            name: crate::internal::utils::vst_string_to_string(&info.name),
+                            channel_count: info.channelCount.max(0) as usize,
+                            bus_type: PublicBusType::from_raw(info.busType),
+                            flags: info.flags,
+                            active,
+                        });
+                    } else {
+                        out.push(EventBusInfo {
+                            index: index as usize,
+                            name: String::new(),
+                            channel_count: 0,
+                            bus_type: PublicBusType::Aux,
+                            flags: 0,
+                            active,
+                        });
+                    }
+                }
+                out
+            };
+
+            Ok(EventBusLayout {
+                inputs: read_side(kInput as i32, &self.bus_activation.event_inputs),
+                outputs: read_side(kOutput as i32, &self.bus_activation.event_outputs),
+            })
+        }
+    }
+
+    fn current_bus_topology(&self) -> Result<PluginBusTopology> {
+        let event = self.current_event_bus_layout()?;
+        unsafe {
+            let read_audio = |direction: i32, active_states: &[bool]| -> Vec<AudioBusInfo> {
+                let count = self.component.getBusCount(kAudio as i32, direction).max(0);
+                let mut out = Vec::with_capacity(count as usize);
+                for index in 0..count {
+                    let mut info: BusInfo = std::mem::zeroed();
+                    let mut raw_arr: u64 = 0;
+                    let has_arr = self
+                        .processor
+                        .getBusArrangement(direction, index, &mut raw_arr)
+                        == kResultOk;
+                    let arrangement =
+                        PublicSpeakerArrangement::from_raw(if has_arr { raw_arr } else { 0 });
+                    let active = active_states.get(index as usize).copied().unwrap_or(false);
+                    if self
+                        .component
+                        .getBusInfo(kAudio as i32, direction, index, &mut info)
+                        == kResultOk
+                    {
+                        out.push(AudioBusInfo {
+                            index: index as usize,
+                            name: crate::internal::utils::vst_string_to_string(&info.name),
+                            channel_count: info.channelCount.max(0) as usize,
+                            bus_type: PublicBusType::from_raw(info.busType),
+                            flags: info.flags,
+                            active,
+                            arrangement,
+                        });
+                    } else {
+                        out.push(AudioBusInfo {
+                            index: index as usize,
+                            name: String::new(),
+                            channel_count: arrangement.channel_count(),
+                            bus_type: PublicBusType::Aux,
+                            flags: 0,
+                            active,
+                            arrangement,
+                        });
+                    }
+                }
+                out
+            };
+
+            Ok(PluginBusTopology {
+                audio_inputs: read_audio(kInput as i32, &self.bus_activation.audio_inputs),
+                audio_outputs: read_audio(kOutput as i32, &self.bus_activation.audio_outputs),
+                event_inputs: event.inputs,
+                event_outputs: event.outputs,
+            })
+        }
+    }
+
+    fn current_capabilities(&self) -> Result<PluginCapabilities> {
+        let controller_architecture = match (&self.controller, self.single_component) {
+            (None, _) => ControllerArchitecture::ProcessorOnly,
+            (Some(_), true) => ControllerArchitecture::SingleComponent,
+            (Some(_), false) => ControllerArchitecture::SplitComponent,
+        };
+        let supports_units = self
+            .controller
+            .as_ref()
+            .is_some_and(|c| c.cast::<IUnitInfo>().is_some());
+        let supports_note_expression = self
+            .controller
+            .as_ref()
+            .is_some_and(|c| c.cast::<INoteExpressionController>().is_some());
+        let supports_midi_mapping = self.controller.as_ref().is_some_and(|c| {
+            c.cast::<IMidiMapping2>().is_some() || c.cast::<IMidiMapping>().is_some()
+        });
+        let supports_keyswitches = self
+            .controller
+            .as_ref()
+            .is_some_and(|c| c.cast::<IKeyswitchController>().is_some());
+        let sample_precision = match self.sample_size {
+            ProcessingSampleSize::F32 => SamplePrecision::F32,
+            ProcessingSampleSize::F64 => SamplePrecision::F64,
+        };
+        Ok(PluginCapabilities {
+            hosting_mode: HostingMode::InProcess,
+            controller_architecture,
+            supports_independent_controller: matches!(
+                controller_architecture,
+                ControllerArchitecture::SplitComponent
+            ),
+            has_connection_point: self.connection.is_some(),
+            supports_control_link: true,
+            sample_precision,
+            supports_f32: self.supports_f32,
+            supports_f64: self.supports_f64,
+            supports_in_place_processing: self.current_supports_in_place(),
+            editor_probe_policy: self.editor_probe_policy,
+            editor_capability: self.control.editor_capability(),
+            supports_units,
+            supports_note_expression,
+            supports_midi_mapping,
+            supports_keyswitches,
+            prefetchable_support: self.prefetchable_support,
+            latency_samples: self.latency,
+            tail_samples: self.tail,
+        })
+    }
+
+    fn current_supports_in_place(&self) -> bool {
+        self.sample_size == ProcessingSampleSize::F32
+            && self
+                .current_audio_bus_layout()
+                .is_ok_and(|layout| audio_layout_supports_in_place(&layout))
+    }
+
+    fn sync_cached_live_metadata(&mut self) {
+        unsafe {
+            let audio_in = self
+                .component
+                .getBusCount(kAudio as i32, kInput as i32)
+                .max(0) as usize;
+            let audio_out = self
+                .component
+                .getBusCount(kAudio as i32, kOutput as i32)
+                .max(0) as usize;
+            let event_in = self
+                .component
+                .getBusCount(kEvent as i32, kInput as i32)
+                .max(0) as usize;
+            let event_out = self
+                .component
+                .getBusCount(kEvent as i32, kOutput as i32)
+                .max(0) as usize;
+
+            self.info.audio_inputs = audio_in as u32;
+            self.info.audio_outputs = audio_out as u32;
+            self.info.has_midi_input = event_in > 0;
+            self.info.has_midi_output = event_out > 0;
+            self.info.has_gui = self.control.editor_capability() == EditorCapability::Supported;
+
+            self.bus_activation.audio_inputs.resize(audio_in, false);
+            self.bus_activation.audio_outputs.resize(audio_out, false);
+            self.bus_activation.event_inputs.resize(event_in, false);
+            self.bus_activation.event_outputs.resize(event_out, false);
+
+            self.prefetchable_support = Self::query_prefetchable_support(&self.component);
+            self.latency = self.processor.getLatencySamples();
+            self.tail = self.processor.getTailSamples();
+        }
+    }
+
+    fn process_buffer_view(
+        &mut self,
+        buffers: &mut CallerAudioBuffers<'_, '_, '_, '_>,
+    ) -> Result<()> {
         if !self.is_active || !self.is_processing {
             return Err(Error::NotProcessing);
         }
@@ -3512,6 +4413,56 @@ impl PluginInternal for PluginImpl {
         self.process_buffer_view(&mut CallerAudioBuffers::Buses(buffers))
     }
 
+    fn process_planar(&mut self, buffers: &mut PlanarAudioBuffers<'_, '_, '_>) -> Result<()> {
+        let layout = self.current_audio_bus_layout()?;
+        validate_planar_buffers_against_layout(&layout, buffers)?;
+        self.process_buffer_view(&mut CallerAudioBuffers::Planar(buffers))
+    }
+
+    fn process_planar_in_place(
+        &mut self,
+        buffers: &mut PlanarInPlaceBuffers<'_, '_, '_>,
+    ) -> Result<()> {
+        let layout = self.current_audio_bus_layout()?;
+        validate_planar_in_place_against_layout(&layout, buffers)?;
+        self.process_buffer_view(&mut CallerAudioBuffers::PlanarInPlace(buffers))
+    }
+
+    fn supports_in_place_processing(&self) -> bool {
+        self.current_supports_in_place()
+    }
+
+    fn event_bus_layout(&self) -> Result<EventBusLayout> {
+        self.current_event_bus_layout()
+    }
+
+    fn bus_topology(&self) -> Result<PluginBusTopology> {
+        self.current_bus_topology()
+    }
+
+    fn capabilities(&self) -> Result<PluginCapabilities> {
+        self.current_capabilities()
+    }
+
+    fn live_info(&self) -> Option<PluginInfo> {
+        let mut info = self.info.clone();
+        info.has_gui = self.control.editor_capability() == EditorCapability::Supported;
+        Some(info)
+    }
+
+    fn refresh_live_metadata(&mut self) -> Result<()> {
+        self.sync_cached_live_metadata();
+        Ok(())
+    }
+
+    fn editor_capability(&self) -> EditorCapability {
+        self.control.editor_capability()
+    }
+
+    fn editor_probe_policy(&self) -> EditorProbePolicy {
+        self.editor_probe_policy
+    }
+
     fn reconfigure(&mut self, sample_rate: f64, block_size: usize) -> Result<()> {
         if self.is_processing {
             return Err(Error::Other(
@@ -3549,6 +4500,7 @@ impl PluginInternal for PluginImpl {
             }
             self.is_active = true;
         }
+        self.sync_cached_live_metadata();
         Ok(())
     }
 
@@ -3688,6 +4640,7 @@ impl PluginInternal for PluginImpl {
                 self.is_active = true;
             }
         }
+        self.sync_cached_live_metadata();
         Ok(())
     }
 
@@ -3774,6 +4727,7 @@ impl PluginInternal for PluginImpl {
 
             update_result?;
         }
+        self.sync_cached_live_metadata();
         Ok(())
     }
 
@@ -4059,40 +5013,13 @@ impl PluginInternal for PluginImpl {
     }
 
     fn has_editor(&self) -> bool {
-        // First check our cached value
-        if self.info.has_gui {
-            return true;
-        }
-
-        // An open editor is proof enough, and probing for a second view while one is attached
-        // upsets plugins that assume a single live view.
-        if self.control.editor.is_open() {
-            return true;
-        }
-
-        // Otherwise do a runtime check
-        if let Some(ref controller) = self.controller {
-            unsafe {
-                // Check if controller can create an editor view
-                let view_type = c"editor".as_ptr();
-                let view_ptr = controller.createView(view_type);
-                if !view_ptr.is_null() {
-                    // Release the probe view; never call `removed()` on it — that pairs with
-                    // `attached()`, and an unmatched `removed()` crashes some plugins that
-                    // initialize their close state only on attach.
-                    let _ = ComPtr::<IPlugView>::from_raw(view_ptr);
-                    true
-                } else {
-                    false
-                }
-            }
-        } else {
-            false
-        }
+        self.info.has_gui || self.control.has_editor()
     }
 
     fn open_editor(&mut self, parent: *mut std::ffi::c_void) -> Result<()> {
-        self.control.open_editor(parent)
+        let result = self.control.open_editor(parent);
+        self.info.has_gui = self.control.editor_capability() == EditorCapability::Supported;
+        result
     }
 
     fn close_editor(&mut self) -> Result<()> {
@@ -4107,6 +5034,14 @@ impl PluginInternal for PluginImpl {
     fn get_editor_size(&self) -> Result<(i32, i32)> {
         if let Some(size) = self.control.open_editor_size() {
             return size;
+        }
+
+        if self.editor_probe_policy == EditorProbePolicy::Lazy {
+            return Err(Error::Other(
+                "editor is not open; speculative editor size probing is disabled under \
+                 EditorProbePolicy::Lazy (open the editor and query attached_editor_size)"
+                    .to_string(),
+            ));
         }
 
         if let Some(ref controller) = self.controller {
@@ -4185,6 +5120,10 @@ impl PluginInternal for PluginImpl {
                 .with_view(|view| view.canResize() == kResultTrue)
             {
                 return can;
+            }
+
+            if self.editor_probe_policy == EditorProbePolicy::Lazy {
+                return false;
             }
 
             let Some(controller) = self.controller.as_ref() else {
@@ -4308,6 +5247,9 @@ impl PluginInternal for PluginImpl {
             flags.bits() | self.control.take_lifecycle_restarts(),
         );
         if !act.latency_changed() && !act.io_changed() {
+            if flags.io_titles_changed() || flags.prefetchable_support_changed() {
+                self.sync_cached_live_metadata();
+            }
             return Ok(flags);
         }
 
@@ -4373,6 +5315,7 @@ impl PluginInternal for PluginImpl {
             resume_result?;
         }
 
+        self.sync_cached_live_metadata();
         Ok(flags)
     }
 
@@ -5456,6 +6399,26 @@ pub(crate) struct ControlShared {
     single_component: bool,
 }
 
+const EDITOR_CAP_UNSUPPORTED: u8 = 0;
+const EDITOR_CAP_UNPROBED: u8 = 1;
+const EDITOR_CAP_SUPPORTED: u8 = 2;
+
+const fn encode_editor_capability(capability: EditorCapability) -> u8 {
+    match capability {
+        EditorCapability::Unsupported => EDITOR_CAP_UNSUPPORTED,
+        EditorCapability::Unprobed => EDITOR_CAP_UNPROBED,
+        EditorCapability::Supported => EDITOR_CAP_SUPPORTED,
+    }
+}
+
+const fn decode_editor_capability(raw: u8) -> EditorCapability {
+    match raw {
+        EDITOR_CAP_SUPPORTED => EditorCapability::Supported,
+        EDITOR_CAP_UNPROBED => EditorCapability::Unprobed,
+        _ => EditorCapability::Unsupported,
+    }
+}
+
 /// The plugin's editor view and what it is built with, behind a lock the audio thread never
 /// takes, so the `Plugin` and a [`crate::plugin::ControlLink`] open and close it alike and
 /// neither holds the `Plugin` across the view's calls.
@@ -5466,7 +6429,8 @@ pub(crate) struct EditorShared {
     editor_resize: Arc<Mutex<Option<(i32, i32)>>>,
     #[cfg(target_os = "linux")]
     run_loop: Arc<Mutex<RunLoopRegistry>>,
-    has_gui: bool,
+    probe_policy: EditorProbePolicy,
+    capability: AtomicU8,
 }
 
 struct EditorView {
@@ -5478,6 +6442,17 @@ impl EditorShared {
     /// An editor with no view and a frame of its own, for a test's `ControlShared`.
     #[cfg(test)]
     fn unattached() -> Self {
+        Self::unattached_with_policy(
+            EditorProbePolicy::ProbeOnLoad,
+            EditorCapability::Unsupported,
+        )
+    }
+
+    #[cfg(test)]
+    fn unattached_with_policy(
+        probe_policy: EditorProbePolicy,
+        capability: EditorCapability,
+    ) -> Self {
         let editor_resize = Arc::new(Mutex::new(None));
         #[cfg(target_os = "linux")]
         let run_loop = Arc::new(Mutex::new(RunLoopRegistry::new()));
@@ -5493,8 +6468,18 @@ impl EditorShared {
             editor_resize,
             #[cfg(target_os = "linux")]
             run_loop,
-            has_gui: false,
+            probe_policy,
+            capability: AtomicU8::new(encode_editor_capability(capability)),
         }
+    }
+
+    pub(crate) fn capability(&self) -> EditorCapability {
+        decode_editor_capability(self.capability.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_capability(&self, capability: EditorCapability) {
+        self.capability
+            .store(encode_editor_capability(capability), Ordering::Release);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, EditorView> {
@@ -5554,47 +6539,48 @@ impl ControlShared {
                 let view_type = c"editor".as_ptr();
                 let view_ptr = controller.createView(view_type);
                 if view_ptr.is_null() {
-                    return Err(Error::Other("Failed to create editor view".to_string()));
+                    self.editor.set_capability(EditorCapability::Unsupported);
+                    return Err(Error::Other(
+                        "cannot open editor: plugin controller returned no editor view \
+                         (createView returned null)"
+                            .to_string(),
+                    ));
                 }
 
                 let view = ComPtr::<IPlugView>::from_raw(view_ptr)
                     .ok_or_else(|| Error::Other("Failed to wrap view".to_string()))?;
 
-                // Ask the view for its size, for `fit`. This is not a gate.
-                //
-                // A usable size is handed to `fit` just before the view is attached; the host
-                // reads the size back with `get_editor_size` once it is. A view that cannot
-                // answer yet is behaving normally. Plugins that build their UI in `attached()`
-                // have no size before that point: the newer Native Instruments framework
-                // (Kontakt 7, Massive X, Raum, Guitar Rig 6) fails the call outright, and
-                // Battery 4 succeeds with an empty rect. Both then report their real size
-                // through `IPlugFrame::resizeView` right after attaching.
-                //
-                // Treating either answer as fatal took the editor away from half the plugins
-                // on a stock Windows install, so it no longer does.
-                let mut view_rect = ViewRect {
-                    left: 0,
-                    top: 0,
-                    right: 400,
-                    bottom: 300,
-                };
-
-                let size_result = view.getSize(&mut view_rect);
-                let reported = if size_result != kResultOk {
-                    log::debug!(
-                        "IPlugView::getSize failed before attach ({size_result:#x}); opening \
-                         anyway and waiting for the view to report its size"
-                    );
+                // Ask the view for its size, for `fit`, unless lazy/no-probe mode requires
+                // sizing strictly from the attached view. This is never a gate: views that
+                // build their UI in `attached()` fail or return an empty rect before attach and
+                // report their real size once attached.
+                let reported = if self.editor.probe_policy == EditorProbePolicy::Lazy {
                     None
                 } else {
-                    view_rect_size(&view_rect)
-                        .inspect_err(|error| {
-                            log::debug!(
-                                "IPlugView::getSize returned an unusable rect before attach: \
-                                 {error}"
-                            )
-                        })
-                        .ok()
+                    let mut view_rect = ViewRect {
+                        left: 0,
+                        top: 0,
+                        right: 400,
+                        bottom: 300,
+                    };
+
+                    let size_result = view.getSize(&mut view_rect);
+                    if size_result != kResultOk {
+                        log::debug!(
+                            "IPlugView::getSize failed before attach ({size_result:#x}); opening \
+                             anyway and waiting for the view to report its size"
+                        );
+                        None
+                    } else {
+                        view_rect_size(&view_rect)
+                            .inspect_err(|error| {
+                                log::debug!(
+                                    "IPlugView::getSize returned an unusable rect before attach: \
+                                     {error}"
+                                )
+                            })
+                            .ok()
+                    }
                 };
 
                 // Hand the plugin an IPlugFrame (before attach, per the SDK) so it can
@@ -5666,11 +6652,15 @@ impl ControlShared {
                 #[cfg(not(target_os = "android"))]
                 {
                     editor.view = Some(view);
+                    self.editor.set_capability(EditorCapability::Supported);
                     Ok(())
                 }
             }
         } else {
-            Err(Error::Other("No controller available".to_string()))
+            self.editor.set_capability(EditorCapability::Unsupported);
+            Err(Error::Other(
+                "cannot open editor: plugin exposes no edit controller".to_string(),
+            ))
         }
     }
 
@@ -5778,11 +6768,24 @@ impl ControlShared {
         Ok(supported)
     }
 
-    /// Whether the plugin has an editor: its load-time answer, an open view, or a probe view
-    /// built and released.
+    /// Observed editor availability without creating a speculative view.
+    pub(crate) fn editor_capability(&self) -> EditorCapability {
+        if self.editor.is_open() {
+            EditorCapability::Supported
+        } else {
+            self.editor.capability()
+        }
+    }
+
+    /// Whether the plugin has a confirmed editor: its confirmed load-time/open state, an open
+    /// view, or — under `EditorProbePolicy::ProbeOnLoad` — a probe view built and released.
+    /// Under `EditorProbePolicy::Lazy`, never calls `createView`.
     pub(crate) fn has_editor(&self) -> bool {
-        if self.editor.has_gui || self.editor.is_open() {
+        if self.editor.capability() == EditorCapability::Supported || self.editor.is_open() {
             return true;
+        }
+        if self.editor.probe_policy == EditorProbePolicy::Lazy {
+            return false;
         }
         let controller = self
             .controller
@@ -5793,9 +6796,13 @@ impl ControlShared {
             return false;
         };
         // Released unattached, so never `removed()`, as `PluginImpl::has_editor`'s probe.
-        unsafe {
+        let supported = unsafe {
             ComPtr::<IPlugView>::from_raw(controller.createView(c"editor".as_ptr())).is_some()
+        };
+        if supported {
+            self.editor.set_capability(EditorCapability::Supported);
         }
+        supported
     }
 
     /// Apply the parked values to the controller, oldest first, and return how many, then pump
@@ -8721,6 +9728,9 @@ mod transport_midi_fixture_tests {
             process_context_requirements: normalize_process_context_requirements(requirements),
             prefetchable_support: None,
             sample_size: ProcessingSampleSize::F32,
+            supports_f32: true,
+            supports_f64: false,
+            editor_probe_policy: EditorProbePolicy::ProbeOnLoad,
             bus_activation: BusActivationState {
                 audio_inputs: Vec::new(),
                 audio_outputs: vec![true],
@@ -9980,7 +10990,10 @@ mod linux_run_loop_dispatch_tests {
                     plug_frame,
                     editor_resize,
                     run_loop: run_loop.clone(),
-                    has_gui: true,
+                    probe_policy: EditorProbePolicy::ProbeOnLoad,
+                    capability: AtomicU8::new(encode_editor_capability(
+                        EditorCapability::Supported,
+                    )),
                 },
                 class_uid: info.uid.clone(),
                 single_component: true,
@@ -10005,6 +11018,9 @@ mod linux_run_loop_dispatch_tests {
                 process_context_requirements: None,
                 prefetchable_support: None,
                 sample_size: ProcessingSampleSize::F32,
+                supports_f32: true,
+                supports_f64: false,
+                editor_probe_policy: EditorProbePolicy::ProbeOnLoad,
                 bus_activation: BusActivationState::default(),
                 note_tracker: NoteReleaseTracker::new(),
                 midi_mapping_cache: MidiMappingCache::default(),
@@ -10392,5 +11408,1804 @@ mod linux_run_loop_dispatch_tests {
             );
             host_app.shutdown_run_loop();
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unnecessary_cast)]
+mod audio_topology_fixture_tests {
+    use super::*;
+    use crate::audio::{
+        BusDirection as PublicBusDirection, MediaType as PublicMediaType, PlanarInPlaceBus,
+    };
+    use crate::plugin::{Plugin, WindowHandle};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicUsize;
+    use vst3::Class;
+
+    struct StubModule(PathBuf);
+    impl VstModule for StubModule {
+        fn get_factory(&self) -> Result<*mut IPluginFactory> {
+            Err(Error::Other("stub module".into()))
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    fn write_vst_name(dst: &mut String128, text: &str) {
+        dst.fill(0);
+        for (slot, unit) in dst.iter_mut().zip(text.encode_utf16()) {
+            *slot = unit as TChar;
+        }
+    }
+
+    #[derive(Clone)]
+    struct FixtureBusSpec {
+        name: String,
+        channels: i32,
+        bus_type: BusType,
+        flags: u32,
+        arrangement: u64,
+    }
+
+    #[derive(Default)]
+    struct ProcessObservation {
+        num_samples: i32,
+        num_inputs: i32,
+        num_outputs: i32,
+        inputs_null: bool,
+        outputs_null: bool,
+        in_ptrs: Vec<Vec<usize>>,
+        out_ptrs: Vec<Vec<usize>>,
+        in_silence_flags: Vec<u64>,
+    }
+
+    struct DynamicFixtureState {
+        audio_inputs: Vec<FixtureBusSpec>,
+        audio_outputs: Vec<FixtureBusSpec>,
+        event_inputs: Vec<FixtureBusSpec>,
+        event_outputs: Vec<FixtureBusSpec>,
+        supports_f32: bool,
+        supports_f64: bool,
+        latency: u32,
+        tail: u32,
+        prefetchable: u32,
+        gain: f32,
+        sidechain_offset: f32,
+        mark_output_ch1_silent: bool,
+        observations: Vec<ProcessObservation>,
+        handler: Option<ComPtr<IComponentHandler>>,
+    }
+
+    impl DynamicFixtureState {
+        fn stereo_effect_with_sidechain_and_events() -> Self {
+            Self {
+                audio_inputs: vec![
+                    FixtureBusSpec {
+                        name: "Main In".into(),
+                        channels: 2,
+                        bus_type: BusTypes_::kMain as BusType,
+                        flags: BusInfo_::BusFlags_::kDefaultActive as u32,
+                        arrangement: PublicSpeakerArrangement::STEREO.raw(),
+                    },
+                    FixtureBusSpec {
+                        name: "Sidechain".into(),
+                        channels: 2,
+                        bus_type: BusTypes_::kAux as BusType,
+                        flags: 0,
+                        arrangement: PublicSpeakerArrangement::STEREO.raw(),
+                    },
+                ],
+                audio_outputs: vec![FixtureBusSpec {
+                    name: "Main Out".into(),
+                    channels: 2,
+                    bus_type: BusTypes_::kMain as BusType,
+                    flags: BusInfo_::BusFlags_::kDefaultActive as u32,
+                    arrangement: PublicSpeakerArrangement::STEREO.raw(),
+                }],
+                event_inputs: vec![
+                    FixtureBusSpec {
+                        name: "Main MIDI".into(),
+                        channels: 16,
+                        bus_type: BusTypes_::kMain as BusType,
+                        flags: BusInfo_::BusFlags_::kDefaultActive as u32,
+                        arrangement: 0,
+                    },
+                    FixtureBusSpec {
+                        name: "Aux MPE".into(),
+                        channels: 4,
+                        bus_type: BusTypes_::kAux as BusType,
+                        flags: 0,
+                        arrangement: 0,
+                    },
+                ],
+                event_outputs: vec![FixtureBusSpec {
+                    name: "Arp Out".into(),
+                    channels: 16,
+                    bus_type: BusTypes_::kMain as BusType,
+                    flags: BusInfo_::BusFlags_::kDefaultActive as u32,
+                    arrangement: 0,
+                }],
+                supports_f32: true,
+                supports_f64: true,
+                latency: 128,
+                tail: 256,
+                prefetchable: ePrefetchableSupport_::kIsYetPrefetchable as u32,
+                gain: 2.0,
+                sidechain_offset: 0.0,
+                mark_output_ch1_silent: false,
+                observations: Vec::new(),
+                handler: None,
+            }
+        }
+    }
+
+    struct DynamicAudioFixture {
+        state: Arc<Mutex<DynamicFixtureState>>,
+    }
+
+    impl Class for DynamicAudioFixture {
+        type Interfaces = (
+            IComponent,
+            IAudioProcessor,
+            IPrefetchableSupport,
+            IEditController,
+            IUnitInfo,
+            IMidiMapping,
+        );
+    }
+
+    impl IPluginBaseTrait for DynamicAudioFixture {
+        unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+            kResultOk
+        }
+        unsafe fn terminate(&self) -> tresult {
+            kResultOk
+        }
+    }
+
+    impl IComponentTrait for DynamicAudioFixture {
+        unsafe fn getControllerClassId(&self, _class_id: *mut TUID) -> tresult {
+            kResultFalse
+        }
+        unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
+            kResultOk
+        }
+        unsafe fn getBusCount(&self, media_type: MediaType, dir: BusDirection) -> int32 {
+            let st = self.state.lock().unwrap();
+            match (media_type as u32, dir as u32) {
+                (t, d) if t == kAudio as u32 && d == kInput as u32 => st.audio_inputs.len() as i32,
+                (t, d) if t == kAudio as u32 && d == kOutput as u32 => {
+                    st.audio_outputs.len() as i32
+                }
+                (t, d) if t == kEvent as u32 && d == kInput as u32 => st.event_inputs.len() as i32,
+                (t, d) if t == kEvent as u32 && d == kOutput as u32 => {
+                    st.event_outputs.len() as i32
+                }
+                _ => 0,
+            }
+        }
+        unsafe fn getBusInfo(
+            &self,
+            media_type: MediaType,
+            dir: BusDirection,
+            index: int32,
+            bus: *mut BusInfo,
+        ) -> tresult {
+            if bus.is_null() || index < 0 {
+                return kInvalidArgument;
+            }
+            let st = self.state.lock().unwrap();
+            let list = match (media_type as u32, dir as u32) {
+                (t, d) if t == kAudio as u32 && d == kInput as u32 => &st.audio_inputs,
+                (t, d) if t == kAudio as u32 && d == kOutput as u32 => &st.audio_outputs,
+                (t, d) if t == kEvent as u32 && d == kInput as u32 => &st.event_inputs,
+                (t, d) if t == kEvent as u32 && d == kOutput as u32 => &st.event_outputs,
+                _ => return kInvalidArgument,
+            };
+            let Some(spec) = list.get(index as usize) else {
+                return kInvalidArgument;
+            };
+            let info = &mut *bus;
+            info.mediaType = media_type;
+            info.direction = dir;
+            info.channelCount = spec.channels;
+            info.busType = spec.bus_type;
+            info.flags = spec.flags;
+            write_vst_name(&mut info.name, &spec.name);
+            kResultOk
+        }
+        unsafe fn getRoutingInfo(
+            &self,
+            _in_info: *mut RoutingInfo,
+            _out_info: *mut RoutingInfo,
+        ) -> tresult {
+            kNotImplemented
+        }
+        unsafe fn activateBus(
+            &self,
+            _media_type: MediaType,
+            _dir: BusDirection,
+            _index: int32,
+            _state: TBool,
+        ) -> tresult {
+            kResultOk
+        }
+        unsafe fn setActive(&self, _state: TBool) -> tresult {
+            kResultOk
+        }
+        unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+            kResultOk
+        }
+        unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+            kResultOk
+        }
+    }
+
+    impl IAudioProcessorTrait for DynamicAudioFixture {
+        unsafe fn setBusArrangements(
+            &self,
+            _inputs: *mut SpeakerArrangement,
+            _num_ins: int32,
+            _outputs: *mut SpeakerArrangement,
+            _num_outs: int32,
+        ) -> tresult {
+            kResultOk
+        }
+        unsafe fn getBusArrangement(
+            &self,
+            dir: BusDirection,
+            index: int32,
+            arr: *mut SpeakerArrangement,
+        ) -> tresult {
+            if arr.is_null() || index < 0 {
+                return kInvalidArgument;
+            }
+            let st = self.state.lock().unwrap();
+            let list = if dir == kInput as BusDirection {
+                &st.audio_inputs
+            } else {
+                &st.audio_outputs
+            };
+            if let Some(spec) = list.get(index as usize) {
+                *arr = spec.arrangement;
+                kResultOk
+            } else {
+                kResultFalse
+            }
+        }
+        unsafe fn canProcessSampleSize(&self, symbolic_sample_size: int32) -> tresult {
+            let st = self.state.lock().unwrap();
+            let supported = (symbolic_sample_size == SymbolicSampleSizes_::kSample32 as int32
+                && st.supports_f32)
+                || (symbolic_sample_size == SymbolicSampleSizes_::kSample64 as int32
+                    && st.supports_f64);
+            if supported {
+                kResultTrue
+            } else {
+                kResultFalse
+            }
+        }
+        unsafe fn getLatencySamples(&self) -> uint32 {
+            self.state.lock().unwrap().latency
+        }
+        unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+            kResultOk
+        }
+        unsafe fn setProcessing(&self, _state: TBool) -> tresult {
+            kResultOk
+        }
+        unsafe fn process(&self, data: *mut ProcessData) -> tresult {
+            let data = &mut *data;
+            let mut st = self.state.lock().unwrap();
+            let mut obs = ProcessObservation {
+                num_samples: data.numSamples,
+                num_inputs: data.numInputs,
+                num_outputs: data.numOutputs,
+                inputs_null: data.inputs.is_null(),
+                outputs_null: data.outputs.is_null(),
+                in_ptrs: Vec::new(),
+                out_ptrs: Vec::new(),
+                in_silence_flags: Vec::new(),
+            };
+            let frames = data.numSamples.max(0) as usize;
+            let is_f64 = data.symbolicSampleSize == SymbolicSampleSizes_::kSample64 as i32;
+
+            if frames == 0 {
+                st.observations.push(obs);
+                return kResultOk;
+            }
+
+            let in_buses = if data.numInputs > 0 && !data.inputs.is_null() {
+                std::slice::from_raw_parts(data.inputs, data.numInputs as usize)
+            } else {
+                &[]
+            };
+            let out_buses = if data.numOutputs > 0 && !data.outputs.is_null() {
+                std::slice::from_raw_parts_mut(data.outputs, data.numOutputs as usize)
+            } else {
+                &mut []
+            };
+
+            for bus in in_buses {
+                obs.in_silence_flags.push(bus.silenceFlags);
+                let chs = bus.numChannels.max(0) as usize;
+                let mut bus_ptrs = Vec::with_capacity(chs);
+                if is_f64 && !bus.__field0.channelBuffers64.is_null() {
+                    let raw = std::slice::from_raw_parts(bus.__field0.channelBuffers64, chs);
+                    bus_ptrs.extend(raw.iter().map(|&p| p as usize));
+                } else if !is_f64 && !bus.__field0.channelBuffers32.is_null() {
+                    let raw = std::slice::from_raw_parts(bus.__field0.channelBuffers32, chs);
+                    bus_ptrs.extend(raw.iter().map(|&p| p as usize));
+                }
+                obs.in_ptrs.push(bus_ptrs);
+            }
+            for bus in out_buses.iter() {
+                let chs = bus.numChannels.max(0) as usize;
+                let mut bus_ptrs = Vec::with_capacity(chs);
+                if is_f64 && !bus.__field0.channelBuffers64.is_null() {
+                    let raw = std::slice::from_raw_parts(bus.__field0.channelBuffers64, chs);
+                    bus_ptrs.extend(raw.iter().map(|&p| p as usize));
+                } else if !is_f64 && !bus.__field0.channelBuffers32.is_null() {
+                    let raw = std::slice::from_raw_parts(bus.__field0.channelBuffers32, chs);
+                    bus_ptrs.extend(raw.iter().map(|&p| p as usize));
+                }
+                obs.out_ptrs.push(bus_ptrs);
+            }
+
+            // Simulate HALion-style plugin writing junk into inactive output bus scratch buffers
+            // (bus 1+) while computing main bus 0 output = input * gain + sidechain.
+            let gain = st.gain;
+            let sc_offset = st.sidechain_offset;
+            let mark_silent = st.mark_output_ch1_silent;
+
+            if !out_buses.is_empty() {
+                let out0 = &mut out_buses[0];
+                let out0_chs = out0.numChannels.max(0) as usize;
+                let in0_chs = in_buses
+                    .first()
+                    .map_or(0, |b| b.numChannels.max(0) as usize);
+                let in1_chs = in_buses.get(1).map_or(0, |b| b.numChannels.max(0) as usize);
+
+                if is_f64 {
+                    let out_raw =
+                        std::slice::from_raw_parts(out0.__field0.channelBuffers64, out0_chs);
+                    for (ch, &out_ptr) in out_raw.iter().enumerate() {
+                        let out_slice = std::slice::from_raw_parts_mut(out_ptr, frames);
+                        for (f, out_sample) in out_slice.iter_mut().enumerate() {
+                            let mut val = 0.0f64;
+                            if in0_chs > 0 && !in_buses[0].__field0.channelBuffers64.is_null() {
+                                let in_raw = std::slice::from_raw_parts(
+                                    in_buses[0].__field0.channelBuffers64,
+                                    in0_chs,
+                                );
+                                let src_ch = ch.min(in0_chs - 1);
+                                let in_slice = std::slice::from_raw_parts(in_raw[src_ch], frames);
+                                val = in_slice[f] * f64::from(gain);
+                            }
+                            if in1_chs > 0
+                                && !in_buses[1].__field0.channelBuffers64.is_null()
+                                && (in_buses[1].silenceFlags & 1) == 0
+                            {
+                                let sc_raw = std::slice::from_raw_parts(
+                                    in_buses[1].__field0.channelBuffers64,
+                                    in1_chs,
+                                );
+                                let sc_slice = std::slice::from_raw_parts(sc_raw[0], frames);
+                                val += sc_slice[f] + f64::from(sc_offset);
+                            }
+                            *out_sample = val;
+                        }
+                    }
+                } else {
+                    let out_raw =
+                        std::slice::from_raw_parts(out0.__field0.channelBuffers32, out0_chs);
+                    for (ch, &out_ptr) in out_raw.iter().enumerate() {
+                        let out_slice = std::slice::from_raw_parts_mut(out_ptr, frames);
+                        for (f, out_sample) in out_slice.iter_mut().enumerate() {
+                            let mut val = 0.0f32;
+                            if in0_chs > 0 && !in_buses[0].__field0.channelBuffers32.is_null() {
+                                let in_raw = std::slice::from_raw_parts(
+                                    in_buses[0].__field0.channelBuffers32,
+                                    in0_chs,
+                                );
+                                let src_ch = ch.min(in0_chs - 1);
+                                let in_slice = std::slice::from_raw_parts(in_raw[src_ch], frames);
+                                val = in_slice[f] * gain;
+                            }
+                            if in1_chs > 0
+                                && !in_buses[1].__field0.channelBuffers32.is_null()
+                                && (in_buses[1].silenceFlags & 1) == 0
+                            {
+                                let sc_raw = std::slice::from_raw_parts(
+                                    in_buses[1].__field0.channelBuffers32,
+                                    in1_chs,
+                                );
+                                let sc_slice = std::slice::from_raw_parts(sc_raw[0], frames);
+                                val += sc_slice[f] + sc_offset;
+                            }
+                            *out_sample = val;
+                        }
+                    }
+                    // Write sentinel values into any inactive output bus 1+ scratch to prove
+                    // independent scratch isolation.
+                    for extra in out_buses.iter_mut().skip(1) {
+                        let chs = extra.numChannels.max(0) as usize;
+                        if chs > 0 && !extra.__field0.channelBuffers32.is_null() {
+                            let raw =
+                                std::slice::from_raw_parts(extra.__field0.channelBuffers32, chs);
+                            for &p in raw {
+                                std::slice::from_raw_parts_mut(p, frames).fill(99.0);
+                            }
+                        }
+                    }
+                }
+                if mark_silent && out0_chs > 1 {
+                    out_buses[0].silenceFlags |= 1u64 << 1;
+                }
+            }
+
+            st.observations.push(obs);
+            kResultOk
+        }
+        unsafe fn getTailSamples(&self) -> uint32 {
+            self.state.lock().unwrap().tail
+        }
+    }
+
+    impl IPrefetchableSupportTrait for DynamicAudioFixture {
+        unsafe fn getPrefetchableSupport(&self, prefetchable: *mut PrefetchableSupport) -> tresult {
+            if !prefetchable.is_null() {
+                *prefetchable = self.state.lock().unwrap().prefetchable;
+            }
+            kResultOk
+        }
+    }
+
+    impl IEditControllerTrait for DynamicAudioFixture {
+        unsafe fn setComponentState(&self, _state: *mut IBStream) -> tresult {
+            kResultOk
+        }
+        unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+            kResultOk
+        }
+        unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+            kResultOk
+        }
+        unsafe fn getParameterCount(&self) -> int32 {
+            0
+        }
+        unsafe fn getParameterInfo(&self, _index: int32, _info: *mut ParameterInfo) -> tresult {
+            kInvalidArgument
+        }
+        unsafe fn getParamStringByValue(
+            &self,
+            _id: ParamID,
+            _value: ParamValue,
+            _string: *mut String128,
+        ) -> tresult {
+            kNotImplemented
+        }
+        unsafe fn getParamValueByString(
+            &self,
+            _id: ParamID,
+            _string: *mut TChar,
+            _value: *mut ParamValue,
+        ) -> tresult {
+            kNotImplemented
+        }
+        unsafe fn normalizedParamToPlain(&self, _id: ParamID, value: ParamValue) -> ParamValue {
+            value
+        }
+        unsafe fn plainParamToNormalized(&self, _id: ParamID, value: ParamValue) -> ParamValue {
+            value
+        }
+        unsafe fn getParamNormalized(&self, _id: ParamID) -> ParamValue {
+            0.0
+        }
+        unsafe fn setParamNormalized(&self, _id: ParamID, _value: ParamValue) -> tresult {
+            kResultOk
+        }
+        unsafe fn setComponentHandler(&self, handler: *mut IComponentHandler) -> tresult {
+            let mut st = self.state.lock().unwrap();
+            st.handler = vst3::ComRef::from_raw(handler).map(|r| r.to_com_ptr());
+            kResultOk
+        }
+        unsafe fn createView(&self, _name: FIDString) -> *mut IPlugView {
+            ptr::null_mut()
+        }
+    }
+
+    impl IUnitInfoTrait for DynamicAudioFixture {
+        unsafe fn getUnitCount(&self) -> int32 {
+            0
+        }
+        unsafe fn getUnitInfo(&self, _unit_index: int32, _info: *mut UnitInfo) -> tresult {
+            kInvalidArgument
+        }
+        unsafe fn getProgramListCount(&self) -> int32 {
+            0
+        }
+        unsafe fn getProgramListInfo(
+            &self,
+            _list_index: int32,
+            _info: *mut ProgramListInfo,
+        ) -> tresult {
+            kInvalidArgument
+        }
+        unsafe fn getProgramName(
+            &self,
+            _list_id: ProgramListID,
+            _program_index: int32,
+            _name: *mut String128,
+        ) -> tresult {
+            kInvalidArgument
+        }
+        unsafe fn getProgramInfo(
+            &self,
+            _list_id: ProgramListID,
+            _program_index: int32,
+            _attribute_id: vst3::Steinberg::Vst::CString,
+            _attribute_value: *mut String128,
+        ) -> tresult {
+            kNotImplemented
+        }
+        unsafe fn hasProgramPitchNames(
+            &self,
+            _list_id: ProgramListID,
+            _program_index: int32,
+        ) -> tresult {
+            kResultFalse
+        }
+        unsafe fn getProgramPitchName(
+            &self,
+            _list_id: ProgramListID,
+            _program_index: int32,
+            _midi_pitch: int16,
+            _name: *mut String128,
+        ) -> tresult {
+            kNotImplemented
+        }
+        unsafe fn getSelectedUnit(&self) -> UnitID {
+            0
+        }
+        unsafe fn selectUnit(&self, _unit_id: UnitID) -> tresult {
+            kResultOk
+        }
+        unsafe fn getUnitByBus(
+            &self,
+            _type: MediaType,
+            _dir: BusDirection,
+            _bus_index: int32,
+            _channel: int32,
+            _unit_id: *mut UnitID,
+        ) -> tresult {
+            kNotImplemented
+        }
+        unsafe fn setUnitProgramData(
+            &self,
+            _list_or_unit_id: int32,
+            _program_index: int32,
+            _data: *mut IBStream,
+        ) -> tresult {
+            kNotImplemented
+        }
+    }
+
+    impl IMidiMappingTrait for DynamicAudioFixture {
+        unsafe fn getMidiControllerAssignment(
+            &self,
+            _bus_index: int32,
+            _channel: int16,
+            _midi_controller_number: CtrlNumber,
+            _id: *mut ParamID,
+        ) -> tresult {
+            kResultFalse
+        }
+    }
+
+    /// Separate COM controller + connection point for testing split-component architecture and
+    /// lazy/one-shot/attach-dependent editor views (#46 + #48).
+    struct EditorControllerStats {
+        create_view_calls: AtomicUsize,
+        attach_calls: AtomicUsize,
+        remove_calls: AtomicUsize,
+        pre_attach_get_size_calls: AtomicUsize,
+        post_attach_get_size_calls: AtomicUsize,
+    }
+
+    impl Default for EditorControllerStats {
+        fn default() -> Self {
+            Self {
+                create_view_calls: AtomicUsize::new(0),
+                attach_calls: AtomicUsize::new(0),
+                remove_calls: AtomicUsize::new(0),
+                pre_attach_get_size_calls: AtomicUsize::new(0),
+                post_attach_get_size_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    struct AttachDependentView {
+        stats: Arc<EditorControllerStats>,
+        attached: AtomicBool,
+        size: (i32, i32),
+        resizable: bool,
+    }
+
+    impl Class for AttachDependentView {
+        type Interfaces = (IPlugView,);
+    }
+
+    impl IPlugViewTrait for AttachDependentView {
+        unsafe fn isPlatformTypeSupported(&self, _type: FIDString) -> tresult {
+            kResultOk
+        }
+        unsafe fn attached(&self, _parent: *mut std::ffi::c_void, _type: FIDString) -> tresult {
+            self.attached.store(true, Ordering::Release);
+            self.stats.attach_calls.fetch_add(1, Ordering::AcqRel);
+            kResultOk
+        }
+        unsafe fn removed(&self) -> tresult {
+            self.attached.store(false, Ordering::Release);
+            self.stats.remove_calls.fetch_add(1, Ordering::AcqRel);
+            kResultOk
+        }
+        unsafe fn onWheel(&self, _distance: f32) -> tresult {
+            kResultFalse
+        }
+        unsafe fn onKeyDown(&self, _key: char16, _key_code: int16, _modifiers: int16) -> tresult {
+            kResultFalse
+        }
+        unsafe fn onKeyUp(&self, _key: char16, _key_code: int16, _modifiers: int16) -> tresult {
+            kResultFalse
+        }
+        unsafe fn getSize(&self, size: *mut ViewRect) -> tresult {
+            if !self.attached.load(Ordering::Acquire) {
+                self.stats
+                    .pre_attach_get_size_calls
+                    .fetch_add(1, Ordering::AcqRel);
+                return kResultFalse;
+            }
+            self.stats
+                .post_attach_get_size_calls
+                .fetch_add(1, Ordering::AcqRel);
+            if !size.is_null() {
+                (*size).left = 0;
+                (*size).top = 0;
+                (*size).right = self.size.0;
+                (*size).bottom = self.size.1;
+            }
+            kResultOk
+        }
+        unsafe fn onSize(&self, _new_size: *mut ViewRect) -> tresult {
+            kResultOk
+        }
+        unsafe fn onFocus(&self, _state: TBool) -> tresult {
+            kResultOk
+        }
+        unsafe fn setFrame(&self, _frame: *mut IPlugFrame) -> tresult {
+            kResultOk
+        }
+        unsafe fn canResize(&self) -> tresult {
+            if self.resizable {
+                kResultTrue
+            } else {
+                kResultFalse
+            }
+        }
+        unsafe fn checkSizeConstraint(&self, _rect: *mut ViewRect) -> tresult {
+            kResultOk
+        }
+    }
+
+    struct SplitEditorController {
+        stats: Arc<EditorControllerStats>,
+        max_views: usize,
+        size: (i32, i32),
+        resizable: bool,
+    }
+
+    impl Class for SplitEditorController {
+        type Interfaces = (IEditController, IConnectionPoint);
+    }
+
+    impl IPluginBaseTrait for SplitEditorController {
+        unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+            kResultOk
+        }
+        unsafe fn terminate(&self) -> tresult {
+            kResultOk
+        }
+    }
+
+    impl IEditControllerTrait for SplitEditorController {
+        unsafe fn setComponentState(&self, _state: *mut IBStream) -> tresult {
+            kResultOk
+        }
+        unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+            kResultOk
+        }
+        unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+            kResultOk
+        }
+        unsafe fn getParameterCount(&self) -> int32 {
+            0
+        }
+        unsafe fn getParameterInfo(&self, _index: int32, _info: *mut ParameterInfo) -> tresult {
+            kInvalidArgument
+        }
+        unsafe fn getParamStringByValue(
+            &self,
+            _id: ParamID,
+            _value: ParamValue,
+            _string: *mut String128,
+        ) -> tresult {
+            kNotImplemented
+        }
+        unsafe fn getParamValueByString(
+            &self,
+            _id: ParamID,
+            _string: *mut TChar,
+            _value: *mut ParamValue,
+        ) -> tresult {
+            kNotImplemented
+        }
+        unsafe fn normalizedParamToPlain(&self, _id: ParamID, value: ParamValue) -> ParamValue {
+            value
+        }
+        unsafe fn plainParamToNormalized(&self, _id: ParamID, value: ParamValue) -> ParamValue {
+            value
+        }
+        unsafe fn getParamNormalized(&self, _id: ParamID) -> ParamValue {
+            0.0
+        }
+        unsafe fn setParamNormalized(&self, _id: ParamID, _value: ParamValue) -> tresult {
+            kResultOk
+        }
+        unsafe fn setComponentHandler(&self, _handler: *mut IComponentHandler) -> tresult {
+            kResultOk
+        }
+        unsafe fn createView(&self, _name: FIDString) -> *mut IPlugView {
+            let n = self.stats.create_view_calls.fetch_add(1, Ordering::AcqRel);
+            if n >= self.max_views {
+                return ptr::null_mut();
+            }
+            let view = ComWrapper::new(AttachDependentView {
+                stats: Arc::clone(&self.stats),
+                attached: AtomicBool::new(false),
+                size: self.size,
+                resizable: self.resizable,
+            });
+            view.to_com_ptr::<IPlugView>()
+                .map_or(ptr::null_mut(), ComPtr::into_raw)
+        }
+    }
+
+    impl IConnectionPointTrait for SplitEditorController {
+        unsafe fn connect(&self, _other: *mut IConnectionPoint) -> tresult {
+            kResultOk
+        }
+        unsafe fn disconnect(&self, _other: *mut IConnectionPoint) -> tresult {
+            kResultOk
+        }
+        unsafe fn notify(&self, _message: *mut IMessage) -> tresult {
+            kResultOk
+        }
+    }
+
+    struct SplitProcessorOnly {
+        state: Arc<Mutex<DynamicFixtureState>>,
+    }
+
+    impl Class for SplitProcessorOnly {
+        type Interfaces = (IComponent, IAudioProcessor, IConnectionPoint);
+    }
+
+    impl IPluginBaseTrait for SplitProcessorOnly {
+        unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+            kResultOk
+        }
+        unsafe fn terminate(&self) -> tresult {
+            kResultOk
+        }
+    }
+
+    impl IComponentTrait for SplitProcessorOnly {
+        unsafe fn getControllerClassId(&self, _class_id: *mut TUID) -> tresult {
+            kResultOk
+        }
+        unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
+            kResultOk
+        }
+        unsafe fn getBusCount(&self, media_type: MediaType, dir: BusDirection) -> int32 {
+            let st = self.state.lock().unwrap();
+            match (media_type as u32, dir as u32) {
+                (t, d) if t == kAudio as u32 && d == kInput as u32 => st.audio_inputs.len() as i32,
+                (t, d) if t == kAudio as u32 && d == kOutput as u32 => {
+                    st.audio_outputs.len() as i32
+                }
+                (t, d) if t == kEvent as u32 && d == kInput as u32 => st.event_inputs.len() as i32,
+                (t, d) if t == kEvent as u32 && d == kOutput as u32 => {
+                    st.event_outputs.len() as i32
+                }
+                _ => 0,
+            }
+        }
+        unsafe fn getBusInfo(
+            &self,
+            media_type: MediaType,
+            dir: BusDirection,
+            index: int32,
+            bus: *mut BusInfo,
+        ) -> tresult {
+            DynamicAudioFixture {
+                state: Arc::clone(&self.state),
+            }
+            .getBusInfo(media_type, dir, index, bus)
+        }
+        unsafe fn getRoutingInfo(
+            &self,
+            _in_info: *mut RoutingInfo,
+            _out_info: *mut RoutingInfo,
+        ) -> tresult {
+            kNotImplemented
+        }
+        unsafe fn activateBus(
+            &self,
+            _media_type: MediaType,
+            _dir: BusDirection,
+            _index: int32,
+            _state: TBool,
+        ) -> tresult {
+            kResultOk
+        }
+        unsafe fn setActive(&self, _state: TBool) -> tresult {
+            kResultOk
+        }
+        unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+            kResultOk
+        }
+        unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+            kResultOk
+        }
+    }
+
+    impl IAudioProcessorTrait for SplitProcessorOnly {
+        unsafe fn setBusArrangements(
+            &self,
+            _inputs: *mut SpeakerArrangement,
+            _num_ins: int32,
+            _outputs: *mut SpeakerArrangement,
+            _num_outs: int32,
+        ) -> tresult {
+            kResultOk
+        }
+        unsafe fn getBusArrangement(
+            &self,
+            dir: BusDirection,
+            index: int32,
+            arr: *mut SpeakerArrangement,
+        ) -> tresult {
+            DynamicAudioFixture {
+                state: Arc::clone(&self.state),
+            }
+            .getBusArrangement(dir, index, arr)
+        }
+        unsafe fn canProcessSampleSize(&self, symbolic_sample_size: int32) -> tresult {
+            DynamicAudioFixture {
+                state: Arc::clone(&self.state),
+            }
+            .canProcessSampleSize(symbolic_sample_size)
+        }
+        unsafe fn getLatencySamples(&self) -> uint32 {
+            self.state.lock().unwrap().latency
+        }
+        unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+            kResultOk
+        }
+        unsafe fn setProcessing(&self, _state: TBool) -> tresult {
+            kResultOk
+        }
+        unsafe fn process(&self, data: *mut ProcessData) -> tresult {
+            DynamicAudioFixture {
+                state: Arc::clone(&self.state),
+            }
+            .process(data)
+        }
+        unsafe fn getTailSamples(&self) -> uint32 {
+            self.state.lock().unwrap().tail
+        }
+    }
+
+    impl IConnectionPointTrait for SplitProcessorOnly {
+        unsafe fn connect(&self, _other: *mut IConnectionPoint) -> tresult {
+            kResultOk
+        }
+        unsafe fn disconnect(&self, _other: *mut IConnectionPoint) -> tresult {
+            kResultOk
+        }
+        unsafe fn notify(&self, _message: *mut IMessage) -> tresult {
+            kResultOk
+        }
+    }
+
+    fn assemble_plugin(
+        component: ComPtr<IComponent>,
+        processor: ComPtr<IAudioProcessor>,
+        controller: Option<ComPtr<IEditController>>,
+        single_component: bool,
+        connection: Option<ConnectionPair>,
+        editor_probe_policy: EditorProbePolicy,
+        block_size: usize,
+    ) -> Plugin {
+        let (sample_size, supports_f32, supports_f64) =
+            unsafe { PluginImpl::select_sample_size(&processor).expect("sample size") };
+        let prefetchable_support = unsafe { PluginImpl::query_prefetchable_support(&component) };
+        let host_app = create_host_application();
+        let parameter_changes = Arc::new(Mutex::new(Vec::with_capacity(MAX_EDITOR_FEEDBACK)));
+        let component_handler = ComWrapper::new(ComponentHandler::new(parameter_changes));
+        if let Some(ref ctrl) = controller {
+            if let Some(handler_ptr) = component_handler.as_com_ref::<IComponentHandler>() {
+                unsafe {
+                    ctrl.setComponentHandler(handler_ptr.as_ptr());
+                }
+            }
+        }
+        let editor_capability = match editor_probe_policy {
+            EditorProbePolicy::Lazy => {
+                if controller.is_some() {
+                    EditorCapability::Unprobed
+                } else {
+                    EditorCapability::Unsupported
+                }
+            }
+            EditorProbePolicy::ProbeOnLoad => {
+                let supported = controller.as_ref().is_some_and(|ctrl| unsafe {
+                    ComPtr::<IPlugView>::from_raw(ctrl.createView(c"editor".as_ptr())).is_some()
+                });
+                if supported {
+                    EditorCapability::Supported
+                } else {
+                    EditorCapability::Unsupported
+                }
+            }
+        };
+        let audio_inputs = unsafe { component.getBusCount(kAudio as i32, kInput as i32).max(0) };
+        let audio_outputs = unsafe { component.getBusCount(kAudio as i32, kOutput as i32).max(0) };
+        let has_midi_input = unsafe { component.getBusCount(kEvent as i32, kInput as i32) > 0 };
+        let has_midi_output = unsafe { component.getBusCount(kEvent as i32, kOutput as i32) > 0 };
+        let info = PluginInfo {
+            path: PathBuf::from("/fake/topology.vst3"),
+            name: "TopologyFixture".into(),
+            vendor: "Test".into(),
+            version: "1.0".into(),
+            category: "Fx".into(),
+            uid: "ABCDEF0123456789ABCDEF0123456789".into(),
+            audio_inputs: audio_inputs as u32,
+            audio_outputs: audio_outputs as u32,
+            has_midi_input,
+            has_midi_output,
+            has_gui: editor_capability == EditorCapability::Supported,
+        };
+        let deferred_controller_sync = Arc::new(ArrayQueue::new(MAX_DEFERRED_CONTROLLER_SYNC));
+        let control = Arc::new(ControlShared {
+            controller: Mutex::new(controller.clone()),
+            deferred: Arc::clone(&deferred_controller_sync),
+            data_exchange: host_app.data_exchange(),
+            dirty: component_handler.dirty_flag(),
+            notifications: component_handler.notification_queue(),
+            spare: Mutex::new(Vec::with_capacity(MAX_HOST_NOTIFICATIONS)),
+            units_stale: AtomicBool::new(false),
+            component: Mutex::new(Some(component.clone())),
+            restart: component_handler.restart_word(),
+            lifecycle: AtomicI32::new(0),
+            stale: AtomicU8::new(0),
+            generation: AtomicU64::new(0),
+            control_thread: thread::current().id(),
+            editor: EditorShared::unattached_with_policy(editor_probe_policy, editor_capability),
+            class_uid: info.uid.clone(),
+            single_component,
+        });
+        let bus_activation =
+            unsafe { PluginImpl::activate_default_buses(&component).expect("activate defaults") };
+        let mut internal = PluginImpl {
+            component,
+            processor,
+            controller,
+            single_component,
+            info: info.clone(),
+            compatibility: Vec::new(),
+            transport: crate::transport::TransportState::default(),
+            continuous_samples: 0,
+            latency: 0,
+            tail: 0,
+            is_active: false,
+            is_processing: false,
+            sample_rate: 48_000.0,
+            block_size,
+            applied_setup: None,
+            process_mode: crate::plugin::ProcessMode::Realtime,
+            process_context_requirements: None,
+            prefetchable_support,
+            sample_size,
+            supports_f32,
+            supports_f64,
+            editor_probe_policy,
+            bus_activation,
+            note_tracker: NoteReleaseTracker::new(),
+            midi_mapping_cache: MidiMappingCache::default(),
+            program_change_cache: Vec::new(),
+            live_controllers: ArrayQueue::new(16),
+            cache_generations: CacheGenerations::default(),
+            defer_cache_rebuilds: false,
+            unit_cache: Mutex::new(None),
+            process_data: None,
+            component_handler: Some(component_handler),
+            connection,
+            pending_param_changes: Vec::with_capacity(MAX_PENDING_PARAM_CHANGES),
+            dropped_param_changes: 0,
+            gui_param_changes_for_host: Arc::new(Mutex::new(Vec::new())),
+            heard_edits: Vec::new(),
+            output_param_feedback: Arc::new(ArrayQueue::new(16)),
+            output_param_changes: ComWrapper::new(ParameterChanges::default()),
+            deferred_controller_sync,
+            control,
+            input_events: create_event_list(),
+            output_events: create_event_list(),
+            chunk_events: Vec::with_capacity(MAX_QUEUED_EVENTS),
+            output_events_owned: Arc::new(ArrayQueue::new(16)),
+            #[cfg(target_os = "linux")]
+            run_loop: Arc::new(Mutex::new(RunLoopRegistry::default())),
+            _module: Box::new(StubModule(PathBuf::from("/fake/topology.vst3"))),
+            _host_app: host_app,
+            control_thread: thread::current().id(),
+        };
+        internal.setup_processing().expect("setup_processing");
+        internal.activate().expect("activate");
+        let output_channels = internal.output_channel_count().max(2);
+        Plugin {
+            info: internal.info.clone(),
+            compatibility: Vec::new(),
+            is_processing: false,
+            sample_rate: 48_000.0,
+            block_size,
+            audio_levels: Arc::new(Mutex::new(crate::audio::AudioLevels::new(output_channels))),
+            parameter_change_callback: None,
+            audio_callback: None,
+            internal: Some(Box::new(internal)),
+        }
+    }
+
+    #[test]
+    fn live_event_bus_topology_and_reconfiguration_refresh() {
+        let state = Arc::new(Mutex::new(
+            DynamicFixtureState::stereo_effect_with_sidechain_and_events(),
+        ));
+        let obj = ComWrapper::new(DynamicAudioFixture {
+            state: Arc::clone(&state),
+        });
+        let mut plugin = assemble_plugin(
+            obj.to_com_ptr::<IComponent>().unwrap(),
+            obj.to_com_ptr::<IAudioProcessor>().unwrap(),
+            obj.to_com_ptr::<IEditController>(),
+            true,
+            None,
+            EditorProbePolicy::ProbeOnLoad,
+            64,
+        );
+
+        // Initial live event bus layout: main input active, aux input inactive, main output active.
+        let events = plugin.event_bus_layout().unwrap();
+        assert_eq!(events.inputs.len(), 2);
+        assert_eq!(events.inputs[0].index, 0);
+        assert_eq!(events.inputs[0].name, "Main MIDI");
+        assert_eq!(events.inputs[0].channel_count, 16);
+        assert_eq!(events.inputs[0].bus_type, PublicBusType::Main);
+        assert!(events.inputs[0].active);
+        assert!(events.inputs[0].is_default_active());
+
+        assert_eq!(events.inputs[1].index, 1);
+        assert_eq!(events.inputs[1].name, "Aux MPE");
+        assert_eq!(events.inputs[1].channel_count, 4);
+        assert_eq!(events.inputs[1].bus_type, PublicBusType::Aux);
+        assert!(!events.inputs[1].active);
+
+        assert_eq!(events.outputs.len(), 1);
+        assert_eq!(events.outputs[0].name, "Arp Out");
+        assert!(events.outputs[0].active);
+
+        // Existing audio_bus_layout API is preserved alongside full bus_topology().
+        let audio_layout = plugin.audio_bus_layout().unwrap();
+        let topo = plugin.bus_topology().unwrap();
+        assert_eq!(topo.audio_bus_layout(), audio_layout);
+        assert_eq!(topo.event_bus_layout(), events);
+        assert_eq!(topo.audio_inputs[0].name, "Main In");
+        assert_eq!(topo.audio_inputs[1].name, "Sidechain");
+        assert_eq!(
+            topo.audio_inputs[0].arrangement,
+            PublicSpeakerArrangement::STEREO
+        );
+
+        // Activate Aux event input bus -> live layout updates immediately.
+        plugin
+            .set_bus_active(PublicMediaType::Event, PublicBusDirection::Input, 1, true)
+            .unwrap();
+        assert!(plugin.event_bus_layout().unwrap().inputs[1].active);
+
+        // Mutate fixture topology & metadata, then trigger kIoChanged | kIoTitlesChanged |
+        // kLatencyChanged | kPrefetchableSupportChanged through restartComponent.
+        {
+            let mut st = state.lock().unwrap();
+            st.event_inputs[0].name = "Renamed MIDI".into();
+            st.event_outputs.push(FixtureBusSpec {
+                name: "Sync Out".into(),
+                channels: 1,
+                bus_type: BusTypes_::kAux as BusType,
+                flags: BusInfo_::BusFlags_::kDefaultActive as u32,
+                arrangement: 0,
+            });
+            st.audio_outputs.push(FixtureBusSpec {
+                name: "Aux Out".into(),
+                channels: 2,
+                bus_type: BusTypes_::kAux as BusType,
+                flags: 0,
+                arrangement: PublicSpeakerArrangement::STEREO.raw(),
+            });
+            st.latency = 512;
+            st.tail = 1024;
+            st.prefetchable = ePrefetchableSupport_::kIsNeverPrefetchable as u32;
+            let handler = st.handler.clone().expect("component handler installed");
+            drop(st);
+            unsafe {
+                handler.restartComponent(
+                    RestartFlags_::kIoChanged
+                        | RestartFlags_::kIoTitlesChanged
+                        | RestartFlags_::kLatencyChanged
+                        | RestartFlags_::kPrefetchableSupportChanged,
+                );
+            }
+        }
+
+        let flags = plugin.service_host_requests().unwrap();
+        assert!(flags.io_changed());
+        assert!(flags.io_titles_changed());
+        assert!(flags.latency_changed());
+        assert!(flags.prefetchable_support_changed());
+
+        let meta = plugin.refresh_metadata().unwrap();
+        assert_eq!(meta.info.audio_outputs, 2);
+        assert_eq!(plugin.info().audio_outputs, 2);
+        assert_eq!(meta.topology.event_inputs[0].name, "Renamed MIDI");
+        assert_eq!(meta.topology.event_outputs.len(), 2);
+        assert_eq!(meta.topology.event_outputs[1].name, "Sync Out");
+        assert!(meta.topology.event_outputs[1].active);
+        assert_eq!(meta.capabilities.latency_samples, 512);
+        assert_eq!(meta.capabilities.tail_samples, 1024);
+        assert_eq!(
+            meta.capabilities.prefetchable_support,
+            Some(ePrefetchableSupport_::kIsNeverPrefetchable as u32)
+        );
+    }
+
+    #[test]
+    fn capabilities_distinguish_single_split_and_processor_only_architectures() {
+        let state = Arc::new(Mutex::new(
+            DynamicFixtureState::stereo_effect_with_sidechain_and_events(),
+        ));
+
+        // 1. Single-component fixture with IUnitInfo + IMidiMapping.
+        let single_obj = ComWrapper::new(DynamicAudioFixture {
+            state: Arc::clone(&state),
+        });
+        let single = assemble_plugin(
+            single_obj.to_com_ptr::<IComponent>().unwrap(),
+            single_obj.to_com_ptr::<IAudioProcessor>().unwrap(),
+            single_obj.to_com_ptr::<IEditController>(),
+            true,
+            None,
+            EditorProbePolicy::ProbeOnLoad,
+            64,
+        );
+        let caps = single.capabilities().unwrap();
+        assert_eq!(caps.hosting_mode, HostingMode::InProcess);
+        assert_eq!(
+            caps.controller_architecture,
+            ControllerArchitecture::SingleComponent
+        );
+        assert!(!caps.supports_independent_controller);
+        assert!(!caps.has_connection_point);
+        assert!(caps.supports_control_link);
+        assert_eq!(caps.sample_precision, SamplePrecision::F32);
+        assert!(caps.supports_f32);
+        assert!(caps.supports_f64);
+        assert!(caps.supports_units);
+        assert!(caps.supports_midi_mapping);
+        assert!(caps.supports_in_place_processing);
+
+        // 2. Split-component fixture with separate IComponent + IEditController + IConnectionPoint.
+        let proc_obj = ComWrapper::new(SplitProcessorOnly {
+            state: Arc::clone(&state),
+        });
+        let ctrl_stats = Arc::new(EditorControllerStats::default());
+        let ctrl_obj = ComWrapper::new(SplitEditorController {
+            stats: Arc::clone(&ctrl_stats),
+            max_views: 1,
+            size: (640, 480),
+            resizable: true,
+        });
+        let conn = unsafe {
+            ConnectionPair::connect_with_policy(
+                proc_obj.to_com_ptr::<IConnectionPoint>().unwrap(),
+                ctrl_obj.to_com_ptr::<IConnectionPoint>().unwrap(),
+                crate::host::ConnectionPolicy::Proxy,
+            )
+        };
+        let split = assemble_plugin(
+            proc_obj.to_com_ptr::<IComponent>().unwrap(),
+            proc_obj.to_com_ptr::<IAudioProcessor>().unwrap(),
+            ctrl_obj.to_com_ptr::<IEditController>(),
+            false,
+            conn,
+            EditorProbePolicy::Lazy,
+            64,
+        );
+        let split_caps = split.capabilities().unwrap();
+        assert_eq!(
+            split_caps.controller_architecture,
+            ControllerArchitecture::SplitComponent
+        );
+        assert!(split_caps.supports_independent_controller);
+        assert!(split_caps.has_connection_point);
+        assert_eq!(split_caps.editor_probe_policy, EditorProbePolicy::Lazy);
+        assert_eq!(split_caps.editor_capability, EditorCapability::Unprobed);
+
+        // 3. Processor-only fixture (no controller).
+        let proc_only_obj = ComWrapper::new(SplitProcessorOnly {
+            state: Arc::clone(&state),
+        });
+        let proc_only = assemble_plugin(
+            proc_only_obj.to_com_ptr::<IComponent>().unwrap(),
+            proc_only_obj.to_com_ptr::<IAudioProcessor>().unwrap(),
+            None,
+            false,
+            None,
+            EditorProbePolicy::Lazy,
+            64,
+        );
+        let po_caps = proc_only.capabilities().unwrap();
+        assert_eq!(
+            po_caps.controller_architecture,
+            ControllerArchitecture::ProcessorOnly
+        );
+        assert!(!po_caps.supports_independent_controller);
+        assert_eq!(po_caps.editor_capability, EditorCapability::Unsupported);
+    }
+
+    #[test]
+    fn borrowed_planar_out_of_place_sidechain_inactive_buses_chunking_and_zero_frame_flush() {
+        let mut init = DynamicFixtureState::stereo_effect_with_sidechain_and_events();
+        init.audio_outputs.push(FixtureBusSpec {
+            name: "Inactive Aux Out".into(),
+            channels: 2,
+            bus_type: BusTypes_::kAux as BusType,
+            flags: 0,
+            arrangement: PublicSpeakerArrangement::STEREO.raw(),
+        });
+        let state = Arc::new(Mutex::new(init));
+        let obj = ComWrapper::new(DynamicAudioFixture {
+            state: Arc::clone(&state),
+        });
+        let mut plugin = assemble_plugin(
+            obj.to_com_ptr::<IComponent>().unwrap(),
+            obj.to_com_ptr::<IAudioProcessor>().unwrap(),
+            obj.to_com_ptr::<IEditController>(),
+            true,
+            None,
+            EditorProbePolicy::ProbeOnLoad,
+            16, // Small block size to exercise multi-chunk planar processing
+        );
+        plugin.start_processing().unwrap();
+
+        // 1. Out-of-place planar with bus 1 inactive on both sides + partial frame count (8 < 16).
+        let in_l = [0.25f32; 16];
+        let in_r = [-0.5f32; 16];
+        let mut out_l = [7.0f32; 16];
+        let mut out_r = [7.0f32; 16];
+        let mut aux_out_l = [5.0f32; 16];
+        let mut aux_out_r = [5.0f32; 16];
+        let expected_out_l_ptr = out_l.as_mut_ptr() as usize;
+        let expected_out_r_ptr = out_r.as_mut_ptr() as usize;
+        {
+            let in0_chs: [&[f32]; 2] = [&in_l, &in_r];
+            let mut out0_chs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+            let mut out1_chs: [&mut [f32]; 2] = [&mut aux_out_l, &mut aux_out_r];
+            let inputs = [
+                PlanarInputBus::active(&in0_chs),
+                PlanarInputBus::inactive(&[]),
+            ];
+            let mut outputs = [
+                PlanarOutputBus::active(&mut out0_chs),
+                PlanarOutputBus::inactive(&mut out1_chs),
+            ];
+            let mut planar = PlanarAudioBuffers::new(&inputs, &mut outputs, 8);
+            plugin.process_planar(&mut planar).unwrap();
+        }
+        // First 8 samples processed in zero-copy output, tail samples untouched; inactive output silenced
+        // even though the fixture wrote 99.0 into its scratch bus!
+        assert!(out_l[..8].iter().all(|&v| (v - 0.5).abs() < 1e-6));
+        assert!(out_l[8..].iter().all(|&v| (v - 7.0).abs() < 1e-6));
+        assert!(out_r[..8].iter().all(|&v| (v + 1.0).abs() < 1e-6));
+        assert!(aux_out_l[..8].iter().all(|&v| v == 0.0));
+        assert!(aux_out_r[..8].iter().all(|&v| v == 0.0));
+        {
+            let st = state.lock().unwrap();
+            let obs = st.observations.last().unwrap();
+            assert_eq!(obs.num_samples, 8);
+            assert_eq!(obs.out_ptrs[0][0], expected_out_l_ptr);
+            assert_eq!(obs.out_ptrs[0][1], expected_out_r_ptr);
+            assert_ne!(obs.in_ptrs[0][0], in_l.as_ptr() as usize);
+        }
+
+        // 2. Activate sidechain input bus 1 and process 40 frames (chunked as 16 + 16 + 8).
+        plugin.stop_processing().unwrap();
+        plugin
+            .set_bus_active(PublicMediaType::Audio, PublicBusDirection::Input, 1, true)
+            .unwrap();
+        plugin.start_processing().unwrap();
+
+        let big_in_l = [0.25f32; 40];
+        let big_in_r = [0.5f32; 40];
+        let sc_l = [0.1f32; 40];
+        let sc_r = [0.1f32; 40];
+        let mut big_out_l = [0.0f32; 40];
+        let mut big_out_r = [0.0f32; 40];
+        {
+            let in0_chs: [&[f32]; 2] = [&big_in_l, &big_in_r];
+            let in1_chs: [&[f32]; 2] = [&sc_l, &sc_r];
+            let mut out0_chs: [&mut [f32]; 2] = [&mut big_out_l, &mut big_out_r];
+            let mut empty_out: [&mut [f32]; 0] = [];
+            let inputs = [
+                PlanarInputBus::active(&in0_chs),
+                PlanarInputBus::active(&in1_chs),
+            ];
+            let mut outputs = [
+                PlanarOutputBus::active(&mut out0_chs),
+                PlanarOutputBus::inactive(&mut empty_out),
+            ];
+            let mut planar = PlanarAudioBuffers::new(&inputs, &mut outputs, 40);
+            plugin.process_planar(&mut planar).unwrap();
+        }
+        assert!(big_out_l.iter().all(|&v| (v - 0.6).abs() < 1e-6));
+        assert!(big_out_r.iter().all(|&v| (v - 1.1).abs() < 1e-6));
+
+        // 3. Zero-frame flush must hide audio I/O pointers per VST3 contract.
+        {
+            let in0_chs: [&[f32]; 2] = [&big_in_l, &big_in_r];
+            let in1_chs: [&[f32]; 2] = [&sc_l, &sc_r];
+            let mut out0_chs: [&mut [f32]; 2] = [&mut big_out_l, &mut big_out_r];
+            let mut empty_out: [&mut [f32]; 0] = [];
+            let inputs = [
+                PlanarInputBus::active(&in0_chs),
+                PlanarInputBus::active(&in1_chs),
+            ];
+            let mut outputs = [
+                PlanarOutputBus::active(&mut out0_chs),
+                PlanarOutputBus::inactive(&mut empty_out),
+            ];
+            let mut planar = PlanarAudioBuffers::new(&inputs, &mut outputs, 0);
+            plugin.process_planar(&mut planar).unwrap();
+        }
+        {
+            let st = state.lock().unwrap();
+            let obs = st.observations.last().unwrap();
+            assert_eq!(obs.num_samples, 0);
+            assert_eq!(obs.num_inputs, 0);
+            assert_eq!(obs.num_outputs, 0);
+            assert!(obs.inputs_null);
+            assert!(obs.outputs_null);
+        }
+    }
+
+    #[test]
+    fn in_place_planar_zero_copy_sidechain_silence_flags_and_pointer_restoration() {
+        let state = Arc::new(Mutex::new(
+            DynamicFixtureState::stereo_effect_with_sidechain_and_events(),
+        ));
+        let obj = ComWrapper::new(DynamicAudioFixture {
+            state: Arc::clone(&state),
+        });
+        let mut plugin = assemble_plugin(
+            obj.to_com_ptr::<IComponent>().unwrap(),
+            obj.to_com_ptr::<IAudioProcessor>().unwrap(),
+            obj.to_com_ptr::<IEditController>(),
+            true,
+            None,
+            EditorProbePolicy::ProbeOnLoad,
+            32,
+        );
+        assert!(plugin.supports_in_place_processing());
+        plugin.start_processing().unwrap();
+
+        // 1. Matching bus 0 in-place with inactive sidechain bus 1: verify exact pointer aliasing
+        // (input ptr == output ptr == caller slice ptr) and independent scratch for inactive bus 1.
+        let mut ch_l = [0.25f32; 16];
+        let mut ch_r = [0.5f32; 16];
+        let ptr_l = ch_l.as_mut_ptr() as usize;
+        let ptr_r = ch_r.as_mut_ptr() as usize;
+        {
+            let mut bus0_chs: [&mut [f32]; 2] = [&mut ch_l, &mut ch_r];
+            let mut buses = [PlanarInPlaceBus::active(&mut bus0_chs)];
+            let aux = [PlanarInputBus::inactive(&[])];
+            let mut in_place = PlanarInPlaceBuffers::with_aux_inputs(&mut buses, &aux, 16);
+            plugin.process_planar_in_place(&mut in_place).unwrap();
+        }
+        assert!(ch_l.iter().all(|&v| (v - 0.5).abs() < 1e-6));
+        assert!(ch_r.iter().all(|&v| (v - 1.0).abs() < 1e-6));
+        {
+            let st = state.lock().unwrap();
+            let obs = st.observations.last().unwrap();
+            assert_eq!(obs.in_ptrs[0][0], ptr_l);
+            assert_eq!(obs.out_ptrs[0][0], ptr_l);
+            assert_eq!(obs.in_ptrs[0][1], ptr_r);
+            assert_eq!(obs.out_ptrs[0][1], ptr_r);
+            // Inactive bus 1 points to independent scratch (non-null, not equal to caller slices).
+            assert_ne!(obs.in_ptrs[1][0], 0);
+            assert_ne!(obs.in_ptrs[1][0], ptr_l);
+            assert_ne!(obs.in_ptrs[1][0], ptr_r);
+        }
+
+        // 2. Activate sidechain bus 1 + enable silence-flag output clearing on ch 1.
+        plugin.stop_processing().unwrap();
+        plugin
+            .set_bus_active(PublicMediaType::Audio, PublicBusDirection::Input, 1, true)
+            .unwrap();
+        state.lock().unwrap().mark_output_ch1_silent = true;
+        plugin.start_processing().unwrap();
+
+        let mut ip_l = [0.5f32; 16];
+        let mut ip_r = [0.5f32; 16];
+        let sc_l = [0.25f32; 16];
+        let sc_r = [0.25f32; 16];
+        {
+            let mut bus0_chs: [&mut [f32]; 2] = [&mut ip_l, &mut ip_r];
+            let sc_chs: [&[f32]; 2] = [&sc_l, &sc_r];
+            let mut buses = [PlanarInPlaceBus::active(&mut bus0_chs)];
+            let aux = [PlanarInputBus::active(&sc_chs)];
+            let mut in_place = PlanarInPlaceBuffers::with_aux_inputs(&mut buses, &aux, 16);
+            plugin.process_planar_in_place(&mut in_place).unwrap();
+        }
+        // Ch 0 got 0.5 * 2.0 + 0.25 = 1.25; ch 1 had silenceFlags set by plugin so host cleared it.
+        assert!(ip_l.iter().all(|&v| (v - 1.25).abs() < 1e-6));
+        assert!(ip_r.iter().all(|&v| v == 0.0));
+        {
+            let st = state.lock().unwrap();
+            let obs = st.observations.last().unwrap();
+            // Aux read-only sidechain slice must NEVER be passed directly as `*mut f32`.
+            assert_ne!(obs.in_ptrs[1][0], sc_l.as_ptr() as usize);
+        }
+
+        // 3. Subsequent owned `process_audio` call must use restored internal buffers (not caller pointers).
+        state.lock().unwrap().mark_output_ch1_silent = false;
+        let mut owned = AudioBuffers::new(2, 2, 16, 48_000.0);
+        owned.inputs[0].fill(0.1);
+        owned.inputs[1].fill(0.2);
+        plugin.process_audio(&mut owned).unwrap();
+        assert!(owned.outputs[0].iter().all(|&v| (v - 0.2).abs() < 1e-6));
+        assert!(owned.outputs[1].iter().all(|&v| (v - 0.4).abs() < 1e-6));
+        {
+            let st = state.lock().unwrap();
+            let obs = st.observations.last().unwrap();
+            assert_ne!(obs.in_ptrs[0][0], ptr_l);
+            assert_ne!(obs.out_ptrs[0][0], ptr_l);
+        }
+    }
+
+    #[test]
+    fn in_place_planar_rejects_mismatched_shapes_and_short_slices() {
+        // Mono input -> stereo output (asymmetric bus shape).
+        let mut init = DynamicFixtureState::stereo_effect_with_sidechain_and_events();
+        init.audio_inputs = vec![FixtureBusSpec {
+            name: "Mono In".into(),
+            channels: 1,
+            bus_type: BusTypes_::kMain as BusType,
+            flags: BusInfo_::BusFlags_::kDefaultActive as u32,
+            arrangement: PublicSpeakerArrangement::MONO.raw(),
+        }];
+        let state = Arc::new(Mutex::new(init));
+        let obj = ComWrapper::new(DynamicAudioFixture {
+            state: Arc::clone(&state),
+        });
+        let mut plugin = assemble_plugin(
+            obj.to_com_ptr::<IComponent>().unwrap(),
+            obj.to_com_ptr::<IAudioProcessor>().unwrap(),
+            obj.to_com_ptr::<IEditController>(),
+            true,
+            None,
+            EditorProbePolicy::ProbeOnLoad,
+            32,
+        );
+        assert!(!plugin.supports_in_place_processing());
+        plugin.start_processing().unwrap();
+
+        // In-place must fail with InvalidParameter before invoking processor.process.
+        let mut ch_l = [0.5f32; 16];
+        let mut ch_r = [0.5f32; 16];
+        {
+            let mut chs: [&mut [f32]; 2] = [&mut ch_l, &mut ch_r];
+            let mut buses = [PlanarInPlaceBus::active(&mut chs)];
+            let mut in_place = PlanarInPlaceBuffers::new(&mut buses, 16);
+            assert!(matches!(
+                plugin.process_planar_in_place(&mut in_place),
+                Err(Error::InvalidParameter(_))
+            ));
+        }
+        assert!(state.lock().unwrap().observations.is_empty());
+
+        // Short slice on out-of-place planar must also fail before invoking processor.process.
+        let short_in = [0.5f32; 4];
+        {
+            let in_chs: [&[f32]; 1] = [&short_in];
+            let mut out_chs: [&mut [f32]; 2] = [&mut ch_l, &mut ch_r];
+            let inputs = [PlanarInputBus::active(&in_chs)];
+            let mut outputs = [PlanarOutputBus::active(&mut out_chs)];
+            let mut planar = PlanarAudioBuffers::new(&inputs, &mut outputs, 16);
+            assert!(matches!(
+                plugin.process_planar(&mut planar),
+                Err(Error::InvalidParameter(_))
+            ));
+        }
+        assert!(state.lock().unwrap().observations.is_empty());
+
+        // Valid out-of-place planar succeeds on mono-to-stereo!
+        let mono_in = [0.5f32; 16];
+        {
+            let in_chs: [&[f32]; 1] = [&mono_in];
+            let mut out_chs: [&mut [f32]; 2] = [&mut ch_l, &mut ch_r];
+            let inputs = [PlanarInputBus::active(&in_chs)];
+            let mut outputs = [PlanarOutputBus::active(&mut out_chs)];
+            let mut planar = PlanarAudioBuffers::new(&inputs, &mut outputs, 16);
+            plugin.process_planar(&mut planar).unwrap();
+        }
+        assert!(ch_l.iter().all(|&v| (v - 1.0).abs() < 1e-6));
+        assert!(ch_r.iter().all(|&v| (v - 1.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn planar_and_in_place_safely_convert_for_f64_only_processors() {
+        let mut init = DynamicFixtureState::stereo_effect_with_sidechain_and_events();
+        init.audio_inputs.truncate(1); // stereo main only
+        init.supports_f32 = false;
+        init.supports_f64 = true;
+        let state = Arc::new(Mutex::new(init));
+        let obj = ComWrapper::new(DynamicAudioFixture {
+            state: Arc::clone(&state),
+        });
+        let mut plugin = assemble_plugin(
+            obj.to_com_ptr::<IComponent>().unwrap(),
+            obj.to_com_ptr::<IAudioProcessor>().unwrap(),
+            obj.to_com_ptr::<IEditController>(),
+            true,
+            None,
+            EditorProbePolicy::ProbeOnLoad,
+            32,
+        );
+        let caps = plugin.capabilities().unwrap();
+        assert_eq!(caps.sample_precision, SamplePrecision::F64);
+        assert!(!caps.supports_f32);
+        assert!(caps.supports_f64);
+        // Zero-copy f32 in-place is disabled for f64 processors, yet safe conversion works!
+        assert!(!caps.supports_in_place_processing);
+
+        plugin.start_processing().unwrap();
+
+        let mut ch_l = [0.25f32; 16];
+        let mut ch_r = [-0.5f32; 16];
+        let ptr_l = ch_l.as_mut_ptr() as usize;
+        {
+            let mut chs: [&mut [f32]; 2] = [&mut ch_l, &mut ch_r];
+            let mut buses = [PlanarInPlaceBus::active(&mut chs)];
+            let mut in_place = PlanarInPlaceBuffers::new(&mut buses, 16);
+            plugin.process_planar_in_place(&mut in_place).unwrap();
+        }
+        assert!(ch_l.iter().all(|&v| (v - 0.5).abs() < 1e-6));
+        assert!(ch_r.iter().all(|&v| (v + 1.0).abs() < 1e-6));
+        // Processor received internal f64 buffers, NOT raw caller f32 pointers.
+        let st = state.lock().unwrap();
+        let obs = st.observations.last().unwrap();
+        assert_ne!(obs.in_ptrs[0][0], ptr_l);
+        assert_ne!(obs.out_ptrs[0][0], ptr_l);
+    }
+
+    #[test]
+    fn lazy_editor_policy_skips_speculative_create_view_and_sizes_from_attached_view() {
+        let state = Arc::new(Mutex::new(
+            DynamicFixtureState::stereo_effect_with_sidechain_and_events(),
+        ));
+        let proc_obj = ComWrapper::new(SplitProcessorOnly {
+            state: Arc::clone(&state),
+        });
+        let stats = Arc::new(EditorControllerStats::default());
+        // One-shot, attach-dependent view: fails if createView is called more than once, and
+        // returns kResultFalse from getSize before attached().
+        let ctrl_obj = ComWrapper::new(SplitEditorController {
+            stats: Arc::clone(&stats),
+            max_views: 1,
+            size: (640, 480),
+            resizable: true,
+        });
+        let mut plugin = assemble_plugin(
+            proc_obj.to_com_ptr::<IComponent>().unwrap(),
+            proc_obj.to_com_ptr::<IAudioProcessor>().unwrap(),
+            ctrl_obj.to_com_ptr::<IEditController>(),
+            false,
+            None,
+            EditorProbePolicy::Lazy,
+            64,
+        );
+        let link = plugin.control_link().expect("in-process control link");
+
+        // Zero speculative createView calls during load and capability/size/resize queries!
+        assert_eq!(stats.create_view_calls.load(Ordering::Acquire), 0);
+        assert_eq!(plugin.editor_probe_policy(), EditorProbePolicy::Lazy);
+        assert_eq!(plugin.editor_capability(), EditorCapability::Unprobed);
+        assert_eq!(link.editor_capability(), EditorCapability::Unprobed);
+        assert!(!plugin.info().has_gui);
+        assert!(!plugin.has_editor());
+        assert!(!link.has_editor());
+        assert!(!plugin.editor_can_resize());
+        assert_eq!(plugin.attached_editor_can_resize(), None);
+        assert_eq!(plugin.attached_editor_size().unwrap(), None);
+        assert!(plugin.get_editor_size().is_err());
+        assert_eq!(
+            stats.create_view_calls.load(Ordering::Acquire),
+            0,
+            "lazy policy must not invoke createView before open_editor"
+        );
+
+        // Open real editor -> the ONE AND ONLY createView call!
+        let mut dummy_parent = 0u8;
+        let parent = unsafe { WindowHandle::from_raw((&mut dummy_parent as *mut u8).cast()) };
+        plugin.open_editor(parent).unwrap();
+        assert_eq!(stats.create_view_calls.load(Ordering::Acquire), 1);
+        assert_eq!(stats.attach_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            stats.pre_attach_get_size_calls.load(Ordering::Acquire),
+            0,
+            "lazy policy must defer sizing until the view is attached"
+        );
+        assert!(plugin.is_editor_open());
+        assert_eq!(plugin.editor_capability(), EditorCapability::Supported);
+        assert_eq!(link.editor_capability(), EditorCapability::Supported);
+        assert!(plugin.has_editor());
+        assert!(link.has_editor());
+        assert!(plugin.info().has_gui);
+        assert_eq!(plugin.attached_editor_size().unwrap(), Some((640, 480)));
+        assert_eq!(plugin.get_editor_size().unwrap(), (640, 480));
+        assert_eq!(link.editor_size().unwrap().unwrap(), (640, 480));
+        assert_eq!(plugin.attached_editor_can_resize(), Some(true));
+        assert!(plugin.editor_can_resize());
+        assert!(stats.post_attach_get_size_calls.load(Ordering::Acquire) >= 3);
+
+        // Close editor -> removed() called, closed get_editor_size still avoids createView.
+        plugin.close_editor().unwrap();
+        assert_eq!(stats.remove_calls.load(Ordering::Acquire), 1);
+        assert!(!plugin.is_editor_open());
+        assert_eq!(plugin.attached_editor_size().unwrap(), None);
+        assert!(plugin.get_editor_size().is_err());
+        assert_eq!(stats.create_view_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn lazy_editor_repeat_open_close_null_view_and_probe_on_load_comparison() {
+        let state = Arc::new(Mutex::new(
+            DynamicFixtureState::stereo_effect_with_sidechain_and_events(),
+        ));
+
+        // 1. Repeat open/close under Lazy policy.
+        let proc_obj = ComWrapper::new(SplitProcessorOnly {
+            state: Arc::clone(&state),
+        });
+        let repeat_stats = Arc::new(EditorControllerStats::default());
+        let repeat_ctrl = ComWrapper::new(SplitEditorController {
+            stats: Arc::clone(&repeat_stats),
+            max_views: 4,
+            size: (500, 350),
+            resizable: false,
+        });
+        let mut repeat_plugin = assemble_plugin(
+            proc_obj.to_com_ptr::<IComponent>().unwrap(),
+            proc_obj.to_com_ptr::<IAudioProcessor>().unwrap(),
+            repeat_ctrl.to_com_ptr::<IEditController>(),
+            false,
+            None,
+            EditorProbePolicy::Lazy,
+            64,
+        );
+        let mut dummy_parent = 0u8;
+        let parent_ptr = (&mut dummy_parent as *mut u8).cast();
+        for cycle in 1..=2 {
+            repeat_plugin
+                .open_editor(unsafe { WindowHandle::from_raw(parent_ptr) })
+                .unwrap();
+            assert_eq!(
+                repeat_stats.create_view_calls.load(Ordering::Acquire),
+                cycle
+            );
+            assert_eq!(
+                repeat_plugin.attached_editor_size().unwrap(),
+                Some((500, 350))
+            );
+            repeat_plugin.close_editor().unwrap();
+            assert_eq!(repeat_stats.remove_calls.load(Ordering::Acquire), cycle);
+        }
+
+        // 2. Controller that returns null from createView under Lazy policy: must NOT treat
+        // unprobed state as GUI support, and open_editor must report a clear error + transition
+        // capability to Unsupported.
+        let null_proc = ComWrapper::new(SplitProcessorOnly {
+            state: Arc::clone(&state),
+        });
+        let null_stats = Arc::new(EditorControllerStats::default());
+        let null_ctrl = ComWrapper::new(SplitEditorController {
+            stats: Arc::clone(&null_stats),
+            max_views: 0,
+            size: (400, 300),
+            resizable: false,
+        });
+        let mut null_plugin = assemble_plugin(
+            null_proc.to_com_ptr::<IComponent>().unwrap(),
+            null_proc.to_com_ptr::<IAudioProcessor>().unwrap(),
+            null_ctrl.to_com_ptr::<IEditController>(),
+            false,
+            None,
+            EditorProbePolicy::Lazy,
+            64,
+        );
+        assert_eq!(null_plugin.editor_capability(), EditorCapability::Unprobed);
+        assert!(!null_plugin.has_editor());
+        let err = null_plugin
+            .open_editor(unsafe { WindowHandle::from_raw(parent_ptr) })
+            .expect_err("null view must fail open_editor");
+        assert!(
+            err.to_string().contains("createView returned null"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            null_plugin.editor_capability(),
+            EditorCapability::Unsupported
+        );
+        assert!(!null_plugin.has_editor());
+        assert!(!null_plugin.info().has_gui);
+
+        // 3. Default ProbeOnLoad preserves existing eager detection behavior (1 probe at load,
+        // so a one-shot plugin's subsequent open_editor fails while a multi-view plugin succeeds).
+        let eager_proc = ComWrapper::new(SplitProcessorOnly {
+            state: Arc::clone(&state),
+        });
+        let eager_stats = Arc::new(EditorControllerStats::default());
+        let eager_ctrl = ComWrapper::new(SplitEditorController {
+            stats: Arc::clone(&eager_stats),
+            max_views: 2,
+            size: (700, 400),
+            resizable: true,
+        });
+        let eager_plugin = assemble_plugin(
+            eager_proc.to_com_ptr::<IComponent>().unwrap(),
+            eager_proc.to_com_ptr::<IAudioProcessor>().unwrap(),
+            eager_ctrl.to_com_ptr::<IEditController>(),
+            false,
+            None,
+            EditorProbePolicy::ProbeOnLoad,
+            64,
+        );
+        assert_eq!(eager_stats.create_view_calls.load(Ordering::Acquire), 1);
+        assert!(eager_plugin.info().has_gui);
+        assert!(eager_plugin.has_editor());
+        assert_eq!(
+            eager_plugin.editor_capability(),
+            EditorCapability::Supported
+        );
     }
 }

@@ -2,8 +2,9 @@
 
 use crate::{
     audio::AudioConfig,
+    discovery::DiscoveryOptions,
     error::{Error, Result},
-    plugin::{Plugin, PluginInfo, PluginInternal},
+    plugin::{EditorProbePolicy, Plugin, PluginInfo, PluginInternal},
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -86,6 +87,8 @@ pub struct Vst3Host {
     pub(crate) probe_timeout: std::time::Duration,
     /// How dual-component plugins connect their processor and controller over `IConnectionPoint`.
     pub(crate) connection_policy: ConnectionPolicy,
+    /// Policy controlling whether speculative `createView` editor probing runs during load/discovery.
+    pub(crate) editor_probe_policy: EditorProbePolicy,
 }
 
 impl Vst3Host {
@@ -142,9 +145,11 @@ impl Vst3Host {
         let plugin_paths = crate::discovery::scan_directories(&all_paths)?;
 
         // Get plugin info for each found plugin
+        let discovery_options =
+            DiscoveryOptions::default().with_editor_probe_policy(self.editor_probe_policy);
         let mut plugins = Vec::new();
         for path in plugin_paths {
-            match crate::discovery::get_plugin_info(&path) {
+            match crate::discovery::get_plugin_info_with_options(&path, discovery_options) {
                 Ok(info) => plugins.push(info),
                 Err(e) => {
                     log::warn!("Failed to get info for plugin {}: {}", path.display(), e);
@@ -195,9 +200,11 @@ impl Vst3Host {
             total_plugins: total,
         });
 
+        let discovery_options =
+            DiscoveryOptions::default().with_editor_probe_policy(self.editor_probe_policy);
         let mut plugins = Vec::new();
         for (index, path) in plugin_paths.into_iter().enumerate() {
-            match crate::discovery::get_plugin_info(&path) {
+            match crate::discovery::get_plugin_info_with_options(&path, discovery_options) {
                 Ok(info) => {
                     on_progress(DiscoveryProgress::Found {
                         plugin: info.clone(),
@@ -340,12 +347,12 @@ impl Vst3Host {
     /// Load a plugin in-process
     fn load_plugin_internal(&mut self, path: &Path, class_id: Option<&str>) -> Result<Plugin> {
         // Load the plugin implementation directly - it will handle path resolution
-        let mut plugin_impl =
-            crate::internal::plugin_impl::PluginImpl::load_with_connection_policy(
-                path,
-                class_id,
-                self.connection_policy,
-            )?;
+        let mut plugin_impl = crate::internal::plugin_impl::PluginImpl::load_with_options(
+            path,
+            class_id,
+            self.connection_policy,
+            self.editor_probe_policy,
+        )?;
 
         // Apply the builder's audio config (sample rate / block size) so the plugin actually
         // processes at the requested settings, not the internal defaults.
@@ -493,6 +500,16 @@ impl Vst3Host {
     pub fn connection_policy(&self) -> ConnectionPolicy {
         self.connection_policy
     }
+
+    /// Get the editor probe policy used for discovery and in-process plugin loads.
+    pub fn editor_probe_policy(&self) -> EditorProbePolicy {
+        self.editor_probe_policy
+    }
+
+    /// Whether speculative editor probing (`createView`) is enabled at load time.
+    pub fn probe_editor_on_load(&self) -> bool {
+        self.editor_probe_policy == EditorProbePolicy::ProbeOnLoad
+    }
 }
 
 impl Default for Vst3Host {
@@ -511,6 +528,7 @@ impl Default for Vst3Host {
             auto_recover_max_retries: 1,
             probe_timeout: crate::discovery::DEFAULT_PROBE_TIMEOUT,
             connection_policy: ConnectionPolicy::Proxy,
+            editor_probe_policy: EditorProbePolicy::ProbeOnLoad,
         }
     }
 }
@@ -534,6 +552,7 @@ pub struct Vst3HostBuilder {
     auto_recover_max_retries: Option<u32>,
     probe_timeout: Option<std::time::Duration>,
     connection_policy: ConnectionPolicy,
+    editor_probe_policy: EditorProbePolicy,
 }
 
 impl Vst3HostBuilder {
@@ -727,6 +746,33 @@ impl Vst3HostBuilder {
         self
     }
 
+    /// Enable or disable speculative `IEditController::createView` probing during plugin load
+    /// and discovery.
+    ///
+    /// Defaults to `true` ([`EditorProbePolicy::ProbeOnLoad`]) for backwards compatibility. Set
+    /// `false` ([`EditorProbePolicy::Lazy`]) to prevent throwaway editor views from being
+    /// created and released during load or capability/size queries — useful for plugins whose
+    /// views assume a single attached lifecycle or crash when an unattached probe view is
+    /// destroyed. Under lazy mode, `createView` is invoked only when [`Plugin::open_editor`]
+    /// (or [`crate::ControlLink::open_editor`]) attaches a real view, and editor sizing comes
+    /// strictly from the attached view.
+    pub fn probe_editor_on_load(mut self, enabled: bool) -> Self {
+        self.editor_probe_policy = if enabled {
+            EditorProbePolicy::ProbeOnLoad
+        } else {
+            EditorProbePolicy::Lazy
+        };
+        self
+    }
+
+    /// Configure the [`EditorProbePolicy`] for plugin discovery and in-process loads.
+    ///
+    /// Defaults to [`EditorProbePolicy::ProbeOnLoad`]. See [`Self::probe_editor_on_load`].
+    pub fn editor_probe_policy(mut self, policy: EditorProbePolicy) -> Self {
+        self.editor_probe_policy = policy;
+        self
+    }
+
     /// Build the configured host.
     ///
     /// Rejects a sample rate, block size or time signature the plugin setup can't honour, using
@@ -796,6 +842,7 @@ impl Vst3HostBuilder {
                 .probe_timeout
                 .unwrap_or(crate::discovery::DEFAULT_PROBE_TIMEOUT),
             connection_policy: self.connection_policy,
+            editor_probe_policy: self.editor_probe_policy,
         })
     }
 }
@@ -1055,5 +1102,35 @@ mod tests {
             .self_hosted_helper_executable("/bin/true", Vec::<&str>::new())
             .build()
             .is_err());
+    }
+
+    #[test]
+    fn editor_probe_policy_defaults_to_probe_on_load_and_allows_lazy_opt_in() {
+        assert_eq!(
+            Vst3Host::default().editor_probe_policy(),
+            EditorProbePolicy::ProbeOnLoad
+        );
+        assert!(Vst3Host::default().probe_editor_on_load());
+
+        let default_built = Vst3HostBuilder::default().build().unwrap();
+        assert_eq!(
+            default_built.editor_probe_policy(),
+            EditorProbePolicy::ProbeOnLoad
+        );
+        assert!(default_built.probe_editor_on_load());
+
+        let lazy_via_bool = Vst3HostBuilder::default()
+            .probe_editor_on_load(false)
+            .build()
+            .unwrap();
+        assert_eq!(lazy_via_bool.editor_probe_policy(), EditorProbePolicy::Lazy);
+        assert!(!lazy_via_bool.probe_editor_on_load());
+
+        let lazy_via_enum = Vst3HostBuilder::default()
+            .editor_probe_policy(EditorProbePolicy::Lazy)
+            .build()
+            .unwrap();
+        assert_eq!(lazy_via_enum.editor_probe_policy(), EditorProbePolicy::Lazy);
+        assert!(!lazy_via_enum.probe_editor_on_load());
     }
 }
