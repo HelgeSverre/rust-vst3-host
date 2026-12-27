@@ -6,7 +6,7 @@
 use crate::error::{Error, Result};
 use crate::plugin::{ControlLink, Plugin};
 #[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(target_os = "linux")]
 use xcb::Xid;
@@ -126,7 +126,179 @@ struct XcbWindowState {
     window: xcb::x::Window,
     wm_protocols: xcb::x::Atom,
     wm_delete_window: xcb::x::Atom,
+    /// `_XEMBED`: the `ClientMessage` type every XEmbed protocol message is sent as.
+    xembed: xcb::x::Atom,
+    /// `_XEMBED_INFO`: the property an XEmbed client publishes its protocol version and its
+    /// flags (notably `XEMBED_MAPPED`) in.
+    xembed_info: xcb::x::Atom,
+    /// The plugin's embedded client window, or `0` while it has none. The plugin creates it as
+    /// a child of `window`, either inside `attached()` or later.
+    client: AtomicU32,
     close_requested: AtomicBool,
+}
+
+/// XEmbed opcodes and flags this host uses. XEmbed 0.5, which
+/// `kPlatformTypeX11EmbedWindowID` requires the parent window to support.
+#[cfg(target_os = "linux")]
+mod xembed {
+    /// Tells the client its window was embedded rather than reparented by a window manager.
+    pub const EMBEDDED_NOTIFY: u32 = 0;
+    pub const WINDOW_ACTIVATE: u32 = 1;
+    pub const WINDOW_DEACTIVATE: u32 = 2;
+    pub const FOCUS_IN: u32 = 4;
+    pub const FOCUS_OUT: u32 = 5;
+    /// `XEMBED_FOCUS_CURRENT`: focus the client without moving within it.
+    pub const FOCUS_CURRENT: u32 = 0;
+    /// `_XEMBED_INFO` flag: the client wants its window mapped.
+    pub const MAPPED: u32 = 1 << 0;
+    /// The highest protocol version this host implements (XEmbed 0.5 defines version 0);
+    /// the version actually used is the lower of this and the client's.
+    pub const VERSION: u32 = 0;
+}
+
+/// Whether the embedder should map a client given its `_XEMBED_INFO` `(version, flags)`.
+///
+/// A client that publishes no `_XEMBED_INFO` at all is not speaking XEmbed, so map it
+/// unconditionally - a plugin that simply creates a window and expects it shown still works.
+#[cfg(target_os = "linux")]
+fn should_map_for_xembed_info(info: Option<(u32, u32)>) -> bool {
+    !matches!(info, Some((_, flags)) if flags & xembed::MAPPED == 0)
+}
+
+/// The XEmbed protocol version to report in `XEMBED_EMBEDDED_NOTIFY`: the lower of the host's
+/// supported version and the client's published version.
+#[cfg(target_os = "linux")]
+fn negotiated_xembed_version(info: Option<(u32, u32)>, host_version: u32) -> u32 {
+    info.map_or(host_version, |(client_version, _)| {
+        client_version.min(host_version)
+    })
+}
+
+/// The client's `_XEMBED_INFO` as `(version, flags)`, or `None` when it publishes none - which
+/// means the plugin is not speaking XEmbed.
+#[cfg(target_os = "linux")]
+fn read_xembed_info(state: &XcbWindowState, client: xcb::x::Window) -> Option<(u32, u32)> {
+    let reply = state
+        .connection
+        .wait_for_reply(state.connection.send_request(&xcb::x::GetProperty {
+            delete: false,
+            window: client,
+            property: state.xembed_info,
+            r#type: xcb::x::ATOM_ANY,
+            long_offset: 0,
+            long_length: 2,
+        }))
+        .ok()?;
+    if reply.r#type() == xcb::x::ATOM_NONE || reply.format() != 32 {
+        return None;
+    }
+    let values = reply.value::<u32>();
+    (values.len() >= 2).then(|| (values[0], values[1]))
+}
+
+/// Queue one checked XEmbed message to `client`. Per the spec it goes to the client with no event
+/// mask and no propagation. Checked cookies let the caller absorb `BadWindow` if a transient
+/// plugin child disappears mid-handshake, keeping `poll_for_event()` free of protocol errors.
+#[cfg(target_os = "linux")]
+fn send_xembed_checked(
+    state: &XcbWindowState,
+    client: xcb::x::Window,
+    opcode: u32,
+    detail: u32,
+    data1: u32,
+    data2: u32,
+) -> xcb::VoidCookieChecked {
+    state.connection.send_request_checked(&xcb::x::SendEvent {
+        propagate: false,
+        destination: xcb::x::SendEventDest::Window(client),
+        event_mask: xcb::x::EventMask::NO_EVENT,
+        event: &xcb::x::ClientMessageEvent::new(
+            client,
+            state.xembed,
+            xcb::x::ClientMessageData::Data32([xcb::x::CURRENT_TIME, opcode, detail, data1, data2]),
+        ),
+    })
+}
+
+/// Queue a checked map or unmap for `client` matching `info`'s `XEMBED_MAPPED` flag.
+#[cfg(target_os = "linux")]
+fn queue_xembed_mapped_checked(
+    state: &XcbWindowState,
+    client: xcb::x::Window,
+    info: Option<(u32, u32)>,
+) -> xcb::VoidCookieChecked {
+    if should_map_for_xembed_info(info) {
+        state
+            .connection
+            .send_request_checked(&xcb::x::MapWindow { window: client })
+    } else {
+        state
+            .connection
+            .send_request_checked(&xcb::x::UnmapWindow { window: client })
+    }
+}
+
+/// Map or unmap the client to match its `XEMBED_MAPPED` flag.
+///
+/// XEmbed makes this the embedder's job, not the client's: "The embedder must track the flags
+/// field by selecting for PropertyNotify events on the client and map and unmap the client
+/// appropriately." A client that publishes no `_XEMBED_INFO` at all is not speaking XEmbed, so
+/// map it unconditionally - a plugin that simply creates a window and expects it shown still
+/// works.
+#[cfg(target_os = "linux")]
+fn apply_xembed_mapped(state: &XcbWindowState, client: xcb::x::Window) {
+    let info = read_xembed_info(state, client);
+    let cookie = queue_xembed_mapped_checked(state, client, info);
+    let _ = state.connection.flush();
+    let _ = state.connection.check_request(cookie);
+}
+
+/// Run the XEmbed embedder handshake for a client window the plugin created under `window`, and
+/// remember it. Idempotent: adopting the same client twice re-sends the handshake, which is
+/// what the protocol expects of a re-embed.
+#[cfg(target_os = "linux")]
+fn adopt_xembed_client(state: &XcbWindowState, client: xcb::x::Window) {
+    use xcb::Xid;
+
+    // The spec requires the embedder to follow the client's `_XEMBED_INFO` flags, so watch the
+    // property before reading it. Selecting a mask on another client's window sets only *our*
+    // mask for it, so the plugin's own event selection is untouched. Checking this request first
+    // lets us bail cleanly if a transient child window was already destroyed before we saw its
+    // `CreateNotify`, avoiding stray `BadWindow` errors in `poll_for_event()`.
+    if state
+        .connection
+        .send_and_check_request(&xcb::x::ChangeWindowAttributes {
+            window: client,
+            value_list: &[xcb::x::Cw::EventMask(
+                xcb::x::EventMask::PROPERTY_CHANGE | xcb::x::EventMask::STRUCTURE_NOTIFY,
+            )],
+        })
+        .is_err()
+    {
+        return;
+    }
+    state.client.store(client.resource_id(), Ordering::Release);
+
+    let info = read_xembed_info(state, client);
+    let version = negotiated_xembed_version(info, xembed::VERSION);
+    let cookies = [
+        send_xembed_checked(
+            state,
+            client,
+            xembed::EMBEDDED_NOTIFY,
+            0,
+            state.window.resource_id(),
+            version,
+        ),
+        queue_xembed_mapped_checked(state, client, info),
+        // Without these the editor draws but never takes keyboard input.
+        send_xembed_checked(state, client, xembed::WINDOW_ACTIVATE, 0, 0, 0),
+        send_xembed_checked(state, client, xembed::FOCUS_IN, xembed::FOCUS_CURRENT, 0, 0),
+    ];
+    let _ = state.connection.flush();
+    for cookie in cookies {
+        let _ = state.connection.check_request(cookie);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -423,6 +595,14 @@ impl PluginWindow {
                 only_if_exists: false,
                 name: b"WM_DELETE_WINDOW",
             });
+            let xembed_request = connection.send_request(&xcb::x::InternAtom {
+                only_if_exists: false,
+                name: b"_XEMBED",
+            });
+            let xembed_info_request = connection.send_request(&xcb::x::InternAtom {
+                only_if_exists: false,
+                name: b"_XEMBED_INFO",
+            });
             let wm_protocols = connection
                 .wait_for_reply(wm_protocols_request)
                 .map_err(|e| Error::Other(format!("Failed to intern WM_PROTOCOLS: {e}")))?
@@ -430,6 +610,14 @@ impl PluginWindow {
             let wm_delete_window = connection
                 .wait_for_reply(wm_delete_window_request)
                 .map_err(|e| Error::Other(format!("Failed to intern WM_DELETE_WINDOW: {e}")))?
+                .atom();
+            let xembed = connection
+                .wait_for_reply(xembed_request)
+                .map_err(|e| Error::Other(format!("Failed to intern _XEMBED: {e}")))?
+                .atom();
+            let xembed_info = connection
+                .wait_for_reply(xembed_info_request)
+                .map_err(|e| Error::Other(format!("Failed to intern _XEMBED_INFO: {e}")))?
                 .atom();
             let setup = connection.get_setup();
             let screen = setup
@@ -452,8 +640,15 @@ impl PluginWindow {
                     visual: screen.root_visual(),
                     value_list: &[
                         xcb::x::Cw::BackPixel(screen.white_pixel()),
+                        // SUBSTRUCTURE_NOTIFY delivers `CreateNotify`/`ReparentNotify` for the
+                        // window the plugin places inside this one, whether during `attached()`
+                        // or asynchronously later, which is how the embedder finds its client.
+                        // FOCUS_CHANGE lets us forward XEmbed activation/focus to the client.
                         xcb::x::Cw::EventMask(
-                            xcb::x::EventMask::EXPOSURE | xcb::x::EventMask::KEY_PRESS,
+                            xcb::x::EventMask::EXPOSURE
+                                | xcb::x::EventMask::KEY_PRESS
+                                | xcb::x::EventMask::FOCUS_CHANGE
+                                | xcb::x::EventMask::SUBSTRUCTURE_NOTIFY,
                         ),
                     ],
                 })
@@ -495,6 +690,9 @@ impl PluginWindow {
                 window,
                 wm_protocols,
                 wm_delete_window,
+                xembed,
+                xembed_info,
+                client: AtomicU32::new(0),
                 close_requested: AtomicBool::new(false),
             });
             if let Ok((width, height)) = size {
@@ -503,6 +701,12 @@ impl PluginWindow {
             if let Some(state) = self.native_window.as_ref() {
                 state.connection.send_request(&xcb::x::MapWindow { window });
                 let _ = state.connection.flush();
+                // A plugin that created its window inside `attached()` already has a queued
+                // `CreateNotify`, which the next service call would pick up. Adopt it here
+                // instead, so the editor is embedded in the frame the window first appears in
+                // rather than one frame later. A plugin that creates its window later is
+                // adopted from that event; see `service_native_window_events`.
+                self.adopt_existing_xembed_client();
             }
         }
 
@@ -528,9 +732,11 @@ impl PluginWindow {
     ///   immediately in the window procedure and queues the new content scale for here; making
     ///   the COM call outside the window procedure prevents reentrant deadlocks on the plugin
     ///   mutex.
-    /// - **Linux/X11 title-bar closes.** `WM_DELETE_WINDOW` arrives in the XCB event queue. This
-    ///   records the request so [`Self::closed_by_user`] can report it without letting the
-    ///   window manager destroy the plugin's parent window first.
+    /// - **Linux/X11 title-bar closes and XEmbed.** `WM_DELETE_WINDOW` arrives in the XCB event
+    ///   queue; this records the request so [`Self::closed_by_user`] can report it without letting
+    ///   the window manager destroy the plugin's parent window first. It also handles XEmbed
+    ///   adoption for plugin child windows created or reparented asynchronously after `attached()`,
+    ///   maps/unmaps them to match `_XEMBED_INFO` (`XEMBED_MAPPED`), and forwards focus changes.
     ///
     /// Deliberately non-blocking for plugin work: if the plugin mutex is held elsewhere (the
     /// audio callback holds it per block), pending plugin work is picked up on the next call.
@@ -620,6 +826,27 @@ impl PluginWindow {
         }
     }
 
+    /// Adopt a client window the plugin created inside `attached()`, if there is one. One
+    /// `QueryTree` round trip, once per open - not a poll.
+    #[cfg(target_os = "linux")]
+    fn adopt_existing_xembed_client(&self) {
+        let Some(state) = self.native_window.as_ref() else {
+            return;
+        };
+        let Ok(tree) = state
+            .connection
+            .wait_for_reply(state.connection.send_request(&xcb::x::QueryTree {
+                window: state.window,
+            }))
+        else {
+            return;
+        };
+        // One XEmbed parent holds one client; VST3 gives the plugin exactly one view here.
+        if let Some(&client) = tree.children().first() {
+            adopt_xembed_client(state, client);
+        }
+    }
+
     /// Read native events that the operating system delivers directly to the editor window.
     /// This stays separate from plugin servicing: it does not enter plugin code or take the
     /// plugin mutex, so a close request can be observed while audio is processing a block.
@@ -640,9 +867,85 @@ impl PluginWindow {
                 state.wm_delete_window,
             ) {
                 state.close_requested.store(true, Ordering::Release);
+                continue;
             }
+            self.handle_xembed_event(state, &event);
         }
         Ok(())
+    }
+
+    /// Keep the XEmbed side of the editor window in step: adopt the client the plugin creates or
+    /// reparents into us, follow its `XEMBED_MAPPED` flag, forward focus transitions, and forget
+    /// it when it goes away.
+    #[cfg(target_os = "linux")]
+    fn handle_xembed_event(&self, state: &XcbWindowState, event: &xcb::Event) {
+        use xcb::{Xid, XidNew};
+
+        let client = state.client.load(Ordering::Acquire);
+        match event {
+            // The plugin created its window inside ours, possibly long after `attached()`
+            // returned. Skip if `adopt_existing_xembed_client()` already adopted this exact window
+            // during `open()`.
+            xcb::Event::X(xcb::x::Event::CreateNotify(event)) if event.parent() == state.window => {
+                if event.window().resource_id() != client {
+                    adopt_xembed_client(state, event.window());
+                }
+            }
+            // Toolkits that create their window under root and reparent it into ours emit
+            // `ReparentNotify` instead of `CreateNotify`.
+            xcb::Event::X(xcb::x::Event::ReparentNotify(event))
+                if event.parent() == state.window =>
+            {
+                adopt_xembed_client(state, event.window());
+            }
+            xcb::Event::X(xcb::x::Event::ReparentNotify(event))
+                if client != 0 && event.window().resource_id() == client =>
+            {
+                state.client.store(0, Ordering::Release);
+            }
+            // XEmbed requires the embedder to track the flags field and map or unmap the
+            // client accordingly.
+            xcb::Event::X(xcb::x::Event::PropertyNotify(event))
+                if client != 0
+                    && event.atom() == state.xembed_info
+                    && event.window().resource_id() == client =>
+            {
+                apply_xembed_mapped(state, event.window());
+            }
+            xcb::Event::X(xcb::x::Event::DestroyNotify(event))
+                if client != 0 && event.window().resource_id() == client =>
+            {
+                state.client.store(0, Ordering::Release);
+            }
+            xcb::Event::X(xcb::x::Event::FocusIn(event))
+                if client != 0 && event.event() == state.window =>
+            {
+                let target = xcb::x::Window::new(client);
+                let c1 = send_xembed_checked(state, target, xembed::WINDOW_ACTIVATE, 0, 0, 0);
+                let c2 = send_xembed_checked(
+                    state,
+                    target,
+                    xembed::FOCUS_IN,
+                    xembed::FOCUS_CURRENT,
+                    0,
+                    0,
+                );
+                let _ = state.connection.flush();
+                let _ = state.connection.check_request(c1);
+                let _ = state.connection.check_request(c2);
+            }
+            xcb::Event::X(xcb::x::Event::FocusOut(event))
+                if client != 0 && event.event() == state.window =>
+            {
+                let target = xcb::x::Window::new(client);
+                let c1 = send_xembed_checked(state, target, xembed::FOCUS_OUT, 0, 0, 0);
+                let c2 = send_xembed_checked(state, target, xembed::WINDOW_DEACTIVATE, 0, 0, 0);
+                let _ = state.connection.flush();
+                let _ = state.connection.check_request(c1);
+                let _ = state.connection.check_request(c2);
+            }
+            _ => {}
+        }
     }
 
     /// Other platform event sources are either delivered by their window procedure or have no
@@ -968,6 +1271,37 @@ mod tests {
             wm_protocols,
             wm_delete_window
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xembed_mapping_and_version_follow_spec() {
+        // Non-XEmbed clients publish no `_XEMBED_INFO` and must still be mapped.
+        assert!(super::should_map_for_xembed_info(None));
+        assert_eq!(
+            super::negotiated_xembed_version(None, super::xembed::VERSION),
+            super::xembed::VERSION
+        );
+
+        // XEmbed clients control visibility via `XEMBED_MAPPED` (bit 0).
+        assert!(!super::should_map_for_xembed_info(Some((0, 0))));
+        assert!(super::should_map_for_xembed_info(Some((
+            0,
+            super::xembed::MAPPED
+        ))));
+        assert!(!super::should_map_for_xembed_info(Some((0, 1 << 1))));
+
+        // Negotiated version is the lower of client's and host's.
+        assert_eq!(
+            super::negotiated_xembed_version(Some((0, 1)), super::xembed::VERSION),
+            0
+        );
+        assert_eq!(
+            super::negotiated_xembed_version(Some((5, 1)), super::xembed::VERSION),
+            super::xembed::VERSION
+        );
+        assert_eq!(super::negotiated_xembed_version(Some((0, 1)), 2), 0);
+        assert_eq!(super::negotiated_xembed_version(Some((3, 1)), 2), 2);
     }
 
     #[cfg(target_os = "windows")]

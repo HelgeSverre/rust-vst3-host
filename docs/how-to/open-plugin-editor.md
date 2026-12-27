@@ -30,6 +30,10 @@ window.close();        // also happens on drop
 
 - **Call `open` on the main thread.** On macOS the window is an `NSWindow`, which AppKit
   requires you to create on the main thread; `open` returns an error otherwise.
+- **Call `service_platform_events` once per frame while open.** This applies plugin-initiated
+  resizes, Windows DPI changes, and on Linux/X11 pumps `WM_DELETE_WINDOW` close requests plus
+  XEmbed embedder events (adopting asynchronously created/reparented plugin child windows and
+  tracking `XEMBED_MAPPED`).
 - `open` returns an error if the plugin has no editor (`"Plugin does not have a GUI
   editor"`).
 - Dropping the `PluginWindow` closes the editor and destroys the OS window.

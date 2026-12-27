@@ -172,6 +172,9 @@ fn run() -> Result<(), String> {
     check_instrumentation(&plugin.lock().unwrap_or_else(|p| p.into_inner()))?;
 
     #[cfg(target_os = "linux")]
+    verify_x11_xembed_lifecycle(&window, &window_title)?;
+
+    #[cfg(target_os = "linux")]
     verify_x11_title_bar_close(&mut window, &plugin, &window_title)?;
 
     let held = hold_lock_elsewhere(through_link, &plugin);
@@ -250,6 +253,198 @@ impl Drop for LockHeldElsewhere {
             let _ = holder.join();
         }
     }
+}
+
+/// Exercise the host's Linux/X11 XEmbed embedder path against the live X server:
+/// 1. An asynchronously created non-XEmbed child is mapped and receives the XEmbed handshake.
+/// 2. An asynchronously created XEmbed child starts unmapped when `XEMBED_MAPPED` is 0, maps
+///    when `_XEMBED_INFO` sets `XEMBED_MAPPED`, and unmaps when it clears it again.
+/// 3. A window created under root and reparented into the host window is adopted and mapped.
+/// 4. A transient child destroyed before the host services events does not break event polling.
+#[cfg(target_os = "linux")]
+fn verify_x11_xembed_lifecycle(plugin_window: &PluginWindow, title: &str) -> Result<(), String> {
+    use xcb::Xid;
+
+    const XEMBED_EMBEDDED_NOTIFY: u32 = 0;
+    const XEMBED_WINDOW_ACTIVATE: u32 = 1;
+    const XEMBED_FOCUS_IN: u32 = 4;
+    const XEMBED_MAPPED: u32 = 1 << 0;
+
+    let (conn, screen_number) = xcb::Connection::connect(None)
+        .map_err(|error| format!("connect X11 XEmbed-test client: {error}"))?;
+    let xembed_atom = intern_x11_atom(&conn, b"_XEMBED")?;
+    let xembed_info_atom = intern_x11_atom(&conn, b"_XEMBED_INFO")?;
+    let screen = conn
+        .get_setup()
+        .roots()
+        .nth(screen_number as usize)
+        .ok_or_else(|| "find X11 screen for XEmbed test".to_string())?;
+    let root = screen.root();
+    let visual = screen.root_visual();
+    let host_window = find_x11_window_by_title(&conn, root, title)?;
+
+    let create_child = |parent: xcb::x::Window| -> Result<xcb::x::Window, String> {
+        let wid = conn.generate_id();
+        conn.send_and_check_request(&xcb::x::CreateWindow {
+            depth: xcb::x::COPY_FROM_PARENT as u8,
+            wid,
+            parent,
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 200,
+            border_width: 0,
+            class: xcb::x::WindowClass::InputOutput,
+            visual,
+            value_list: &[],
+        })
+        .map_err(|error| format!("create fake plugin child window: {error}"))?;
+        Ok(wid)
+    };
+    let set_xembed_info =
+        |window: xcb::x::Window, version: u32, flags: u32| -> Result<(), String> {
+            conn.send_and_check_request(&xcb::x::ChangeProperty {
+                mode: xcb::x::PropMode::Replace,
+                window,
+                property: xembed_info_atom,
+                r#type: xembed_info_atom,
+                data: &[version, flags],
+            })
+            .map_err(|error| format!("set _XEMBED_INFO: {error}"))
+        };
+    let map_state = |window: xcb::x::Window| -> Result<xcb::x::MapState, String> {
+        conn.wait_for_reply(conn.send_request(&xcb::x::GetWindowAttributes { window }))
+            .map(|attrs| attrs.map_state())
+            .map_err(|error| format!("query child map state: {error}"))
+    };
+    let drain_xembed_opcodes = |target: xcb::x::Window| -> Result<Vec<(u32, u32, u32)>, String> {
+        let mut opcodes = Vec::new();
+        while let Some(event) = conn
+            .poll_for_event()
+            .map_err(|error| format!("poll fake plugin events: {error}"))?
+        {
+            if let xcb::Event::X(xcb::x::Event::ClientMessage(msg)) = event {
+                if msg.window() == target && msg.r#type() == xembed_atom {
+                    if let xcb::x::ClientMessageData::Data32([_, opcode, _, data1, data2]) =
+                        msg.data()
+                    {
+                        opcodes.push((opcode, data1, data2));
+                    }
+                }
+            }
+        }
+        Ok(opcodes)
+    };
+    let sync_and_service = || -> Result<(), String> {
+        conn.flush()
+            .map_err(|error| format!("flush fake plugin connection: {error}"))?;
+        // Round-trip on the fake plugin's connection so the X server has already delivered
+        // our request's notifications to the host connection before it polls.
+        let _ = conn.wait_for_reply(conn.send_request(&xcb::x::GetInputFocus {}));
+        plugin_window
+            .service_platform_events()
+            .map_err(|error| format!("service XEmbed events: {error}"))?;
+        let _ = conn.wait_for_reply(conn.send_request(&xcb::x::GetInputFocus {}));
+        Ok(())
+    };
+
+    // 1. Asynchronous non-XEmbed child: created directly inside host window with no _XEMBED_INFO.
+    let plain_child = create_child(host_window)?;
+    sync_and_service()?;
+    if map_state(plain_child)? != xcb::x::MapState::Viewable {
+        return Err("async non-XEmbed child window was not mapped to Viewable".to_string());
+    }
+    let plain_msgs = drain_xembed_opcodes(plain_child)?;
+    if !plain_msgs
+        .iter()
+        .any(|&(op, parent, _)| op == XEMBED_EMBEDDED_NOTIFY && parent == host_window.resource_id())
+        || !plain_msgs
+            .iter()
+            .any(|&(op, _, _)| op == XEMBED_WINDOW_ACTIVATE)
+        || !plain_msgs.iter().any(|&(op, _, _)| op == XEMBED_FOCUS_IN)
+    {
+        return Err(format!(
+            "async child did not receive full XEmbed handshake: {plain_msgs:?}"
+        ));
+    }
+    conn.send_and_check_request(&xcb::x::DestroyWindow {
+        window: plain_child,
+    })
+    .map_err(|error| format!("destroy plain child: {error}"))?;
+    sync_and_service()?;
+
+    // 2. Asynchronous XEmbed child: respects XEMBED_MAPPED=0, maps on 1, unmaps on 0.
+    let xembed_child = create_child(host_window)?;
+    set_xembed_info(xembed_child, 0, 0)?;
+    sync_and_service()?;
+    if map_state(xembed_child)? != xcb::x::MapState::Unmapped {
+        return Err("XEmbed child with XEMBED_MAPPED=0 was mapped unexpectedly".to_string());
+    }
+    let xembed_msgs = drain_xembed_opcodes(xembed_child)?;
+    if !xembed_msgs.iter().any(|&(op, parent, version)| {
+        op == XEMBED_EMBEDDED_NOTIFY && parent == host_window.resource_id() && version == 0
+    }) {
+        return Err(format!(
+            "XEmbed child did not receive version-0 EMBEDDED_NOTIFY: {xembed_msgs:?}"
+        ));
+    }
+    set_xembed_info(xembed_child, 0, XEMBED_MAPPED)?;
+    sync_and_service()?;
+    if map_state(xembed_child)? != xcb::x::MapState::Viewable {
+        return Err("XEmbed child did not map after setting XEMBED_MAPPED=1".to_string());
+    }
+    set_xembed_info(xembed_child, 0, 0)?;
+    sync_and_service()?;
+    if map_state(xembed_child)? != xcb::x::MapState::Unmapped {
+        return Err("XEmbed child did not unmap after clearing XEMBED_MAPPED".to_string());
+    }
+    conn.send_and_check_request(&xcb::x::DestroyWindow {
+        window: xembed_child,
+    })
+    .map_err(|error| format!("destroy XEmbed child: {error}"))?;
+    sync_and_service()?;
+
+    // 3. Reparented child: created under root, then reparented into host window.
+    let reparented_child = create_child(root)?;
+    set_xembed_info(reparented_child, 0, XEMBED_MAPPED)?;
+    conn.send_and_check_request(&xcb::x::ReparentWindow {
+        window: reparented_child,
+        parent: host_window,
+        x: 0,
+        y: 0,
+    })
+    .map_err(|error| format!("reparent child into host window: {error}"))?;
+    sync_and_service()?;
+    if map_state(reparented_child)? != xcb::x::MapState::Viewable {
+        return Err("reparented XEmbed child was not mapped to Viewable".to_string());
+    }
+    let reparented_msgs = drain_xembed_opcodes(reparented_child)?;
+    if !reparented_msgs
+        .iter()
+        .any(|&(op, parent, _)| op == XEMBED_EMBEDDED_NOTIFY && parent == host_window.resource_id())
+    {
+        return Err(format!(
+            "reparented child did not receive EMBEDDED_NOTIFY: {reparented_msgs:?}"
+        ));
+    }
+    conn.send_and_check_request(&xcb::x::DestroyWindow {
+        window: reparented_child,
+    })
+    .map_err(|error| format!("destroy reparented child: {error}"))?;
+    sync_and_service()?;
+
+    // 4. Transient child: created and destroyed before the host polls events.
+    let transient_child = create_child(host_window)?;
+    conn.send_and_check_request(&xcb::x::DestroyWindow {
+        window: transient_child,
+    })
+    .map_err(|error| format!("destroy transient child: {error}"))?;
+    sync_and_service()?;
+
+    println!(
+        "xembed: async create, _XEMBED_INFO map/unmap, reparent, and transient child verified"
+    );
+    Ok(())
 }
 
 /// Drive the same ICCCM request an X11 window manager sends for a title-bar close. This proves
