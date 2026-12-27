@@ -159,6 +159,29 @@ pub enum MidiEvent {
     },
 }
 
+/// Maximum absolute per-note tuning offset in cents accepted by the tuned note-on APIs.
+///
+/// Matches VST3's `kTuningTypeID` ±120-semitone (±10-octave) range. Any finite value within
+/// `[-MAX_NOTE_TUNING_CENTS, +MAX_NOTE_TUNING_CENTS]` is valid; non-finite values and values
+/// outside this range are rejected before reaching the plugin.
+pub const MAX_NOTE_TUNING_CENTS: f32 = 12_000.0;
+
+/// Whether `cents` is a valid VST3 note-on tuning offset (finite and within
+/// `±MAX_NOTE_TUNING_CENTS`).
+pub fn is_valid_note_tuning_cents(cents: f32) -> bool {
+    cents.is_finite() && cents.abs() <= MAX_NOTE_TUNING_CENTS
+}
+
+/// Validate a VST3 note-on tuning offset in cents, normalizing `-0.0` to `0.0`.
+pub fn validate_note_tuning_cents(cents: f32) -> crate::Result<f32> {
+    if !is_valid_note_tuning_cents(cents) {
+        return Err(crate::Error::MidiError(format!(
+            "Invalid note tuning in cents: {cents} (must be finite and within ±{MAX_NOTE_TUNING_CENTS})"
+        )));
+    }
+    Ok(if cents == 0.0 { 0.0 } else { cents })
+}
+
 /// Maximum pointer-backed payload accepted for one VST3 event.
 ///
 /// This bounds both in-process plugin output and process-isolation messages. A SysEx message
@@ -791,9 +814,128 @@ pub fn name_to_note(name: &str) -> Option<u8> {
     }
 }
 
+/// Controller address understood by VST3 MIDI mapping and learning interfaces.
+/// MIDI 1 numbers include aftertouch (128), pitch bend (129), and program change (130).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MidiController {
+    /// MIDI 1 CC or extended controller number (0..=130).
+    Midi1(u16),
+    /// MIDI 2 registered controller (MIDI 1 RPN); bank/index are 7-bit values.
+    Registered {
+        /// Controller bank.
+        bank: u8,
+        /// Controller index.
+        index: u8,
+    },
+    /// MIDI 2 assignable controller (MIDI 1 NRPN); bank/index are 7-bit values.
+    Assignable {
+        /// Controller bank.
+        bank: u8,
+        /// Controller index.
+        index: u8,
+    },
+}
+
+impl MidiController {
+    pub(crate) fn is_valid(self) -> bool {
+        match self {
+            Self::Midi1(cc) => cc <= 130,
+            Self::Registered { bank, index } | Self::Assignable { bank, index } => {
+                bank < 128 && index < 128
+            }
+        }
+    }
+}
+
+/// One controller-to-parameter assignment. A controller may have multiple assignments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiControllerAssignment {
+    /// Event bus index.
+    pub bus: i32,
+    /// MIDI channel.
+    pub channel: MidiChannel,
+    /// Controller address.
+    pub controller: MidiController,
+    /// Target parameter id.
+    pub parameter_id: u32,
+}
+
+/// A plugin's advertised articulation/keyswitch, copied from IKeyswitchController.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyswitchInfo {
+    /// SDK keyswitch type id (unknown types are preserved).
+    pub type_id: u32,
+    /// Display name.
+    pub title: String,
+    /// Abbreviated display name.
+    pub short_title: String,
+    /// First MIDI key in the inclusive range.
+    pub key_min: i32,
+    /// Last MIDI key in the inclusive range.
+    pub key_max: i32,
+    /// Remapped key, or None when the plugin reports no remapping.
+    pub remapped_key: Option<i32>,
+    /// Owning plugin unit.
+    pub unit_id: i32,
+    /// SDK flags, preserved for future extensions.
+    pub flags: i32,
+}
+
+impl MidiEvent {
+    pub(crate) fn controller_address(self) -> Option<(MidiChannel, MidiController)> {
+        match self {
+            Self::ControlChange {
+                channel,
+                controller,
+                ..
+            } => Some((channel, MidiController::Midi1(controller as u16))),
+            Self::ChannelAftertouch { channel, .. } => Some((channel, MidiController::Midi1(128))),
+            Self::PitchBend { channel, .. } => Some((channel, MidiController::Midi1(129))),
+            Self::ProgramChange { channel, .. } => Some((channel, MidiController::Midi1(130))),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_tuning_cents_validation_checks_finite_and_bounds() {
+        assert_eq!(validate_note_tuning_cents(0.0).unwrap(), 0.0);
+        // -0.0 normalizes to +0.0.
+        assert_eq!(
+            validate_note_tuning_cents(-0.0).unwrap().to_bits(),
+            0.0f32.to_bits()
+        );
+        assert_eq!(validate_note_tuning_cents(50.25).unwrap(), 50.25);
+        assert_eq!(validate_note_tuning_cents(-50.25).unwrap(), -50.25);
+        assert_eq!(
+            validate_note_tuning_cents(MAX_NOTE_TUNING_CENTS).unwrap(),
+            MAX_NOTE_TUNING_CENTS
+        );
+        assert_eq!(
+            validate_note_tuning_cents(-MAX_NOTE_TUNING_CENTS).unwrap(),
+            -MAX_NOTE_TUNING_CENTS
+        );
+
+        for bad in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            MAX_NOTE_TUNING_CENTS + 0.5,
+            -MAX_NOTE_TUNING_CENTS - 0.5,
+            f32::MAX,
+            f32::MIN,
+        ] {
+            assert!(!is_valid_note_tuning_cents(bad));
+            assert!(matches!(
+                validate_note_tuning_cents(bad),
+                Err(crate::Error::MidiError(_))
+            ));
+        }
+    }
 
     #[test]
     fn note_expression_type_ids_round_trip() {
@@ -1019,88 +1161,5 @@ mod tests {
         assert_eq!(MidiChannel::from_index(0), Some(MidiChannel::Ch1));
         assert_eq!(MidiChannel::from_index(15), Some(MidiChannel::Ch16));
         assert_eq!(MidiChannel::from_index(16), None);
-    }
-}
-
-/// Controller address understood by VST3 MIDI mapping and learning interfaces.
-/// MIDI 1 numbers include aftertouch (128), pitch bend (129), and program change (130).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum MidiController {
-    /// MIDI 1 CC or extended controller number (0..=130).
-    Midi1(u16),
-    /// MIDI 2 registered controller (MIDI 1 RPN); bank/index are 7-bit values.
-    Registered {
-        /// Controller bank.
-        bank: u8,
-        /// Controller index.
-        index: u8,
-    },
-    /// MIDI 2 assignable controller (MIDI 1 NRPN); bank/index are 7-bit values.
-    Assignable {
-        /// Controller bank.
-        bank: u8,
-        /// Controller index.
-        index: u8,
-    },
-}
-
-impl MidiController {
-    pub(crate) fn is_valid(self) -> bool {
-        match self {
-            Self::Midi1(cc) => cc <= 130,
-            Self::Registered { bank, index } | Self::Assignable { bank, index } => {
-                bank < 128 && index < 128
-            }
-        }
-    }
-}
-
-/// One controller-to-parameter assignment. A controller may have multiple assignments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MidiControllerAssignment {
-    /// Event bus index.
-    pub bus: i32,
-    /// MIDI channel.
-    pub channel: MidiChannel,
-    /// Controller address.
-    pub controller: MidiController,
-    /// Target parameter id.
-    pub parameter_id: u32,
-}
-
-/// A plugin's advertised articulation/keyswitch, copied from IKeyswitchController.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeyswitchInfo {
-    /// SDK keyswitch type id (unknown types are preserved).
-    pub type_id: u32,
-    /// Display name.
-    pub title: String,
-    /// Abbreviated display name.
-    pub short_title: String,
-    /// First MIDI key in the inclusive range.
-    pub key_min: i32,
-    /// Last MIDI key in the inclusive range.
-    pub key_max: i32,
-    /// Remapped key, or None when the plugin reports no remapping.
-    pub remapped_key: Option<i32>,
-    /// Owning plugin unit.
-    pub unit_id: i32,
-    /// SDK flags, preserved for future extensions.
-    pub flags: i32,
-}
-
-impl MidiEvent {
-    pub(crate) fn controller_address(self) -> Option<(MidiChannel, MidiController)> {
-        match self {
-            Self::ControlChange {
-                channel,
-                controller,
-                ..
-            } => Some((channel, MidiController::Midi1(controller as u16))),
-            Self::ChannelAftertouch { channel, .. } => Some((channel, MidiController::Midi1(128))),
-            Self::PitchBend { channel, .. } => Some((channel, MidiController::Midi1(129))),
-            Self::ProgramChange { channel, .. } => Some((channel, MidiController::Midi1(130))),
-            _ => None,
-        }
     }
 }

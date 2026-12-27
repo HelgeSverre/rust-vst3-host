@@ -1,18 +1,25 @@
 //! VST3 plugin wrapper with safe API
 
 use crate::{
-    audio::{AudioBuffers, AudioBusLayout, AudioLevels, BusAudioBuffers},
+    audio::{
+        AudioBuffers, AudioBusConfig, AudioBusLayout, AudioLevels, BusAudioBuffers, EventBusLayout,
+        PlanarAudioBuffers, PlanarInPlaceBuffers, PluginBusTopology,
+    },
     error::{Error, Result},
     midi::{
         MidiChannel, MidiEvent, PluginEvent, PluginEventData, MAX_EVENT_PAYLOAD_BYTES,
         MAX_EVENT_TEXT_UNITS,
     },
-    parameters::{Parameter, ParameterUpdate},
+    parameters::{
+        Parameter, ParameterChange, ParameterFeedbackSource, ParameterMirrorEntry,
+        ParameterMirrorStats, ParameterUpdate, MAX_PARAMETER_BATCH_SIZE,
+    },
 };
 use crossbeam_queue::ArrayQueue;
 use std::sync::{Arc, Mutex};
 
 pub use crate::internal::plugin_impl::{BuiltCaches, CacheRebuild, ReplacedCaches};
+pub use crate::transport::{TimeSignature, TransportCycle, TransportState, TransportValidity};
 
 /// A `Send` + `Sync` handle for draining the MIDI a plugin emits (arpeggiators, MPE, MIDI
 /// thru, …) without locking the audio thread.
@@ -84,7 +91,7 @@ impl OutputEventConsumer {
 }
 
 /// Information about a VST3 plugin
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PluginInfo {
     /// Full path to the VST3 bundle/file
     pub path: std::path::PathBuf,
@@ -108,6 +115,335 @@ pub struct PluginInfo {
     pub has_midi_output: bool,
     /// Whether the plugin has a GUI
     pub has_gui: bool,
+}
+
+/// How a loaded [`Plugin`] instance is currently hosted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum HostingMode {
+    /// Loaded directly in the host process.
+    InProcess,
+    /// Loaded inside an out-of-process `vst3-host-helper` worker over IPC.
+    OutOfProcess,
+}
+
+/// Whether a loaded VST3 plugin combines its processor and edit controller into one COM object
+/// or instantiates a separate `IEditController`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum ControllerArchitecture {
+    /// One COM object implements both `IComponent` and `IEditController`.
+    SingleComponent,
+    /// `IComponent` and `IEditController` are distinct COM objects (potentially linked via
+    /// `IConnectionPoint`).
+    SplitComponent,
+    /// The plugin exposes no `IEditController` (headless DSP processor only).
+    ProcessorOnly,
+}
+
+/// Active sample precision negotiated with the plugin's `IAudioProcessor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum SamplePrecision {
+    /// 32-bit floating-point samples (`kSample32`).
+    F32,
+    /// 64-bit floating-point samples (`kSample64`).
+    F64,
+}
+
+/// Policy controlling whether the host speculatively calls `IEditController::createView`
+/// during discovery, load, or capability/size queries before an editor is actually attached.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum EditorProbePolicy {
+    /// Probe `createView("editor")` during load (and on uncached `has_editor` /
+    /// `get_editor_size` / `editor_can_resize` calls), releasing the unattached probe view.
+    /// This is the backwards-compatible default.
+    #[default]
+    ProbeOnLoad,
+    /// Never create speculative/throwaway `IPlugView` instances during load, discovery, or
+    /// capability/size queries. `IEditController::createView` is invoked only when the host
+    /// opens and attaches a real editor via [`Plugin::open_editor`] (or
+    /// [`ControlLink::open_editor`]), and sizing comes strictly from the attached view.
+    ///
+    /// Because no probe runs at load, [`PluginInfo::has_gui`] stays `false` and
+    /// [`Plugin::editor_capability`] reports [`EditorCapability::Unprobed`] (when an edit
+    /// controller exists) instead of treating no-probe as proof of GUI support.
+    Lazy,
+}
+
+/// Observed editor view availability for a loaded plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum EditorCapability {
+    /// An editor view was confirmed (by a load-time probe or a successful [`Plugin::open_editor`]).
+    Supported,
+    /// An edit controller exists, but speculative `createView` probing was skipped under
+    /// [`EditorProbePolicy::Lazy`]. Call [`Plugin::open_editor`] to attempt creating and
+    /// attaching a real view.
+    Unprobed,
+    /// No edit controller exists, or creating an `"editor"` view returned null.
+    Unsupported,
+}
+
+/// Owned live control/DSP capability and hosting-mode snapshot for a loaded [`Plugin`].
+///
+/// Exposes hosting mode, component/controller architecture, independent-controller support,
+/// sample precision, in-place eligibility, editor capability, and optional VST3 interface
+/// support without leaking raw COM handles.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PluginCapabilities {
+    /// In-process vs out-of-process helper hosting.
+    pub hosting_mode: HostingMode,
+    /// Single-component vs split processor/controller vs processor-only.
+    pub controller_architecture: ControllerArchitecture,
+    /// Whether the plugin exposes an independent `IEditController` distinct from `IComponent`.
+    pub supports_independent_controller: bool,
+    /// Whether the processor and controller are linked over `IConnectionPoint`.
+    pub has_connection_point: bool,
+    /// Whether [`Plugin::control_link`] is available for split control-thread servicing.
+    pub supports_control_link: bool,
+    /// Active sample precision negotiated with `IAudioProcessor`.
+    pub sample_precision: SamplePrecision,
+    /// Whether the processor advertises 32-bit float processing (`kSample32`).
+    pub supports_f32: bool,
+    /// Whether the processor advertises 64-bit float processing (`kSample64`).
+    pub supports_f64: bool,
+    /// Whether the active audio bus layout and sample format currently qualify for zero-copy
+    /// in-place processing through [`Plugin::process_planar_in_place`].
+    pub supports_in_place_processing: bool,
+    /// Editor probe policy active for this plugin instance.
+    pub editor_probe_policy: EditorProbePolicy,
+    /// Observed editor availability without triggering a speculative `createView`.
+    pub editor_capability: EditorCapability,
+    /// Whether the plugin exposes `IUnitInfo`.
+    pub supports_units: bool,
+    /// Whether the plugin exposes `INoteExpressionController`.
+    pub supports_note_expression: bool,
+    /// Whether the plugin exposes `IMidiMapping` or `IMidiMapping2`.
+    pub supports_midi_mapping: bool,
+    /// Whether the plugin exposes `IKeyswitchController`.
+    pub supports_keyswitches: bool,
+    /// Current `IPrefetchableSupport` value, if declared by the processor.
+    pub prefetchable_support: Option<u32>,
+    /// Current processing latency in samples.
+    pub latency_samples: u32,
+    /// Current tail length in samples.
+    pub tail_samples: u32,
+}
+
+/// Refreshable owned metadata snapshot of a loaded [`Plugin`]: live [`PluginInfo`], live
+/// audio/event bus topology, and control/DSP capability metadata.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PluginMetadata {
+    /// Live [`PluginInfo`] snapshot reflecting current bus counts, MIDI flags, and GUI state.
+    pub info: PluginInfo,
+    /// Live audio and event bus topology.
+    pub topology: PluginBusTopology,
+    /// Live control/DSP capability and hosting-mode snapshot.
+    pub capabilities: PluginCapabilities,
+}
+
+/// Validate a borrowed out-of-place [`PlanarAudioBuffers`] against the current audio bus layout.
+pub(crate) fn validate_planar_buffers_against_layout(
+    layout: &AudioBusLayout,
+    buffers: &PlanarAudioBuffers<'_, '_, '_>,
+) -> Result<()> {
+    if buffers.inputs.len() != layout.inputs.len() {
+        return Err(Error::InvalidParameter(format!(
+            "input bus count mismatch: expected {}, got {}",
+            layout.inputs.len(),
+            buffers.inputs.len()
+        )));
+    }
+    if buffers.outputs.len() != layout.outputs.len() {
+        return Err(Error::InvalidParameter(format!(
+            "output bus count mismatch: expected {}, got {}",
+            layout.outputs.len(),
+            buffers.outputs.len()
+        )));
+    }
+    for (index, (supplied, expected)) in buffers.inputs.iter().zip(&layout.inputs).enumerate() {
+        if supplied.active != expected.active {
+            return Err(Error::InvalidParameter(format!(
+                "input bus {index} activation is stale: expected {}, got {}",
+                expected.active, supplied.active
+            )));
+        }
+        if expected.active {
+            if supplied.channels.len() != expected.channel_count {
+                return Err(Error::InvalidParameter(format!(
+                    "input bus {index} channel count mismatch: expected {}, got {}",
+                    expected.channel_count,
+                    supplied.channels.len()
+                )));
+            }
+            for (ch_index, channel) in supplied.channels.iter().enumerate() {
+                if channel.len() < buffers.num_samples {
+                    return Err(Error::InvalidParameter(format!(
+                        "input bus {index} channel {ch_index} is too short: need {} frames, got {}",
+                        buffers.num_samples,
+                        channel.len()
+                    )));
+                }
+            }
+        } else if !supplied.channels.is_empty() && supplied.channels.len() != expected.channel_count
+        {
+            return Err(Error::InvalidParameter(format!(
+                "inactive input bus {index} channel count mismatch: expected 0 or {}, got {}",
+                expected.channel_count,
+                supplied.channels.len()
+            )));
+        }
+    }
+    for (index, (supplied, expected)) in buffers.outputs.iter().zip(&layout.outputs).enumerate() {
+        if supplied.active != expected.active {
+            return Err(Error::InvalidParameter(format!(
+                "output bus {index} activation is stale: expected {}, got {}",
+                expected.active, supplied.active
+            )));
+        }
+        if expected.active {
+            if supplied.channels.len() != expected.channel_count {
+                return Err(Error::InvalidParameter(format!(
+                    "output bus {index} channel count mismatch: expected {}, got {}",
+                    expected.channel_count,
+                    supplied.channels.len()
+                )));
+            }
+            for (ch_index, channel) in supplied.channels.iter().enumerate() {
+                if channel.len() < buffers.num_samples {
+                    return Err(Error::InvalidParameter(format!(
+                        "output bus {index} channel {ch_index} is too short: need {} frames, got {}",
+                        buffers.num_samples,
+                        channel.len()
+                    )));
+                }
+            }
+        } else if !supplied.channels.is_empty() && supplied.channels.len() != expected.channel_count
+        {
+            return Err(Error::InvalidParameter(format!(
+                "inactive output bus {index} channel count mismatch: expected 0 or {}, got {}",
+                expected.channel_count,
+                supplied.channels.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `layout` satisfies the bus-shape requirements for in-place processing (each output
+/// bus `i` matches input bus `i` in activation state and channel count; any remaining input
+/// buses are passed as read-only `aux_inputs`).
+pub(crate) fn audio_layout_supports_in_place(layout: &AudioBusLayout) -> bool {
+    layout.outputs.len() <= layout.inputs.len()
+        && layout
+            .outputs
+            .iter()
+            .zip(&layout.inputs)
+            .all(|(output, input)| {
+                output.active == input.active && output.channel_count == input.channel_count
+            })
+}
+
+/// Validate borrowed [`PlanarInPlaceBuffers`] against the current audio bus layout.
+pub(crate) fn validate_planar_in_place_against_layout(
+    layout: &AudioBusLayout,
+    buffers: &PlanarInPlaceBuffers<'_, '_, '_>,
+) -> Result<()> {
+    if !audio_layout_supports_in_place(layout) {
+        return Err(Error::InvalidParameter(format!(
+            "audio bus layout does not support in-place processing (inputs: {}, outputs: {}); \
+             use process_planar for asymmetric or mismatched bus shapes",
+            layout.inputs.len(),
+            layout.outputs.len()
+        )));
+    }
+    if buffers.buses.len() != layout.outputs.len() {
+        return Err(Error::InvalidParameter(format!(
+            "in-place bus count mismatch: expected {}, got {}",
+            layout.outputs.len(),
+            buffers.buses.len()
+        )));
+    }
+    let expected_aux = layout.inputs.len() - layout.outputs.len();
+    if buffers.aux_inputs.len() != expected_aux {
+        return Err(Error::InvalidParameter(format!(
+            "auxiliary input bus count mismatch: expected {expected_aux}, got {}",
+            buffers.aux_inputs.len()
+        )));
+    }
+    for (index, (supplied, expected)) in buffers.buses.iter().zip(&layout.outputs).enumerate() {
+        if supplied.active != expected.active {
+            return Err(Error::InvalidParameter(format!(
+                "in-place bus {index} activation is stale: expected {}, got {}",
+                expected.active, supplied.active
+            )));
+        }
+        if expected.active {
+            if supplied.channels.len() != expected.channel_count {
+                return Err(Error::InvalidParameter(format!(
+                    "in-place bus {index} channel count mismatch: expected {}, got {}",
+                    expected.channel_count,
+                    supplied.channels.len()
+                )));
+            }
+            for (ch_index, channel) in supplied.channels.iter().enumerate() {
+                if channel.len() < buffers.num_samples {
+                    return Err(Error::InvalidParameter(format!(
+                        "in-place bus {index} channel {ch_index} is too short: need {} frames, got {}",
+                        buffers.num_samples,
+                        channel.len()
+                    )));
+                }
+            }
+        } else if !supplied.channels.is_empty() && supplied.channels.len() != expected.channel_count
+        {
+            return Err(Error::InvalidParameter(format!(
+                "inactive in-place bus {index} channel count mismatch: expected 0 or {}, got {}",
+                expected.channel_count,
+                supplied.channels.len()
+            )));
+        }
+    }
+    let aux_start = layout.outputs.len();
+    for (offset, (supplied, expected)) in buffers
+        .aux_inputs
+        .iter()
+        .zip(&layout.inputs[aux_start..])
+        .enumerate()
+    {
+        let bus_index = aux_start + offset;
+        if supplied.active != expected.active {
+            return Err(Error::InvalidParameter(format!(
+                "auxiliary input bus {bus_index} activation is stale: expected {}, got {}",
+                expected.active, supplied.active
+            )));
+        }
+        if expected.active {
+            if supplied.channels.len() != expected.channel_count {
+                return Err(Error::InvalidParameter(format!(
+                    "auxiliary input bus {bus_index} channel count mismatch: expected {}, got {}",
+                    expected.channel_count,
+                    supplied.channels.len()
+                )));
+            }
+            for (ch_index, channel) in supplied.channels.iter().enumerate() {
+                if channel.len() < buffers.num_samples {
+                    return Err(Error::InvalidParameter(format!(
+                        "auxiliary input bus {bus_index} channel {ch_index} is too short: need {} frames, got {}",
+                        buffers.num_samples,
+                        channel.len()
+                    )));
+                }
+            }
+        } else if !supplied.channels.is_empty() && supplied.channels.len() != expected.channel_count
+        {
+            return Err(Error::InvalidParameter(format!(
+                "inactive auxiliary input bus {bus_index} channel count mismatch: expected 0 or {}, got {}",
+                expected.channel_count,
+                supplied.channels.len()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A saved plugin preset: the plugin's identity plus its opaque state blob.
@@ -383,6 +719,47 @@ pub enum ParameterEditKind {
     EndGesture,
 }
 
+/// Explicit processor/component and edit-controller state streams captured from a plugin.
+///
+/// VST3 defines two independent state streams: the processor/component stream
+/// (`IComponent::getState`) and, for split-component plugins, the edit-controller stream
+/// (`IEditController::getState`). Combined single-component plugins expose both interfaces on
+/// one object, so [`controller`](Self::controller) is always `None` when
+/// [`single_component`](Self::single_component) is `true`.
+///
+/// Returned by [`ControlLink::capture_state`]. Convert back into an opaque [`Plugin::load_state`]
+/// blob with [`Self::to_state_bytes`], or into a standard `.vstpreset` container with
+/// [`Self::to_vstpreset_bytes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginStateSnapshot {
+    /// Canonical plugin class UID ([`PluginInfo::uid`]).
+    pub class_uid: String,
+    /// Whether `IComponent` and `IEditController` are the same combined COM object.
+    pub single_component: bool,
+    /// Raw `IComponent::getState` stream bytes.
+    pub component: Vec<u8>,
+    /// Raw `IEditController::getState` stream bytes for split-component plugins, or `None` for
+    /// single-component plugins or controllers that omit separate state.
+    pub controller: Option<Vec<u8>>,
+}
+
+impl PluginStateSnapshot {
+    /// Encode both streams into the versioned opaque blob accepted by [`Plugin::load_state`] and
+    /// [`Plugin::load_state_with_context`].
+    pub fn to_state_bytes(&self) -> Result<Vec<u8>> {
+        encode_state_snapshot(&StateSnapshot {
+            component: self.component.clone(),
+            controller: self.controller.clone(),
+        })
+    }
+
+    /// Encode both streams into a standard Steinberg `.vstpreset` container tagged with
+    /// [`class_uid`](Self::class_uid).
+    pub fn to_vstpreset_bytes(&self) -> Result<Vec<u8>> {
+        vstpreset::build(&self.class_uid, &self.component, self.controller.as_deref())
+    }
+}
+
 /// What a control thread does for a loaded plugin without holding the [`Plugin`], from
 /// [`Plugin::control_link`].
 ///
@@ -405,11 +782,131 @@ impl ControlLink {
         Self { shared }
     }
 
-    /// Apply the values waiting for the edit controller and return how many. On the thread
-    /// that loaded the plugin only; anywhere else, and once the plugin is dropped, nothing.
-    /// It never takes the `Plugin`, and the audio thread never takes the lock it takes.
+    /// Apply the values waiting for the edit controller (both audio-thread parameter updates and
+    /// staged processor `outputParameterChanges` feedback) and return how many were delivered,
+    /// and service a bounded batch of pending foreground VST3 Data Exchange blocks without
+    /// copying diagnostic snapshots. On the thread that loaded the plugin only; anywhere else,
+    /// and once the plugin is dropped, nothing. It never takes the `Plugin`, and the audio
+    /// thread never takes the lock it takes.
     pub fn service(&self) -> usize {
         self.shared.service()
+    }
+
+    /// Whether the plugin's `IComponent` and `IEditController` are the same combined COM object.
+    ///
+    /// Combined single-component plugins do not have a separate controller state stream, and
+    /// [`Self::capture_state`] / [`Self::save_state`] / [`Self::save_vstpreset`] refuse to call
+    /// `IComponent::getState` concurrently while audio processing is active.
+    pub fn is_single_component(&self) -> bool {
+        self.shared.is_single_component()
+    }
+
+    /// Whether the plugin is currently in the processing state.
+    pub fn is_processing(&self) -> bool {
+        self.shared.is_processing()
+    }
+
+    /// Read a parameter's current normalized value (`0.0..=1.0`) directly from `IEditController`
+    /// without locking the `Plugin`. Control thread only.
+    pub fn get_parameter(&self, id: u32) -> Result<f64> {
+        self.shared.get_parameter(id)
+    }
+
+    /// Enumerate all parameters directly from `IEditController` without locking the `Plugin`.
+    /// Control thread only.
+    pub fn get_parameters(&self) -> Result<Vec<Parameter>> {
+        self.shared.get_parameters()
+    }
+
+    /// Format a normalized parameter value (`0.0..=1.0`) as the plugin's own display string via
+    /// `IEditController::getParamStringByValue`, without locking the `Plugin`. Control thread
+    /// only.
+    pub fn format_parameter(&self, id: u32, normalized: f64) -> Result<String> {
+        self.shared.format_parameter(id, normalized)
+    }
+
+    /// Parse a human-readable display string into a normalized parameter value (`0.0..=1.0`) via
+    /// `IEditController::getParamValueByString`, without locking the `Plugin`. Control thread
+    /// only. Rejects empty/invalid parse responses or values outside `0.0..=1.0`.
+    pub fn parse_parameter(&self, id: u32, text: &str) -> Result<f64> {
+        self.shared.parse_parameter(id, text)
+    }
+
+    /// Capture explicit component and controller state streams without locking the `Plugin`.
+    ///
+    /// Control thread only. For split-component plugins (`!is_single_component()`), both
+    /// `IComponent::getState` and `IEditController::getState` are captured safely alongside
+    /// processing. For combined single-component plugins (`is_single_component()`), this refuses
+    /// to call `IComponent::getState` while processing is active so audio processing is never
+    /// entered unsafely; stop processing first or save through [`Plugin::save_state`].
+    pub fn capture_state(&self) -> Result<PluginStateSnapshot> {
+        self.shared.capture_state()
+    }
+
+    /// Capture the plugin's state as an opaque blob compatible with [`Plugin::load_state`],
+    /// without locking the `Plugin`. Enforces the same control-thread and combined-component
+    /// safety rules as [`Self::capture_state`].
+    pub fn save_state(&self) -> Result<Vec<u8>> {
+        self.capture_state()?.to_state_bytes()
+    }
+
+    /// Capture only the edit controller's state (`IEditController::getState`) without touching
+    /// `IComponent` or locking the `Plugin`. Control thread only.
+    ///
+    /// Returns `Ok(None)` for combined single-component plugins (which have no separate
+    /// controller stream) and for split controllers that decline `getState`. Safe even while
+    /// audio processing is active.
+    pub fn capture_controller_state(&self) -> Result<Option<Vec<u8>>> {
+        self.shared.capture_controller_state()
+    }
+
+    /// Drain coalesced processor-originated `outputParameterChanges` feedback as
+    /// `(parameter_id, normalized_value)` pairs for host observers (meters, analyzers, UI
+    /// readouts), without locking the `Plugin`.
+    ///
+    /// Independent of controller delivery ([`Self::service`]) and independent of explicit editor
+    /// gestures ([`Plugin::take_parameter_edits`]): draining here never steals updates from the
+    /// plugin's own edit controller, and output values never become automation writes.
+    pub fn drain_output_parameter_changes(&self) -> Vec<(u32, f64)> {
+        self.shared.drain_output_parameter_changes()
+    }
+
+    /// Drain coalesced latest values for one [`ParameterFeedbackSource`] from the bounded
+    /// parameter mirror, without locking the `Plugin`.
+    pub fn drain_parameter_mirror(
+        &self,
+        source: ParameterFeedbackSource,
+    ) -> Vec<ParameterMirrorEntry> {
+        self.shared.drain_parameter_mirror(source)
+    }
+
+    /// Read the latest current-revision mirrored value for parameter `id` across all sources,
+    /// preferring the newest write generation so a stale preset refresh cannot supersede a newer
+    /// edit. Lock-free and allocation-free.
+    pub fn latest_parameter_value(&self, id: u32) -> Option<ParameterMirrorEntry> {
+        self.shared.latest_parameter_value(id)
+    }
+
+    /// Read the latest current-revision mirrored value for parameter `id` from one specific
+    /// [`ParameterFeedbackSource`]. Lock-free and allocation-free.
+    pub fn latest_parameter_value_for(
+        &self,
+        source: ParameterFeedbackSource,
+        id: u32,
+    ) -> Option<ParameterMirrorEntry> {
+        self.shared.latest_parameter_value_for(source, id)
+    }
+
+    /// Return revision, generation, and overflow statistics for the bounded parameter mirror.
+    pub fn parameter_mirror_stats(&self) -> ParameterMirrorStats {
+        self.shared.parameter_mirror_stats()
+    }
+
+    /// Snapshot all current controller parameter values into the [`ParameterFeedbackSource::PresetRefresh`]
+    /// lane on the control thread, skipping any parameter superseded by a newer edit generation
+    /// or restore revision. Returns how many entries were recorded.
+    pub fn refresh_parameter_mirror(&self) -> Result<usize> {
+        self.shared.refresh_parameter_mirror()
     }
 
     /// Whether the plugin called `IComponentHandler2::setDirty(true)` since the last call, and
@@ -455,10 +952,18 @@ impl ControlLink {
         self.shared.take_cache_rebuild()
     }
 
-    /// Whether the plugin has an editor, without the `Plugin`: its load-time answer, an open
-    /// editor, or else a probe view built and released. On the thread that loaded the plugin.
+    /// Whether the plugin has a confirmed editor, without the `Plugin`: its confirmed
+    /// load-time/open state, an open editor, or — under [`EditorProbePolicy::ProbeOnLoad`] — a
+    /// probe view built and released. Under [`EditorProbePolicy::Lazy`], never calls
+    /// `createView` and returns `false` while [`Self::editor_capability`] is
+    /// [`EditorCapability::Unprobed`]. On the thread that loaded the plugin.
     pub fn has_editor(&self) -> bool {
         self.shared.has_editor()
+    }
+
+    /// Observed editor availability without creating a speculative view.
+    pub fn editor_capability(&self) -> EditorCapability {
+        self.shared.editor_capability()
     }
 
     /// Build the editor's view and attach it to `parent`, as [`Plugin::open_editor`] does, but
@@ -507,13 +1012,11 @@ impl ControlLink {
     }
 
     /// Write the plugin's state to `path` as a `.vstpreset`, as [`Plugin::save_vstpreset`]
-    /// does, without the `Plugin`: VST 3 lets `getState` run on the UI thread beside
-    /// `process`, so an audio thread holding the `Plugin` never waits on a save. On the thread
-    /// that loaded the plugin. A load still goes through the `Plugin`, since `setState` stops
-    /// processing first.
+    /// does, without the `Plugin`. Enforces the same control-thread and combined-component
+    /// safety rules as [`Self::capture_state`]. A load still goes through the `Plugin`, since
+    /// `setState` stops processing first.
     pub fn save_vstpreset<P: AsRef<std::path::Path>>(&self, path: P) -> Result<()> {
-        let (uid, state) = self.shared.state()?;
-        let bytes = vstpreset::build(uid, &state.component, state.controller.as_deref())?;
+        let bytes = self.capture_state()?.to_vstpreset_bytes()?;
         std::fs::write(path, bytes).map_err(|e| Error::Other(format!("write vstpreset: {e}")))?;
         Ok(())
     }
@@ -833,41 +1336,6 @@ impl RestartFlags {
     }
 }
 
-#[cfg(test)]
-mod restart_flag_tests {
-    use super::RestartFlags;
-    use vst3::Steinberg::Vst::RestartFlags_ as Flags;
-
-    #[test]
-    fn exposes_every_vst3_restart_flag() {
-        let bits = Flags::kReloadComponent
-            | Flags::kIoChanged
-            | Flags::kParamValuesChanged
-            | Flags::kLatencyChanged
-            | Flags::kParamTitlesChanged
-            | Flags::kMidiCCAssignmentChanged
-            | Flags::kNoteExpressionChanged
-            | Flags::kIoTitlesChanged
-            | Flags::kPrefetchableSupportChanged
-            | Flags::kRoutingInfoChanged
-            | Flags::kKeyswitchChanged
-            | Flags::kParamIDMappingChanged;
-        let flags = RestartFlags::from_bits(bits);
-        assert!(flags.reload_component());
-        assert!(flags.io_changed());
-        assert!(flags.param_values_changed());
-        assert!(flags.latency_changed());
-        assert!(flags.param_titles_changed());
-        assert!(flags.midi_cc_assignment_changed());
-        assert!(flags.note_expression_changed());
-        assert!(flags.io_titles_changed());
-        assert!(flags.prefetchable_support_changed());
-        assert!(flags.routing_info_changed());
-        assert!(flags.keyswitch_changed());
-        assert!(flags.param_id_mapping_changed());
-    }
-}
-
 /// How the plugin should run: real-time, read-ahead prefetch, or offline rendering.
 /// Maps to VST3 `kRealtime` / `kPrefetch` / `kOffline`; plugins may switch quality or
 /// look-ahead accordingly. Defaults to [`ProcessMode::Realtime`].
@@ -957,6 +1425,32 @@ pub(crate) trait PluginInternal: Send {
     fn transport_position(&self) -> Result<TransportPosition> {
         Ok(TransportPosition::default())
     }
+    fn set_transport_state(&mut self, _state: TransportState) -> Result<()> {
+        Err(Error::Other(
+            "runtime transport mutation is not supported for this plugin".to_string(),
+        ))
+    }
+    fn transport_state(&self) -> Result<TransportState> {
+        Ok(TransportState::default())
+    }
+    fn continuous_time_samples(&self) -> Result<i64> {
+        Ok(0)
+    }
+    fn set_recording(&mut self, _recording: bool) -> Result<()> {
+        Err(Error::Other(
+            "runtime transport mutation is not supported for this plugin".to_string(),
+        ))
+    }
+    fn set_cycle(&mut self, _active: bool, _cycle: Option<TransportCycle>) -> Result<()> {
+        Err(Error::Other(
+            "runtime transport mutation is not supported for this plugin".to_string(),
+        ))
+    }
+    fn set_bar_position(&mut self, _bar_position_music: Option<f64>) -> Result<()> {
+        Err(Error::Other(
+            "runtime transport mutation is not supported for this plugin".to_string(),
+        ))
+    }
 
     fn set_parameter(&mut self, id: u32, value: f64) -> Result<()>;
     /// Schedule a parameter change at a sample offset within the next process block.
@@ -978,9 +1472,21 @@ pub(crate) trait PluginInternal: Send {
     ) -> Result<()> {
         self.set_parameter_at(id, value, sample_offset)
     }
+    /// Queue a bounded, validated batch of sample-accurate parameter changes atomically.
+    fn set_parameter_batch(&mut self, changes: &[ParameterChange]) -> Result<()> {
+        for change in changes {
+            self.set_parameter_at(change.id, change.value, change.sample_offset)?;
+        }
+        Ok(())
+    }
     fn get_parameter(&self, id: u32) -> Result<f64>;
     fn get_all_parameters(&self) -> Result<Vec<Parameter>>;
     fn format_parameter(&self, id: u32, normalized: f64) -> Result<String>;
+    fn parse_parameter(&self, _id: u32, _text: &str) -> Result<f64> {
+        Err(Error::Other(
+            "parameter text parsing is not supported for this plugin".to_string(),
+        ))
+    }
     fn process(&mut self, buffers: &mut AudioBuffers) -> Result<()>;
     /// Query the current per-bus channel counts and activation state.
     fn audio_bus_layout(&self) -> Result<AudioBusLayout> {
@@ -993,6 +1499,182 @@ pub(crate) trait PluginInternal: Send {
         Err(Error::Other(
             "bus-aware audio processing is not supported for this plugin".to_string(),
         ))
+    }
+    /// Process borrowed planar audio buffers.
+    ///
+    /// Default implementation validates against [`Self::audio_bus_layout`] and delegates to
+    /// [`Self::process_buses`] for backends that marshal audio over owned buffers (such as
+    /// process isolation). In-process [`PluginImpl`] overrides this with the prepared engine.
+    fn process_planar(&mut self, buffers: &mut PlanarAudioBuffers<'_, '_, '_>) -> Result<()> {
+        let layout = self.audio_bus_layout()?;
+        validate_planar_buffers_against_layout(&layout, buffers)?;
+        let mut owned = BusAudioBuffers::new(&layout, buffers.num_samples, 44100.0);
+        for (dst_bus, src_bus) in owned.inputs.iter_mut().zip(buffers.inputs.iter()) {
+            if src_bus.active {
+                for (dst, src) in dst_bus.channels.iter_mut().zip(src_bus.channels.iter()) {
+                    dst[..buffers.num_samples].copy_from_slice(&src[..buffers.num_samples]);
+                }
+            }
+        }
+        self.process_buses(&mut owned)?;
+        for (dst_bus, src_bus) in buffers.outputs.iter_mut().zip(owned.outputs.iter()) {
+            if dst_bus.active {
+                for (dst, src) in dst_bus.channels.iter_mut().zip(src_bus.channels.iter()) {
+                    dst[..buffers.num_samples].copy_from_slice(&src[..buffers.num_samples]);
+                }
+            } else {
+                for dst in dst_bus.channels.iter_mut() {
+                    let count = buffers.num_samples.min(dst.len());
+                    dst[..count].fill(0.0);
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Process borrowed planar audio buffers in place when the active layout matches.
+    ///
+    /// Default implementation validates in-place compatibility against [`Self::audio_bus_layout`]
+    /// and delegates through [`Self::process_buses`]; in-process [`PluginImpl`] overrides this
+    /// with true zero-copy in-place processing when compatible.
+    fn process_planar_in_place(
+        &mut self,
+        buffers: &mut PlanarInPlaceBuffers<'_, '_, '_>,
+    ) -> Result<()> {
+        let layout = self.audio_bus_layout()?;
+        validate_planar_in_place_against_layout(&layout, buffers)?;
+        let mut owned = BusAudioBuffers::new(&layout, buffers.num_samples, 44100.0);
+        for (bus_idx, src_bus) in buffers.buses.iter().enumerate() {
+            if src_bus.active {
+                for (dst, src) in owned.inputs[bus_idx]
+                    .channels
+                    .iter_mut()
+                    .zip(src_bus.channels.iter())
+                {
+                    dst[..buffers.num_samples].copy_from_slice(&src[..buffers.num_samples]);
+                }
+            }
+        }
+        let aux_start = buffers.buses.len();
+        for (offset, src_bus) in buffers.aux_inputs.iter().enumerate() {
+            if src_bus.active {
+                for (dst, src) in owned.inputs[aux_start + offset]
+                    .channels
+                    .iter_mut()
+                    .zip(src_bus.channels.iter())
+                {
+                    dst[..buffers.num_samples].copy_from_slice(&src[..buffers.num_samples]);
+                }
+            }
+        }
+        self.process_buses(&mut owned)?;
+        for (dst_bus, src_bus) in buffers.buses.iter_mut().zip(owned.outputs.iter()) {
+            if dst_bus.active {
+                for (dst, src) in dst_bus.channels.iter_mut().zip(src_bus.channels.iter()) {
+                    dst[..buffers.num_samples].copy_from_slice(&src[..buffers.num_samples]);
+                }
+            } else {
+                for dst in dst_bus.channels.iter_mut() {
+                    let count = buffers.num_samples.min(dst.len());
+                    dst[..count].fill(0.0);
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Whether the active audio bus layout and sample precision currently support zero-copy
+    /// in-place processing.
+    fn supports_in_place_processing(&self) -> bool {
+        false
+    }
+    /// Query live event (MIDI) input/output bus topology.
+    fn event_bus_layout(&self) -> Result<EventBusLayout> {
+        Ok(EventBusLayout::default())
+    }
+    /// Query complete live audio + event bus topology.
+    fn bus_topology(&self) -> Result<PluginBusTopology> {
+        let event = self.event_bus_layout()?;
+        let audio = self.audio_bus_layout().unwrap_or(AudioBusLayout {
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+        });
+        let arrangements = self.bus_arrangements().ok();
+        let map_audio =
+            |buses: Vec<AudioBusConfig>, arrs: Option<&[crate::audio::SpeakerArrangement]>| {
+                buses
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, bus)| crate::audio::AudioBusInfo {
+                        index,
+                        name: String::new(),
+                        channel_count: bus.channel_count,
+                        bus_type: if index == 0 {
+                            crate::audio::BusType::Main
+                        } else {
+                            crate::audio::BusType::Aux
+                        },
+                        flags: 0,
+                        active: bus.active,
+                        arrangement: arrs
+                            .and_then(|list| list.get(index).copied())
+                            .unwrap_or(crate::audio::SpeakerArrangement::EMPTY),
+                    })
+                    .collect()
+            };
+        Ok(PluginBusTopology {
+            audio_inputs: map_audio(
+                audio.inputs,
+                arrangements.as_ref().map(|a| a.inputs.as_slice()),
+            ),
+            audio_outputs: map_audio(
+                audio.outputs,
+                arrangements.as_ref().map(|a| a.outputs.as_slice()),
+            ),
+            event_inputs: event.inputs,
+            event_outputs: event.outputs,
+        })
+    }
+    /// Query live control/DSP capability and hosting-mode metadata.
+    fn capabilities(&self) -> Result<PluginCapabilities> {
+        Ok(PluginCapabilities {
+            hosting_mode: HostingMode::InProcess,
+            controller_architecture: ControllerArchitecture::ProcessorOnly,
+            supports_independent_controller: false,
+            has_connection_point: false,
+            supports_control_link: self.control_link().is_some(),
+            sample_precision: SamplePrecision::F32,
+            supports_f32: true,
+            supports_f64: false,
+            supports_in_place_processing: self.supports_in_place_processing(),
+            editor_probe_policy: self.editor_probe_policy(),
+            editor_capability: self.editor_capability(),
+            supports_units: false,
+            supports_note_expression: false,
+            supports_midi_mapping: false,
+            supports_keyswitches: false,
+            prefetchable_support: None,
+            latency_samples: self.latency_samples(),
+            tail_samples: self.tail_samples(),
+        })
+    }
+    /// Return refreshed live [`PluginInfo`] when maintained by the implementation.
+    fn live_info(&self) -> Option<PluginInfo> {
+        None
+    }
+    /// Refresh cached metadata from the live component/processor (e.g. after IO restart).
+    fn refresh_live_metadata(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Observed editor capability without creating a speculative view.
+    fn editor_capability(&self) -> EditorCapability {
+        if self.is_editor_open() || self.has_editor() {
+            EditorCapability::Supported
+        } else {
+            EditorCapability::Unsupported
+        }
+    }
+    /// Editor probe policy configured for this plugin instance.
+    fn editor_probe_policy(&self) -> EditorProbePolicy {
+        EditorProbePolicy::ProbeOnLoad
     }
     /// Re-run `setupProcessing` for a new sample rate / block size. Defaults to unsupported
     /// for implementations that don't support it.
@@ -1068,6 +1750,19 @@ pub(crate) trait PluginInternal: Send {
     fn send_midi_event_at(&mut self, event: MidiEvent, _sample_offset: i32) -> Result<()> {
         self.send_midi_event(event)
     }
+    /// Send a key-based VST3 note-on carrying an explicit tuning offset in cents.
+    fn send_midi_note_tuned_at(
+        &mut self,
+        _note: u8,
+        _velocity: u8,
+        _channel: MidiChannel,
+        _tuning_cents: f32,
+        _sample_offset: i32,
+    ) -> Result<()> {
+        Err(Error::Other(
+            "tuned note-on events are not supported for this plugin".to_string(),
+        ))
+    }
     /// Send a fully owned VST3 event.
     fn send_plugin_event(&mut self, _event: PluginEvent) -> Result<()> {
         Err(Error::Other(
@@ -1079,6 +1774,19 @@ pub(crate) trait PluginInternal: Send {
     fn reserve_sysex(&mut self, _messages: usize, _bytes: usize) -> Result<()> {
         Ok(())
     }
+    /// Bound the processor's input parameter pool. Defaults to doing nothing, for
+    /// implementations whose input path does not run in this process.
+    fn reserve_input_parameters(&mut self, _queues: usize, _points: usize) -> Result<()> {
+        Ok(())
+    }
+    /// Input parameter writes refused by the bounded pool. Defaults to 0.
+    fn input_parameter_refusals(&self) -> u64 {
+        0
+    }
+    /// Pending host parameter changes dropped because the pending queue was full. Defaults to 0.
+    fn dropped_parameter_changes(&self) -> u64 {
+        0
+    }
     /// Bound the processor's output parameter pool. Defaults to doing nothing, for
     /// implementations whose output path does not run in this process.
     fn reserve_output_parameters(&mut self, _queues: usize, _points: usize) -> Result<()> {
@@ -1087,6 +1795,38 @@ pub(crate) trait PluginInternal: Send {
     /// Output parameter writes refused by the bounded pool. Defaults to 0.
     fn output_parameter_refusals(&self) -> u64 {
         0
+    }
+    /// Deliver staged processor output feedback and deferred audio-thread parameter updates to
+    /// `IEditController` on the control thread. Defaults to 0.
+    fn service_controller_feedback(&self) -> usize {
+        0
+    }
+    /// Independent host observer drain of coalesced processor-originated output parameter changes.
+    fn drain_output_parameter_changes(&self) -> Vec<(u32, f64)> {
+        Vec::new()
+    }
+    /// Drain coalesced latest values for one mirror source.
+    fn drain_parameter_mirror(
+        &self,
+        _source: ParameterFeedbackSource,
+    ) -> Vec<ParameterMirrorEntry> {
+        Vec::new()
+    }
+    /// Latest current-revision mirrored value for `id` across sources.
+    fn latest_parameter_value(&self, _id: u32) -> Option<ParameterMirrorEntry> {
+        None
+    }
+    /// Latest current-revision mirrored value for `id` in one specific source.
+    fn latest_parameter_value_for(
+        &self,
+        _source: ParameterFeedbackSource,
+        _id: u32,
+    ) -> Option<ParameterMirrorEntry> {
+        None
+    }
+    /// Overflow and revision statistics for the bounded parameter mirror.
+    fn parameter_mirror_stats(&self) -> ParameterMirrorStats {
+        ParameterMirrorStats::default()
     }
     /// Have `process` move the editor's gesture log into a buffer of `capacity`. Defaults to
     /// doing nothing, for implementations whose `process` does not run in this process; their
@@ -1140,6 +1880,23 @@ pub(crate) trait PluginInternal: Send {
             "per-note expression is not supported for this plugin".to_string(),
         ))
     }
+    /// Start a note with an explicit tuning offset in cents and return a per-voice [`NoteId`].
+    fn note_on_tuned(
+        &mut self,
+        channel: MidiChannel,
+        note: u8,
+        velocity: u8,
+        tuning_cents: f32,
+        sample_offset: i32,
+    ) -> Result<crate::midi::NoteId> {
+        if tuning_cents == 0.0 {
+            self.note_on(channel, note, velocity, sample_offset)
+        } else {
+            Err(Error::Other(
+                "tuned per-voice note-on is not supported for this plugin".to_string(),
+            ))
+        }
+    }
     /// Release a note started with [`Self::note_on`]. Default: unsupported.
     fn note_off(&mut self, _id: crate::midi::NoteId, _sample_offset: i32) -> Result<()> {
         Err(Error::Other(
@@ -1169,6 +1926,17 @@ pub(crate) trait PluginInternal: Send {
     }
     fn start_processing(&mut self) -> Result<()>;
     fn stop_processing(&mut self) -> Result<()>;
+    /// Reset DSP processing (`setProcessing(0)` then `setProcessing(1)`) and clear tracked note
+    /// obligations without calling control-thread-only `IComponent::setActive`.
+    fn reset_processing(&mut self) -> Result<()> {
+        Err(Error::Other(
+            "DSP reset is not supported for this plugin".to_string(),
+        ))
+    }
+    /// Number of deferred note-off obligations currently waiting for event-queue capacity.
+    fn pending_note_releases(&self) -> usize {
+        0
+    }
     fn has_editor(&self) -> bool;
     fn open_editor(&mut self, parent: *mut std::ffi::c_void) -> Result<()>;
     fn close_editor(&mut self) -> Result<()>;
@@ -1406,9 +2174,106 @@ pub(crate) trait PluginInternal: Send {
 }
 
 impl Plugin {
+    fn sync_live_info(&mut self) {
+        if let Some(info) = self.internal.as_ref().and_then(|i| i.live_info()) {
+            self.info = info;
+        }
+    }
+
     /// Get plugin information
     pub fn info(&self) -> &PluginInfo {
         &self.info
+    }
+
+    /// Query the plugin's live event (MIDI) input and output bus topology.
+    ///
+    /// Preserves every VST3 event bus index along with its live name, channel count, bus role
+    /// (`Main` vs `Aux`), raw flags, and current activation state. Re-query after
+    /// [`Self::set_bus_active`] or [`Self::service_host_requests`] (on `kIoChanged` /
+    /// `kIoTitlesChanged`).
+    pub fn event_bus_layout(&self) -> Result<EventBusLayout> {
+        self.internal
+            .as_ref()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .event_bus_layout()
+    }
+
+    /// Query the plugin's complete live audio and event bus topology.
+    ///
+    /// Combines per-bus live audio metadata (names, roles, speaker arrangements, activation)
+    /// and live event bus metadata without altering existing [`Self::audio_bus_layout`] or
+    /// [`Self::bus_arrangements`] APIs.
+    pub fn bus_topology(&self) -> Result<PluginBusTopology> {
+        self.internal
+            .as_ref()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .bus_topology()
+    }
+
+    /// Query live control/DSP capability and hosting-mode metadata without exposing raw COM
+    /// pointers.
+    pub fn capabilities(&self) -> Result<PluginCapabilities> {
+        self.internal
+            .as_ref()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .capabilities()
+    }
+
+    /// Build an owned live metadata snapshot (identity, bus topology, and capabilities).
+    ///
+    /// Call [`Self::refresh_metadata`] when you also want [`Self::info`] updated in place
+    /// after an IO restart or reconfiguration.
+    pub fn metadata(&self) -> Result<PluginMetadata> {
+        let internal = self
+            .internal
+            .as_ref()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?;
+        let info = internal.live_info().unwrap_or_else(|| self.info.clone());
+        let topology = internal.bus_topology()?;
+        let capabilities = internal.capabilities()?;
+        Ok(PluginMetadata {
+            info,
+            topology,
+            capabilities,
+        })
+    }
+
+    /// Refresh live metadata from the plugin after reconfiguration or IO restarts, updating
+    /// [`Self::info`] in place and returning the fresh owned [`PluginMetadata`] snapshot.
+    pub fn refresh_metadata(&mut self) -> Result<PluginMetadata> {
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .refresh_live_metadata()?;
+        self.sync_live_info();
+        self.metadata()
+    }
+
+    /// Observed editor availability without triggering a speculative `createView`.
+    ///
+    /// Under [`EditorProbePolicy::Lazy`], returns [`EditorCapability::Unprobed`] when an edit
+    /// controller exists but no view has been opened yet, transitioning to
+    /// [`EditorCapability::Supported`] after a successful [`Self::open_editor`] or
+    /// [`EditorCapability::Unsupported`] if `createView` returns null.
+    pub fn editor_capability(&self) -> EditorCapability {
+        self.internal
+            .as_ref()
+            .map_or(EditorCapability::Unsupported, |i| i.editor_capability())
+    }
+
+    /// Editor probe policy active for this loaded plugin.
+    pub fn editor_probe_policy(&self) -> EditorProbePolicy {
+        self.internal
+            .as_ref()
+            .map_or(EditorProbePolicy::ProbeOnLoad, |i| i.editor_probe_policy())
+    }
+
+    /// Whether the plugin's current active audio bus layout and negotiated sample precision
+    /// support zero-copy in-place processing via [`Self::process_planar_in_place`].
+    pub fn supports_in_place_processing(&self) -> bool {
+        self.internal
+            .as_ref()
+            .is_some_and(|i| i.supports_in_place_processing())
     }
 
     /// Current/retired class-id replacement mappings advertised by this plug-in.
@@ -1472,6 +2337,7 @@ impl Plugin {
 
         self.sample_rate = sample_rate;
         self.block_size = block_size;
+        self.sync_live_info();
         Ok(())
     }
 
@@ -1526,7 +2392,9 @@ impl Plugin {
         self.internal
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
-            .set_bus_arrangements(inputs, outputs)
+            .set_bus_arrangements(inputs, outputs)?;
+        self.sync_live_info();
+        Ok(())
     }
 
     /// Activate or deactivate a single bus on the plugin (`IComponent::activateBus`).
@@ -1561,7 +2429,9 @@ impl Plugin {
         self.internal
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
-            .set_bus_active(media_type, direction, bus_index, active)
+            .set_bus_active(media_type, direction, bus_index, active)?;
+        self.sync_live_info();
+        Ok(())
     }
 
     /// Get all parameters
@@ -1696,6 +2566,79 @@ impl Plugin {
             .transport_position()
     }
 
+    /// Supply the complete host-owned VST3 `ProcessContext` transport state for the next block.
+    ///
+    /// Covers bar position, time signature (including `1/32`), cycle/loop bounds,
+    /// playing/recording/cycle-active flags, negative preroll positions, and explicit `k*Valid`
+    /// flags, while keeping `continousTimeSamples` strictly monotonic across seeks, reverse
+    /// jumps, preroll, loop wraps, and split chunks.
+    ///
+    /// Allocation-free in-process and marshalled (including post-crash recovery replay) across
+    /// process isolation.
+    pub fn set_transport_state(&mut self, state: TransportState) -> Result<()> {
+        state.validate()?;
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".into()))?
+            .set_transport_state(state)
+    }
+
+    /// Read the host transport state scheduled for the next processing block.
+    pub fn transport_state(&self) -> Result<TransportState> {
+        self.internal
+            .as_ref()
+            .ok_or_else(|| Error::Other("Plugin not initialized".into()))?
+            .transport_state()
+    }
+
+    /// Monotonic `continousTimeSamples` counter advertised in the host `ProcessContext`.
+    ///
+    /// Advances by processed frames on every block/chunk regardless of playing state, seeks,
+    /// reverse/preroll positions, or loop wraps.
+    pub fn continuous_time_samples(&self) -> Result<i64> {
+        self.internal
+            .as_ref()
+            .ok_or_else(|| Error::Other("Plugin not initialized".into()))?
+            .continuous_time_samples()
+    }
+
+    /// Toggle the transport recording state (`kRecording`) in the host `ProcessContext` for the
+    /// next block. Works both in-process and across process isolation.
+    pub fn set_recording(&mut self, recording: bool) -> Result<()> {
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".into()))?
+            .set_recording(recording)
+    }
+
+    /// Configure the transport cycle/loop state (`kCycleActive`) and optional loop bounds
+    /// (`cycleStartMusic`..`cycleEndMusic`, `kCycleValid`) for the next block.
+    pub fn set_cycle(&mut self, active: bool, cycle: Option<TransportCycle>) -> Result<()> {
+        if let Some(cycle) = cycle {
+            cycle.validate()?;
+        }
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".into()))?
+            .set_cycle(active, cycle)
+    }
+
+    /// Set or clear the host-supplied bar start position (`barPositionMusic`, `kBarPositionValid`)
+    /// in quarter notes for the next block.
+    pub fn set_bar_position(&mut self, bar_position_music: Option<f64>) -> Result<()> {
+        if let Some(bar) = bar_position_music {
+            if !bar.is_finite() {
+                return Err(Error::InvalidParameter(
+                    "transport bar position must be finite".into(),
+                ));
+            }
+        }
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".into()))?
+            .set_bar_position(bar_position_music)
+    }
+
     /// Set a parameter value at a specific sample offset within the next process block.
     ///
     /// This is the sample-accurate building block for automation: call it once per
@@ -1718,6 +2661,53 @@ impl Plugin {
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
             .set_parameter_at(id, value, sample_offset)
+    }
+
+    /// Queue a bounded batch of sample-accurate parameter changes for the next process block.
+    ///
+    /// Admission is **all-or-nothing**: every entry is validated before any state is mutated
+    /// (`changes.len() <= MAX_PARAMETER_BATCH_SIZE`, every `value` finite and in `0.0..=1.0`,
+    /// every `sample_offset >= 0`), and if the plugin's bounded pending queue does not have room
+    /// for the entire batch an error is returned without partially applying any change.
+    ///
+    /// Reuses the existing parameter queue and prepared processing path (no second automation
+    /// pipeline) and marshals in a single IPC roundtrip under process isolation.
+    pub fn set_parameter_batch(&mut self, changes: &[ParameterChange]) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        if changes.len() > MAX_PARAMETER_BATCH_SIZE {
+            return Err(Error::InvalidParameter(format!(
+                "parameter batch length {} exceeds maximum {MAX_PARAMETER_BATCH_SIZE}",
+                changes.len()
+            )));
+        }
+        for (index, change) in changes.iter().enumerate() {
+            if !change.value.is_finite() || !(0.0..=1.0).contains(&change.value) {
+                return Err(Error::InvalidParameter(format!(
+                    "batch entry {index} (parameter {}): value {} is out of range [0.0, 1.0]",
+                    change.id, change.value
+                )));
+            }
+            if change.sample_offset < 0 {
+                return Err(Error::InvalidParameter(format!(
+                    "batch entry {index} (parameter {}): sample_offset {} must be non-negative",
+                    change.id, change.sample_offset
+                )));
+            }
+        }
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .set_parameter_batch(changes)?;
+
+        if let Some(ref callback) = self.parameter_change_callback {
+            for change in changes {
+                callback(change.id, change.value);
+            }
+        }
+
+        Ok(())
     }
 
     /// Audio-thread automation path: queue a processor point without invoking the controller
@@ -1760,27 +2750,18 @@ impl Plugin {
     }
 
     /// Change the transport time signature advertised to the plugin in the host
-    /// `ProcessContext` (`numerator`/`denominator`, e.g. `7, 8`), taking effect on the
+    /// `ProcessContext` (`numerator`/`denominator`, e.g. `7, 8` or `5, 32`), taking effect on the
     /// **next** processed block — even while the plugin is actively processing.
     ///
     /// `numerator` must be greater than `0` and `denominator` must be a power of two between
-    /// `1` and `16` (`1`, `2`, `4`, `8`, or `16`) — the standard note values a time signature
-    /// can denominate. Works both in-process and across process isolation.
+    /// `1` and `32` (`1`, `2`, `4`, `8`, `16`, or `32`) — the standard note values a VST3 time
+    /// signature can denominate. Works both in-process and across process isolation.
     pub fn set_time_signature(&mut self, numerator: i32, denominator: i32) -> Result<()> {
-        if numerator <= 0 {
-            return Err(Error::InvalidParameter(format!(
-                "time signature numerator must be positive, got {numerator}"
-            )));
-        }
-        if !matches!(denominator, 1 | 2 | 4 | 8 | 16) {
-            return Err(Error::InvalidParameter(format!(
-                "time signature denominator must be one of 1, 2, 4, 8, 16, got {denominator}"
-            )));
-        }
+        let ts = TimeSignature::new(numerator, denominator)?;
         self.internal
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
-            .set_time_signature(numerator, denominator)
+            .set_time_signature(ts.numerator, ts.denominator)
     }
 
     /// Toggle the transport playing state advertised to the plugin in the host
@@ -2023,10 +3004,27 @@ impl Plugin {
     /// [`Parameter::format_value`], which can only approximate without the plugin's
     /// internal mapping.
     pub fn format_parameter(&self, id: u32, normalized: f64) -> Result<String> {
+        if !normalized.is_finite() || !(0.0..=1.0).contains(&normalized) {
+            return Err(Error::InvalidParameter(format!(
+                "Value {normalized} is out of range [0.0, 1.0]"
+            )));
+        }
         self.internal
             .as_ref()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
             .format_parameter(id, normalized)
+    }
+
+    /// Parse a human-readable display string into a normalized parameter value (`0.0..=1.0`)
+    /// using the plugin's `IEditController::getParamValueByString`.
+    ///
+    /// Rejects strings containing NUL characters, plugin parse failures, and non-finite or
+    /// out-of-range values returned by a plugin.
+    pub fn parse_parameter(&self, id: u32, text: &str) -> Result<f64> {
+        self.internal
+            .as_ref()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .parse_parameter(id, text)
     }
 
     /// Set a parameter by name
@@ -2060,6 +3058,45 @@ impl Plugin {
             velocity,
         };
         self.send_midi_event(event)
+    }
+
+    /// Send a key-based VST3 note-on carrying an explicit microtonal tuning offset in cents
+    /// (`NoteOnEvent::tuning`, where `1.0` = +1 cent, `-1.0` = -1 cent).
+    ///
+    /// Retains ordinary key-based (`noteId = -1`) release semantics: pair with
+    /// [`send_midi_note_off`](Self::send_midi_note_off) (or [`MidiEvent::NoteOff`]), and
+    /// overlapping tuned notes on the same key are each accounted for until released or cleared by
+    /// [`midi_panic`](Self::midi_panic). For per-voice note IDs with independent releases, use
+    /// [`note_on_tuned`](Self::note_on_tuned).
+    ///
+    /// Works both in-process and across process isolation.
+    pub fn send_midi_note_tuned(
+        &mut self,
+        note: u8,
+        velocity: u8,
+        channel: MidiChannel,
+        tuning_cents: f32,
+    ) -> Result<()> {
+        self.send_midi_note_tuned_at(note, velocity, channel, tuning_cents, 0)
+    }
+
+    /// [`send_midi_note_tuned`](Self::send_midi_note_tuned) scheduled at a sample offset within
+    /// the next block.
+    pub fn send_midi_note_tuned_at(
+        &mut self,
+        note: u8,
+        velocity: u8,
+        channel: MidiChannel,
+        tuning_cents: f32,
+        sample_offset: i32,
+    ) -> Result<()> {
+        validate_note(note)?;
+        validate_velocity(velocity)?;
+        let tuning_cents = crate::midi::validate_note_tuning_cents(tuning_cents)?;
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .send_midi_note_tuned_at(note, velocity, channel, tuning_cents, sample_offset)
     }
 
     /// Send a MIDI note off event
@@ -2154,6 +3191,37 @@ impl Plugin {
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
             .reserve_sysex(messages, bytes)
+    }
+
+    /// Preallocate the queues the host populates in `inputParameterChanges`, `queues` of them
+    /// with `points` points each, and stop them growing.
+    ///
+    /// Same-offset writes coalesce in place without consuming extra slots. Distinct offsets past
+    /// `points` on one parameter, or distinct parameters past `queues` in one block, are refused
+    /// without allocating and counted in [`input_parameter_refusals`](Self::input_parameter_refusals).
+    /// Call before the audio thread runs; a later call replaces the pool. An isolated plugin
+    /// reserves nothing.
+    pub fn reserve_input_parameters(&mut self, queues: usize, points: usize) -> Result<()> {
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .reserve_input_parameters(queues, points)
+    }
+
+    /// How many input parameter writes the bounded pool created by
+    /// [`reserve_input_parameters`](Self::reserve_input_parameters) has refused since load.
+    pub fn input_parameter_refusals(&self) -> u64 {
+        self.internal
+            .as_ref()
+            .map_or(0, |internal| internal.input_parameter_refusals())
+    }
+
+    /// How many pending host parameter changes were dropped because the bounded pending queue
+    /// was full before a block drained it.
+    pub fn dropped_parameter_changes(&self) -> u64 {
+        self.internal
+            .as_ref()
+            .map_or(0, |internal| internal.dropped_parameter_changes())
     }
 
     /// Preallocate the queues the processor writes `outputParameterChanges` into, `queues` of
@@ -2288,12 +3356,42 @@ impl Plugin {
         velocity: u8,
         sample_offset: i32,
     ) -> Result<crate::midi::NoteId> {
+        self.note_on_tuned_at(channel, note, velocity, 0.0, sample_offset)
+    }
+
+    /// Start a per-voice note with an explicit VST3 `NoteOnEvent::tuning` offset in cents and
+    /// return its unique [`NoteId`](crate::midi::NoteId).
+    ///
+    /// Overlapping tuned notes on the same MIDI key receive distinct `NoteId`s and retain exact
+    /// release obligations (carrying channel, pitch, note id, and tuning on `NoteOffEvent`) for
+    /// both [`note_off`](Self::note_off) and [`midi_panic`](Self::midi_panic). Works both
+    /// in-process and across process isolation.
+    pub fn note_on_tuned(
+        &mut self,
+        channel: MidiChannel,
+        note: u8,
+        velocity: u8,
+        tuning_cents: f32,
+    ) -> Result<crate::midi::NoteId> {
+        self.note_on_tuned_at(channel, note, velocity, tuning_cents, 0)
+    }
+
+    /// [`note_on_tuned`](Self::note_on_tuned) scheduled at a sample offset within the next block.
+    pub fn note_on_tuned_at(
+        &mut self,
+        channel: MidiChannel,
+        note: u8,
+        velocity: u8,
+        tuning_cents: f32,
+        sample_offset: i32,
+    ) -> Result<crate::midi::NoteId> {
         validate_note(note)?;
         validate_velocity(velocity)?;
+        let tuning_cents = crate::midi::validate_note_tuning_cents(tuning_cents)?;
         self.internal
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
-            .note_on(channel, note, velocity, sample_offset)
+            .note_on_tuned(channel, note, velocity, tuning_cents, sample_offset)
     }
 
     /// Release a note started with [`note_on`](Self::note_on).
@@ -2381,6 +3479,34 @@ impl Plugin {
         Ok(())
     }
 
+    /// Reset DSP processing (`setProcessing(0)` followed by `setProcessing(1)` when running) and
+    /// clear all tracked note-release obligations and queued input events, **without** calling
+    /// control-thread-only `IComponent::setActive`.
+    ///
+    /// Safe to invoke on the audio thread as a hard voice/tail reset when a panic or transport
+    /// cut needs to clear internal DSP state cleanly. Works both in-process and across process
+    /// isolation.
+    pub fn reset_processing(&mut self) -> Result<()> {
+        let result = self
+            .internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .reset_processing();
+        if result.is_err() && self.is_processing {
+            self.is_processing = false;
+        }
+        result
+    }
+
+    /// Number of deferred note-off obligations currently waiting to flush into the plugin's
+    /// bounded input event list. Zero in steady state; nonzero only while a saturated input
+    /// event queue is draining deferred releases across blocks.
+    pub fn pending_note_releases(&self) -> usize {
+        self.internal
+            .as_ref()
+            .map_or(0, |internal| internal.pending_note_releases())
+    }
+
     /// Process audio buffers.
     ///
     /// # Thread safety
@@ -2458,6 +3584,61 @@ impl Plugin {
         Ok(())
     }
 
+    /// Process borrowed bus-aware planar audio slices through the prepared processing engine.
+    ///
+    /// Unlike [`Self::process_bus_audio`], callers borrow their own planar channel slices
+    /// (`&[f32]` inputs, `&mut [f32]` outputs) without allocating owned `Vec<Vec<f32>>` wrappers.
+    /// Active `f32` outputs are wired directly to the caller's `&mut [f32]` slices with zero
+    /// output copy, while inputs are copied into internal storage so immutable `&[f32]` slices
+    /// remain protected even against misbehaving plugins and `f64`-only processors convert
+    /// transparently. Inactive buses always point to independent internal scratch buffers, and
+    /// `num_samples == 0` performs a VST3 zero-frame event/parameter flush.
+    pub fn process_planar(&mut self, buffers: &mut PlanarAudioBuffers<'_, '_, '_>) -> Result<()> {
+        if !self.is_processing {
+            return Err(Error::NotProcessing);
+        }
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .process_planar(buffers)?;
+        if let Ok(mut levels) = self.audio_levels.lock() {
+            levels.update_from_planar_outputs(buffers.outputs, buffers.num_samples);
+            if let Some(ref callback) = self.audio_callback {
+                callback(&levels);
+            }
+        }
+        Ok(())
+    }
+
+    /// Process borrowed planar audio slices in place through the prepared processing engine.
+    ///
+    /// Each bus `i` in `buffers.buses` serves as both input bus `i` and output bus `i`; any
+    /// additional read-only input buses (such as sidechains) are supplied in
+    /// `buffers.aux_inputs`. True zero-copy in-place processing is used in-process ONLY when
+    /// compatible bus shapes, `f32` sample precision, and Rust's exclusive `&mut [f32]`
+    /// aliasing contracts are all satisfied — inactive buses still use independent scratch
+    /// buffers, `f64`-only processors fall back safely through internal `f64` buffers, and
+    /// mismatched bus shapes return an error instead of risking UB.
+    pub fn process_planar_in_place(
+        &mut self,
+        buffers: &mut PlanarInPlaceBuffers<'_, '_, '_>,
+    ) -> Result<()> {
+        if !self.is_processing {
+            return Err(Error::NotProcessing);
+        }
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .process_planar_in_place(buffers)?;
+        if let Ok(mut levels) = self.audio_levels.lock() {
+            levels.update_from_planar_in_place(buffers.buses, buffers.num_samples);
+            if let Some(ref callback) = self.audio_callback {
+                callback(&levels);
+            }
+        }
+        Ok(())
+    }
+
     /// Get current output levels.
     ///
     /// Recovers automatically if the audio thread panicked while holding the lock
@@ -2506,7 +3687,13 @@ impl Plugin {
         self.audio_callback = Some(Box::new(callback));
     }
 
-    /// Check if the plugin has an editor GUI
+    /// Check if the plugin has a confirmed editor GUI.
+    ///
+    /// Under the default [`EditorProbePolicy::ProbeOnLoad`], this returns the load-time probe
+    /// result (or probes `createView("editor")` if uncached). Under [`EditorProbePolicy::Lazy`],
+    /// this **never** calls `createView`: it returns `false` while [`Self::editor_capability`]
+    /// is [`EditorCapability::Unprobed`], and `true` only once an editor has been successfully
+    /// opened via [`Self::open_editor`].
     pub fn has_editor(&self) -> bool {
         self.internal
             .as_ref()
@@ -2514,12 +3701,20 @@ impl Plugin {
             .unwrap_or(false)
     }
 
-    /// Open the plugin editor window
+    /// Open the plugin editor window.
+    ///
+    /// Under [`EditorProbePolicy::Lazy`], this is the **only** call that invokes
+    /// `IEditController::createView`; sizing comes from the attached view via
+    /// [`Self::attached_editor_size`] / [`Self::get_editor_size`]. On success, editor
+    /// capability transitions to [`EditorCapability::Supported`] and [`PluginInfo::has_gui`]
+    /// becomes `true`.
     pub fn open_editor(&mut self, parent: WindowHandle) -> Result<()> {
         self.internal
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
-            .open_editor(parent.0)
+            .open_editor(parent.0)?;
+        self.sync_live_info();
+        Ok(())
     }
 
     /// Drive the Linux `IRunLoop` services (timers and file-descriptor
@@ -2544,8 +3739,12 @@ impl Plugin {
 
     /// Get the preferred editor size.
     ///
-    /// When no editor is open, this may create and immediately release a temporary view. For a
-    /// query guaranteed not to instantiate a view, use [`Self::attached_editor_size`].
+    /// When an editor is open, returns the attached view's size without creating a new view.
+    /// When no editor is open:
+    /// - Under [`EditorProbePolicy::ProbeOnLoad`] (default), creates and immediately releases a
+    ///   temporary view to query its size.
+    /// - Under [`EditorProbePolicy::Lazy`], returns an error rather than creating a throwaway
+    ///   view; open the editor first and query [`Self::attached_editor_size`].
     pub fn get_editor_size(&self) -> Result<(i32, i32)> {
         self.internal
             .as_ref()
@@ -2588,10 +3787,11 @@ impl Plugin {
 
     /// Whether the plugin editor accepts host-driven resize requests.
     ///
-    /// With an editor open this reads the live view. With no editor open it has to *create* a
-    /// throwaway view to ask. View creation can take seconds for some plugins, so cache the
-    /// answer rather than calling it per UI frame, or use [`Self::attached_editor_can_resize`]
-    /// when only an already-open editor should be inspected.
+    /// With an editor open this reads the live view. With no editor open:
+    /// - Under [`EditorProbePolicy::ProbeOnLoad`] (default), creates and releases a throwaway
+    ///   view to ask; cache the answer rather than calling it per UI frame.
+    /// - Under [`EditorProbePolicy::Lazy`], returns `false` without creating a view; inspect
+    ///   [`Self::attached_editor_can_resize`] after opening the editor.
     pub fn editor_can_resize(&self) -> bool {
         self.internal
             .as_ref()
@@ -2660,6 +3860,69 @@ impl Plugin {
             .unwrap_or_default()
     }
 
+    /// Deliver staged processor `outputParameterChanges` feedback and deferred audio-thread
+    /// parameter updates to the plugin's own `IEditController::setParamNormalized` on the
+    /// control thread, returning how many updates were applied.
+    ///
+    /// No-op off the control thread. Output feedback delivered to the controller remains visible
+    /// to independent host observers via [`Self::drain_output_parameter_changes`] and never
+    /// becomes an editor automation gesture.
+    pub fn service_controller_feedback(&self) -> usize {
+        self.internal
+            .as_ref()
+            .map_or(0, |i| i.service_controller_feedback())
+    }
+
+    /// Drain coalesced processor-originated `outputParameterChanges` feedback for host
+    /// observers, independently of controller delivery ([`Self::service_controller_feedback`] /
+    /// [`ControlLink::service`]) and explicit editor gestures ([`Self::take_parameter_edits`]).
+    pub fn drain_output_parameter_changes(&self) -> Vec<(u32, f64)> {
+        self.internal
+            .as_ref()
+            .map(|i| i.drain_output_parameter_changes())
+            .unwrap_or_default()
+    }
+
+    /// Drain coalesced latest values for one [`ParameterFeedbackSource`] from the bounded
+    /// parameter mirror.
+    pub fn drain_parameter_mirror(
+        &self,
+        source: ParameterFeedbackSource,
+    ) -> Vec<ParameterMirrorEntry> {
+        self.internal
+            .as_ref()
+            .map(|i| i.drain_parameter_mirror(source))
+            .unwrap_or_default()
+    }
+
+    /// Read the latest current-revision mirrored value for parameter `id` across all sources,
+    /// preferring the newest write generation.
+    pub fn latest_parameter_value(&self, id: u32) -> Option<ParameterMirrorEntry> {
+        self.internal
+            .as_ref()
+            .and_then(|i| i.latest_parameter_value(id))
+    }
+
+    /// Read the latest current-revision mirrored value for parameter `id` from one specific
+    /// [`ParameterFeedbackSource`].
+    pub fn latest_parameter_value_for(
+        &self,
+        source: ParameterFeedbackSource,
+        id: u32,
+    ) -> Option<ParameterMirrorEntry> {
+        self.internal
+            .as_ref()
+            .and_then(|i| i.latest_parameter_value_for(source, id))
+    }
+
+    /// Return revision, generation, and overflow statistics for the bounded parameter mirror.
+    pub fn parameter_mirror_stats(&self) -> ParameterMirrorStats {
+        self.internal
+            .as_ref()
+            .map(|i| i.parameter_mirror_stats())
+            .unwrap_or_default()
+    }
+
     /// Drain the ordered log of parameter-edit gestures the plugin's editor has reported since
     /// the last call.
     ///
@@ -2686,12 +3949,14 @@ impl Plugin {
             .unwrap_or_default()
     }
 
-    /// Dispatch and drain blocks sent through VST3's `IDataExchangeHandler`.
+    /// Diagnostic drain for blocks sent through VST3's `IDataExchangeHandler`.
     ///
-    /// Call this regularly on the plug-in's control/UI thread. Queues whose controller requested
-    /// background dispatch are delivered automatically, but their owned snapshots are drained
-    /// here too. Storage is bounded; when the host-side snapshot sink is full, newer snapshots
-    /// are dropped while controller delivery continues.
+    /// Ordinary foreground controller delivery already runs automatically (with bounded per-tick
+    /// work and without diagnostic copies) inside [`Self::service_host_requests`] and
+    /// [`ControlLink::service`]. Call this method on the plug-in's control/UI thread when you
+    /// also want owned copies of pending foreground blocks or buffered background snapshots for
+    /// inspection/testing. Storage is bounded; when the host-side snapshot sink is full, oldest
+    /// snapshots are dropped while controller delivery continues.
     pub fn take_data_exchange_blocks(&mut self) -> Vec<DataExchangeBlock> {
         self.internal
             .as_mut()
@@ -2767,12 +4032,13 @@ impl Plugin {
         }
     }
 
-    /// Service pending restart requests on the caller's control thread.
+    /// Service pending host requests on the caller's control thread.
     ///
     /// First delivers the component↔controller messages the plugin sent from other threads
-    /// since the last call (they wait in a bounded queue until then), so a restart the
-    /// controller raises in answer to one is included in the returned flags. Call it each UI
-    /// tick. See `docs/explanation/threading.md`.
+    /// since the last call (they wait in a bounded queue until then) and pumps a bounded batch
+    /// of foreground VST3 Data Exchange blocks without diagnostic-copy overhead, so any restart
+    /// the controller raises in answer to either is included in the returned flags. Call it each
+    /// UI tick. See `docs/explanation/threading.md`.
     ///
     /// Latency and I/O requests are applied through the required stop/deactivate/reactivate
     /// lifecycle. The returned flags still describe every request; in particular,
@@ -2780,10 +4046,13 @@ impl Plugin {
     /// A latency or IO restart [`ControlLink::take_restart_flags`] took is applied here too,
     /// though it is not returned again: the link reported it.
     pub fn service_host_requests(&mut self) -> Result<RestartFlags> {
-        self.internal
+        let flags = self
+            .internal
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
-            .service_host_requests()
+            .service_host_requests()?;
+        self.sync_live_info();
+        Ok(flags)
     }
 
     /// Take the MIDI events the plugin has emitted (e.g. from an arpeggiator or MPE
@@ -3206,9 +4475,10 @@ fn validate_plugin_event(event: &PluginEvent) -> Result<()> {
             validate_channel(*channel)?;
             validate_pitch(*pitch)?;
             validate_normalized("note velocity", f64::from(*velocity))?;
-            if !tuning.is_finite() || *length < 0 {
+            crate::midi::validate_note_tuning_cents(*tuning)?;
+            if *length < 0 {
                 return Err(Error::MidiError(
-                    "note tuning must be finite and length non-negative".to_string(),
+                    "note length must be non-negative".to_string(),
                 ));
             }
             Ok(())
@@ -3223,11 +4493,7 @@ fn validate_plugin_event(event: &PluginEvent) -> Result<()> {
             validate_channel(*channel)?;
             validate_pitch(*pitch)?;
             validate_normalized("note-off velocity", f64::from(*velocity))?;
-            if !tuning.is_finite() {
-                return Err(Error::MidiError(
-                    "note-off tuning must be finite".to_string(),
-                ));
-            }
+            crate::midi::validate_note_tuning_cents(*tuning)?;
             Ok(())
         }
         PluginEventData::Data { data_type, bytes } => {
@@ -3946,5 +5212,40 @@ mod vstpreset_tests {
         let mut bytes = encode_state_snapshot(&snapshot).expect("encode");
         bytes[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_state_snapshot(&bytes).is_err());
+    }
+}
+
+#[cfg(test)]
+mod restart_flag_tests {
+    use super::RestartFlags;
+    use vst3::Steinberg::Vst::RestartFlags_ as Flags;
+
+    #[test]
+    fn exposes_every_vst3_restart_flag() {
+        let bits = Flags::kReloadComponent
+            | Flags::kIoChanged
+            | Flags::kParamValuesChanged
+            | Flags::kLatencyChanged
+            | Flags::kParamTitlesChanged
+            | Flags::kMidiCCAssignmentChanged
+            | Flags::kNoteExpressionChanged
+            | Flags::kIoTitlesChanged
+            | Flags::kPrefetchableSupportChanged
+            | Flags::kRoutingInfoChanged
+            | Flags::kKeyswitchChanged
+            | Flags::kParamIDMappingChanged;
+        let flags = RestartFlags::from_bits(bits);
+        assert!(flags.reload_component());
+        assert!(flags.io_changed());
+        assert!(flags.param_values_changed());
+        assert!(flags.latency_changed());
+        assert!(flags.param_titles_changed());
+        assert!(flags.midi_cc_assignment_changed());
+        assert!(flags.note_expression_changed());
+        assert!(flags.io_titles_changed());
+        assert!(flags.prefetchable_support_changed());
+        assert!(flags.routing_info_changed());
+        assert!(flags.keyswitch_changed());
+        assert!(flags.param_id_mapping_changed());
     }
 }

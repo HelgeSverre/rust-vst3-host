@@ -110,3 +110,28 @@ fn test_cc_constants() {
     assert_eq!(cc::ALL_NOTES_OFF, 123);
     assert_eq!(cc::ALL_SOUNDS_OFF, 120);
 }
+
+#[test]
+fn test_note_tuning_cents_validation() {
+    assert!(is_valid_note_tuning_cents(0.0));
+    assert!(is_valid_note_tuning_cents(50.0));
+    assert!(is_valid_note_tuning_cents(-50.0));
+    assert!(is_valid_note_tuning_cents(MAX_NOTE_TUNING_CENTS));
+    assert!(is_valid_note_tuning_cents(-MAX_NOTE_TUNING_CENTS));
+    assert_eq!(validate_note_tuning_cents(-0.0).unwrap().to_bits(), 0);
+    assert_eq!(validate_note_tuning_cents(31.25).unwrap(), 31.25);
+
+    for bad in [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        MAX_NOTE_TUNING_CENTS + 1.0,
+        -MAX_NOTE_TUNING_CENTS - 1.0,
+    ] {
+        assert!(!is_valid_note_tuning_cents(bad));
+        assert!(matches!(
+            validate_note_tuning_cents(bad),
+            Err(vst3_host::Error::MidiError(_))
+        ));
+    }
+}

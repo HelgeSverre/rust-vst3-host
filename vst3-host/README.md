@@ -79,7 +79,8 @@ Guide: [Discover installed plugins](https://github.com/HelgeSverre/rust-vst3-hos
 ### Read and set parameters
 
 Parameter values are normalized to `0.0..=1.0`. `format_parameter` renders a value the way the
-plugin's own UI shows it.
+plugin's own UI shows it, `parse_parameter` parses display text back to a normalized value, and
+`Parameter::is_list` identifies discrete list parameters (`kIsList`).
 
 ```rust
 use vst3_host::simple;
@@ -124,8 +125,10 @@ MIDI the plugin emits is available from `take_output_midi`. Guide: [Send MIDI](h
 
 ### Automate with sample accuracy
 
-`set_parameter_at` applies a value at a frame offset inside the next block, so automation does
-not quantize to block boundaries.
+`set_parameter_at` applies a value at a frame offset inside the next block, and
+`set_parameter_batch` applies a bounded slice of `(id, value, sample_offset)` changes atomically
+(including a single IPC round trip under process isolation), so automation does not quantize to
+block boundaries.
 
 ```rust
 plugin.start_processing()?;
@@ -172,8 +175,11 @@ Guide: [Save and restore plugin state](https://github.com/HelgeSverre/rust-vst3-
 
 ### Contain plugin crashes
 
-With process isolation the plugin runs in a `vst3-host-helper` child process. `Plugin` is the
-same type either way; calls cross the process boundary over IPC.
+With process isolation the plugin runs in a `vst3-host-helper` child process (or re-execs your
+own signed application binary via `self_hosted_helper()` + `maybe_run_helper_from_args()`).
+`Plugin` is the same type either way; control calls cross a version-negotiated JSON pipe and
+audio can optionally use the bounded zero-allocation shared-memory transport
+(`with_realtime_ipc(true)`).
 
 ```rust
 use vst3_host::{Error, Vst3Host};
@@ -198,12 +204,18 @@ use vst3_host::{simple, PluginWindow};
 let plugin = Arc::new(Mutex::new(simple::load_plugin("/Library/Audio/Plug-Ins/VST3/Dexed.vst3")?));
 let mut window = PluginWindow::new(plugin.clone());
 window.open()?;      // creates a native window and attaches the plugin's editor
-// ... run your event loop ...
+// Each UI frame: window.service_platform_events()?;
 window.close();      // also runs on drop
 ```
 
-With the `egui-widgets` feature, `EmbeddedEditor` places the editor inside an egui window
-instead of a separate one. Guide: [Open or embed a plugin editor](https://github.com/HelgeSverre/rust-vst3-host/blob/main/docs/how-to/open-plugin-editor.md).
+Call `service_platform_events()` once per frame while open to apply plugin-initiated resizes,
+Windows DPI/timer events, and Linux/X11 `WM_DELETE_WINDOW` and XEmbed events. To avoid
+speculative `createView` calls during load/discovery for sensitive plugins, opt into
+`Vst3Host::builder().probe_editor_on_load(false)`.
+
+With the `native-embed` feature (no `egui` required; implied by `egui-widgets`), `EmbeddedEditor`
+places the editor inside any `raw-window-handle` host window with focus, visibility, and keyboard
+ownership helpers. Guide: [Open or embed a plugin editor](https://github.com/HelgeSverre/rust-vst3-host/blob/main/docs/how-to/open-plugin-editor.md).
 
 ### Play without a lock on the audio thread
 
@@ -258,9 +270,9 @@ The [architecture guide](https://github.com/HelgeSverre/rust-vst3-host/blob/main
 | | macOS | Windows | Linux |
 | --- | --- | --- | --- |
 | Load plugins, process audio | Exercised against third-party plugins | CI with the bundled test synth | CI with the bundled test synth |
-| `PluginWindow` (standalone editor) | Yes | Win32 | X11 (Wayland handles return an error) |
-| `EmbeddedEditor` (egui) | Yes | Implemented, not covered by CI | Implemented (X11), not covered by CI |
-| Process isolation | Exercised | Not exercised | Not exercised |
+| `PluginWindow` (standalone editor) | Yes | Win32 (per-monitor DPI & timer servicing) | X11/XCB with XEmbed 0.5 & `IRunLoop` (Wayland returns an error) |
+| `EmbeddedEditor` (native) | Yes | Implemented, not covered by CI | Implemented (X11), not covered by CI |
+| Process isolation (incl. editors & SHM RT IPC) | Exercised (incl. TestSynth editor + SHM) | Helper editors & SHM implemented, cross-compile verified | Exercised under Xvfb (incl. TestSynth editor + SHM) |
 
 Default scan folders: macOS `/Library/Audio/Plug-Ins/VST3` and `~/Library/Audio/Plug-Ins/VST3`;
 Windows `C:\Program Files\Common Files\VST3`; Linux `/usr/lib/vst3`, `/usr/local/lib/vst3`
@@ -271,8 +283,9 @@ and `~/.vst3`. Details and build requirements: [Platform support](https://github
 | Feature | Default | Enables |
 | --- | --- | --- |
 | `cpal-backend` | yes | `CpalBackend`, `simple::play`, `Vst3Host::play` and `play_realtime` |
-| `process-isolation` | yes | Out-of-process hosting and the `vst3-host-helper` binary |
-| `egui-widgets` | no | `EmbeddedEditor` (requires Rust 1.92 or newer) |
+| `process-isolation` | yes | Out-of-process hosting, `realtime_ipc` shared-memory transport, self-reexec helper runtime, and the `vst3-host-helper` binary |
+| `native-embed` | no | `EmbeddedEditor`, `EditorRect`, `EditorFocusController` via `raw-window-handle` (MSRV 1.85 compatible) |
+| `egui-widgets` | no | Optional `egui` integration (implies `native-embed`; requires Rust 1.92 or newer) |
 | `midi-input` | no | `midi_input`: bind a hardware or virtual MIDI port to a running stream |
 
 Turn off the defaults with `default-features = false` and supply your own

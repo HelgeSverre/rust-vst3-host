@@ -6,7 +6,7 @@
 use crate::error::{Error, Result};
 use crate::plugin::{ControlLink, Plugin};
 #[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(target_os = "linux")]
 use xcb::Xid;
@@ -20,13 +20,14 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
 #[cfg(target_os = "windows")]
 use winapi::{
-    shared::minwindef::{LPARAM, LRESULT, UINT, WPARAM},
+    shared::minwindef::{BOOL, DWORD, FARPROC, LPARAM, LRESULT, UINT, WPARAM},
     shared::windef::{HWND, RECT},
-    um::libloaderapi::GetModuleHandleW,
+    um::libloaderapi::{GetModuleHandleW, GetProcAddress},
     um::winuser::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, RegisterClassExW,
-        SetWindowPos, ShowWindow, UpdateWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WM_CLOSE, WM_DPICHANGED, WNDCLASSEXW,
+        AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        LoadCursorW, PeekMessageW, RegisterClassExW, SetWindowPos, ShowWindow, UpdateWindow,
+        CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW, MSG, PM_REMOVE, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WM_CLOSE, WM_DPICHANGED, WM_TIMER, WNDCLASSEXW,
         WS_OVERLAPPEDWINDOW,
     },
 };
@@ -38,6 +39,203 @@ const EDITOR_PLACEHOLDER_SIZE: (i32, i32) = (800, 600);
 #[cfg(any(test, target_os = "windows"))]
 fn dpi_scale_factor(dpi: u32) -> Option<f32> {
     (dpi > 0).then_some(dpi as f32 / 96.0)
+}
+
+/// Maximum number of `WM_TIMER` messages drained per [`PluginWindow::service_platform_events`]
+/// call on Windows. Bounding the batch keeps plugin animations alive under continuous host repaint
+/// without allowing a short-interval timer to spin the UI thread indefinitely.
+#[cfg(any(test, target_os = "windows"))]
+const MAX_WINDOWS_TIMERS_PER_SERVICE: usize = 16;
+
+/// Platform-neutral mirror of Win32 `RECT` used to unit-test DPI chrome adjustment logic on all
+/// targets.
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl WindowRect {
+    const fn from_client_size(width: i32, height: i32) -> Self {
+        Self {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        }
+    }
+
+    const fn dimensions(self) -> (i32, i32) {
+        (
+            self.right.saturating_sub(self.left),
+            self.bottom.saturating_sub(self.top),
+        )
+    }
+}
+
+/// Compute outer window dimensions `(width, height)` for a client area of
+/// `(client_width, client_height)`, preferring `adjust_for_dpi` when both a valid non-zero DPI
+/// and the DPI-aware API are available, and falling back to `adjust_legacy` otherwise.
+#[cfg(any(test, target_os = "windows"))]
+fn compute_adjusted_window_size(
+    client_width: i32,
+    client_height: i32,
+    dpi: Option<u32>,
+    adjust_for_dpi: Option<impl FnOnce(&mut WindowRect, u32) -> bool>,
+    adjust_legacy: impl FnOnce(&mut WindowRect) -> bool,
+) -> (i32, i32) {
+    let mut rect = WindowRect::from_client_size(client_width, client_height);
+    let adjusted_with_dpi = match (dpi.filter(|&d| d > 0), adjust_for_dpi) {
+        (Some(valid_dpi), Some(adjust)) => adjust(&mut rect, valid_dpi),
+        _ => false,
+    };
+    if !adjusted_with_dpi {
+        // Reset in case a failing DPI call mutated `rect` before returning failure.
+        rect = WindowRect::from_client_size(client_width, client_height);
+        let _ = adjust_legacy(&mut rect);
+    }
+    rect.dimensions()
+}
+
+/// Drain and dispatch at most `max_messages` items from `poll_next`.
+#[cfg(any(test, target_os = "windows"))]
+fn drain_bounded_batch<T>(
+    max_messages: usize,
+    mut poll_next: impl FnMut() -> Option<T>,
+    mut dispatch: impl FnMut(T),
+) -> usize {
+    let mut dispatched = 0;
+    while dispatched < max_messages {
+        let Some(item) = poll_next() else {
+            break;
+        };
+        dispatch(item);
+        dispatched += 1;
+    }
+    dispatched
+}
+
+#[cfg(target_os = "windows")]
+type AdjustWindowRectExForDpiFn =
+    unsafe extern "system" fn(*mut RECT, DWORD, BOOL, DWORD, UINT) -> BOOL;
+
+#[cfg(target_os = "windows")]
+type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> UINT;
+
+#[cfg(target_os = "windows")]
+type GetDpiForSystemFn = unsafe extern "system" fn() -> UINT;
+
+/// Dynamically resolve an optional export from `user32.dll`.
+///
+/// # Safety
+///
+/// Caller must ensure `F` matches the exact `extern "system"` ABI of the exported symbol `name`.
+#[cfg(target_os = "windows")]
+unsafe fn resolve_user32_proc<F: Copy>(name: &std::ffi::CStr) -> Option<F> {
+    let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+    let module = GetModuleHandleW(user32.as_ptr());
+    if module.is_null() {
+        return None;
+    }
+    let sym = GetProcAddress(module, name.as_ptr());
+    if sym.is_null() {
+        None
+    } else {
+        Some(std::mem::transmute_copy::<FARPROC, F>(&sym))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_adjust_window_rect_ex_for_dpi() -> Option<AdjustWindowRectExForDpiFn> {
+    static PROC: std::sync::OnceLock<Option<AdjustWindowRectExForDpiFn>> =
+        std::sync::OnceLock::new();
+    *PROC.get_or_init(|| {
+        // SAFETY: `user32.dll!AdjustWindowRectExForDpi` matches `AdjustWindowRectExForDpiFn`.
+        unsafe { resolve_user32_proc(c"AdjustWindowRectExForDpi") }
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn window_dpi(hwnd: HWND) -> Option<u32> {
+    static PROC: std::sync::OnceLock<Option<GetDpiForWindowFn>> = std::sync::OnceLock::new();
+    let func = *PROC.get_or_init(|| {
+        // SAFETY: `user32.dll!GetDpiForWindow` matches `GetDpiForWindowFn`.
+        unsafe { resolve_user32_proc(c"GetDpiForWindow") }
+    });
+    let dpi = func.map(|f| unsafe { f(hwnd) }).unwrap_or(0);
+    (dpi > 0).then_some(dpi)
+}
+
+#[cfg(target_os = "windows")]
+fn system_dpi() -> Option<u32> {
+    static PROC: std::sync::OnceLock<Option<GetDpiForSystemFn>> = std::sync::OnceLock::new();
+    let func = *PROC.get_or_init(|| {
+        // SAFETY: `user32.dll!GetDpiForSystem` matches `GetDpiForSystemFn`.
+        unsafe { resolve_user32_proc(c"GetDpiForSystem") }
+    });
+    let dpi = func.map(|f| unsafe { f() }).unwrap_or(0);
+    (dpi > 0).then_some(dpi)
+}
+
+/// Compute the outer window frame size for a client area of `width x height` at `dpi`, using
+/// `AdjustWindowRectExForDpi` when available on the host OS and gracefully falling back to
+/// `AdjustWindowRectEx` on older Windows releases.
+#[cfg(target_os = "windows")]
+fn adjust_window_size_for_dpi(
+    width: i32,
+    height: i32,
+    style: DWORD,
+    ex_style: DWORD,
+    dpi: Option<u32>,
+) -> (i32, i32) {
+    let dpi_proc = resolve_adjust_window_rect_ex_for_dpi();
+    compute_adjusted_window_size(
+        width,
+        height,
+        dpi,
+        dpi_proc.map(|adjust_for_dpi| {
+            move |rect: &mut WindowRect, valid_dpi: u32| {
+                let mut win_rect = RECT {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                };
+                // SAFETY: `win_rect` is a valid stack `RECT` and `adjust_for_dpi` was resolved
+                // from `user32.dll!AdjustWindowRectExForDpi`.
+                let ok =
+                    unsafe { adjust_for_dpi(&mut win_rect, style, 0, ex_style, valid_dpi) != 0 };
+                if ok {
+                    rect.left = win_rect.left;
+                    rect.top = win_rect.top;
+                    rect.right = win_rect.right;
+                    rect.bottom = win_rect.bottom;
+                }
+                ok
+            }
+        }),
+        |rect| {
+            let mut win_rect = RECT {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            };
+            // SAFETY: `win_rect` is a valid stack `RECT`.
+            let ok = unsafe { AdjustWindowRectEx(&mut win_rect, style, 0, ex_style) != 0 };
+            if ok {
+                rect.left = win_rect.left;
+                rect.top = win_rect.top;
+                rect.right = win_rect.right;
+                rect.bottom = win_rect.bottom;
+            }
+            ok
+        },
+    )
 }
 
 /// Editor windows whose window procedure has seen `WM_CLOSE`, keyed by `HWND` (as `usize`,
@@ -126,7 +324,179 @@ struct XcbWindowState {
     window: xcb::x::Window,
     wm_protocols: xcb::x::Atom,
     wm_delete_window: xcb::x::Atom,
+    /// `_XEMBED`: the `ClientMessage` type every XEmbed protocol message is sent as.
+    xembed: xcb::x::Atom,
+    /// `_XEMBED_INFO`: the property an XEmbed client publishes its protocol version and its
+    /// flags (notably `XEMBED_MAPPED`) in.
+    xembed_info: xcb::x::Atom,
+    /// The plugin's embedded client window, or `0` while it has none. The plugin creates it as
+    /// a child of `window`, either inside `attached()` or later.
+    client: AtomicU32,
     close_requested: AtomicBool,
+}
+
+/// XEmbed opcodes and flags this host uses. XEmbed 0.5, which
+/// `kPlatformTypeX11EmbedWindowID` requires the parent window to support.
+#[cfg(target_os = "linux")]
+mod xembed {
+    /// Tells the client its window was embedded rather than reparented by a window manager.
+    pub const EMBEDDED_NOTIFY: u32 = 0;
+    pub const WINDOW_ACTIVATE: u32 = 1;
+    pub const WINDOW_DEACTIVATE: u32 = 2;
+    pub const FOCUS_IN: u32 = 4;
+    pub const FOCUS_OUT: u32 = 5;
+    /// `XEMBED_FOCUS_CURRENT`: focus the client without moving within it.
+    pub const FOCUS_CURRENT: u32 = 0;
+    /// `_XEMBED_INFO` flag: the client wants its window mapped.
+    pub const MAPPED: u32 = 1 << 0;
+    /// The highest protocol version this host implements (XEmbed 0.5 defines version 0);
+    /// the version actually used is the lower of this and the client's.
+    pub const VERSION: u32 = 0;
+}
+
+/// Whether the embedder should map a client given its `_XEMBED_INFO` `(version, flags)`.
+///
+/// A client that publishes no `_XEMBED_INFO` at all is not speaking XEmbed, so map it
+/// unconditionally - a plugin that simply creates a window and expects it shown still works.
+#[cfg(target_os = "linux")]
+fn should_map_for_xembed_info(info: Option<(u32, u32)>) -> bool {
+    !matches!(info, Some((_, flags)) if flags & xembed::MAPPED == 0)
+}
+
+/// The XEmbed protocol version to report in `XEMBED_EMBEDDED_NOTIFY`: the lower of the host's
+/// supported version and the client's published version.
+#[cfg(target_os = "linux")]
+fn negotiated_xembed_version(info: Option<(u32, u32)>, host_version: u32) -> u32 {
+    info.map_or(host_version, |(client_version, _)| {
+        client_version.min(host_version)
+    })
+}
+
+/// The client's `_XEMBED_INFO` as `(version, flags)`, or `None` when it publishes none - which
+/// means the plugin is not speaking XEmbed.
+#[cfg(target_os = "linux")]
+fn read_xembed_info(state: &XcbWindowState, client: xcb::x::Window) -> Option<(u32, u32)> {
+    let reply = state
+        .connection
+        .wait_for_reply(state.connection.send_request(&xcb::x::GetProperty {
+            delete: false,
+            window: client,
+            property: state.xembed_info,
+            r#type: xcb::x::ATOM_ANY,
+            long_offset: 0,
+            long_length: 2,
+        }))
+        .ok()?;
+    if reply.r#type() == xcb::x::ATOM_NONE || reply.format() != 32 {
+        return None;
+    }
+    let values = reply.value::<u32>();
+    (values.len() >= 2).then(|| (values[0], values[1]))
+}
+
+/// Queue one checked XEmbed message to `client`. Per the spec it goes to the client with no event
+/// mask and no propagation. Checked cookies let the caller absorb `BadWindow` if a transient
+/// plugin child disappears mid-handshake, keeping `poll_for_event()` free of protocol errors.
+#[cfg(target_os = "linux")]
+fn send_xembed_checked(
+    state: &XcbWindowState,
+    client: xcb::x::Window,
+    opcode: u32,
+    detail: u32,
+    data1: u32,
+    data2: u32,
+) -> xcb::VoidCookieChecked {
+    state.connection.send_request_checked(&xcb::x::SendEvent {
+        propagate: false,
+        destination: xcb::x::SendEventDest::Window(client),
+        event_mask: xcb::x::EventMask::NO_EVENT,
+        event: &xcb::x::ClientMessageEvent::new(
+            client,
+            state.xembed,
+            xcb::x::ClientMessageData::Data32([xcb::x::CURRENT_TIME, opcode, detail, data1, data2]),
+        ),
+    })
+}
+
+/// Queue a checked map or unmap for `client` matching `info`'s `XEMBED_MAPPED` flag.
+#[cfg(target_os = "linux")]
+fn queue_xembed_mapped_checked(
+    state: &XcbWindowState,
+    client: xcb::x::Window,
+    info: Option<(u32, u32)>,
+) -> xcb::VoidCookieChecked {
+    if should_map_for_xembed_info(info) {
+        state
+            .connection
+            .send_request_checked(&xcb::x::MapWindow { window: client })
+    } else {
+        state
+            .connection
+            .send_request_checked(&xcb::x::UnmapWindow { window: client })
+    }
+}
+
+/// Map or unmap the client to match its `XEMBED_MAPPED` flag.
+///
+/// XEmbed makes this the embedder's job, not the client's: "The embedder must track the flags
+/// field by selecting for PropertyNotify events on the client and map and unmap the client
+/// appropriately." A client that publishes no `_XEMBED_INFO` at all is not speaking XEmbed, so
+/// map it unconditionally - a plugin that simply creates a window and expects it shown still
+/// works.
+#[cfg(target_os = "linux")]
+fn apply_xembed_mapped(state: &XcbWindowState, client: xcb::x::Window) {
+    let info = read_xembed_info(state, client);
+    let cookie = queue_xembed_mapped_checked(state, client, info);
+    let _ = state.connection.flush();
+    let _ = state.connection.check_request(cookie);
+}
+
+/// Run the XEmbed embedder handshake for a client window the plugin created under `window`, and
+/// remember it. Idempotent: adopting the same client twice re-sends the handshake, which is
+/// what the protocol expects of a re-embed.
+#[cfg(target_os = "linux")]
+fn adopt_xembed_client(state: &XcbWindowState, client: xcb::x::Window) {
+    use xcb::Xid;
+
+    // The spec requires the embedder to follow the client's `_XEMBED_INFO` flags, so watch the
+    // property before reading it. Selecting a mask on another client's window sets only *our*
+    // mask for it, so the plugin's own event selection is untouched. Checking this request first
+    // lets us bail cleanly if a transient child window was already destroyed before we saw its
+    // `CreateNotify`, avoiding stray `BadWindow` errors in `poll_for_event()`.
+    if state
+        .connection
+        .send_and_check_request(&xcb::x::ChangeWindowAttributes {
+            window: client,
+            value_list: &[xcb::x::Cw::EventMask(
+                xcb::x::EventMask::PROPERTY_CHANGE | xcb::x::EventMask::STRUCTURE_NOTIFY,
+            )],
+        })
+        .is_err()
+    {
+        return;
+    }
+    state.client.store(client.resource_id(), Ordering::Release);
+
+    let info = read_xembed_info(state, client);
+    let version = negotiated_xembed_version(info, xembed::VERSION);
+    let cookies = [
+        send_xembed_checked(
+            state,
+            client,
+            xembed::EMBEDDED_NOTIFY,
+            0,
+            state.window.resource_id(),
+            version,
+        ),
+        queue_xembed_mapped_checked(state, client, info),
+        // Without these the editor draws but never takes keyboard input.
+        send_xembed_checked(state, client, xembed::WINDOW_ACTIVATE, 0, 0, 0),
+        send_xembed_checked(state, client, xembed::FOCUS_IN, xembed::FOCUS_CURRENT, 0, 0),
+    ];
+    let _ = state.connection.flush();
+    for cookie in cookies {
+        let _ = state.connection.check_request(cookie);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -338,23 +708,9 @@ impl PluginWindow {
                 let window_title = format!("{} - VST3\0", plugin_name);
                 let window_name = window_title.encode_utf16().collect::<Vec<u16>>();
 
-                // Calculate window size including borders
-                let mut rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: width,
-                    bottom: height,
-                };
-
-                winapi::um::winuser::AdjustWindowRectEx(
-                    &mut rect,
-                    WS_OVERLAPPEDWINDOW,
-                    0, // No menu
-                    0, // No extended style
-                );
-
-                let window_width = rect.right - rect.left;
-                let window_height = rect.bottom - rect.top;
+                // Calculate initial window size including DPI-aware nonclient chrome.
+                let (window_width, window_height) =
+                    adjust_window_size_for_dpi(width, height, WS_OVERLAPPEDWINDOW, 0, system_dpi());
 
                 let hwnd = CreateWindowExW(
                     0,
@@ -381,8 +737,7 @@ impl PluginWindow {
                 let window_handle =
                     crate::plugin::WindowHandle::from_hwnd(hwnd as *mut std::ffi::c_void);
                 let mut plugin = self.plugin.lock().unwrap_or_else(|p| p.into_inner());
-                let dpi = winapi::um::winuser::GetDpiForWindow(hwnd);
-                if let Some(scale_factor) = dpi_scale_factor(dpi) {
+                if let Some(scale_factor) = window_dpi(hwnd).and_then(dpi_scale_factor) {
                     if let Err(error) = plugin.set_editor_scale_factor(scale_factor) {
                         drop(plugin);
                         DestroyWindow(hwnd);
@@ -394,9 +749,10 @@ impl PluginWindow {
                         let size = plugin.get_editor_size();
                         drop(plugin);
                         self.native_window = Some(hwnd);
-                        if let Ok((width, height)) = size {
-                            self.resize_native_window(width, height);
-                        }
+                        // Re-apply DPI-aware chrome sizing against `hwnd`'s actual monitor DPI
+                        // before showing, even if `get_editor_size()` fell back to the placeholder.
+                        let (target_width, target_height) = size.unwrap_or((width, height));
+                        self.resize_native_window(target_width, target_height);
                         ShowWindow(hwnd, SW_SHOW);
                         UpdateWindow(hwnd);
                     }
@@ -423,6 +779,14 @@ impl PluginWindow {
                 only_if_exists: false,
                 name: b"WM_DELETE_WINDOW",
             });
+            let xembed_request = connection.send_request(&xcb::x::InternAtom {
+                only_if_exists: false,
+                name: b"_XEMBED",
+            });
+            let xembed_info_request = connection.send_request(&xcb::x::InternAtom {
+                only_if_exists: false,
+                name: b"_XEMBED_INFO",
+            });
             let wm_protocols = connection
                 .wait_for_reply(wm_protocols_request)
                 .map_err(|e| Error::Other(format!("Failed to intern WM_PROTOCOLS: {e}")))?
@@ -430,6 +794,14 @@ impl PluginWindow {
             let wm_delete_window = connection
                 .wait_for_reply(wm_delete_window_request)
                 .map_err(|e| Error::Other(format!("Failed to intern WM_DELETE_WINDOW: {e}")))?
+                .atom();
+            let xembed = connection
+                .wait_for_reply(xembed_request)
+                .map_err(|e| Error::Other(format!("Failed to intern _XEMBED: {e}")))?
+                .atom();
+            let xembed_info = connection
+                .wait_for_reply(xembed_info_request)
+                .map_err(|e| Error::Other(format!("Failed to intern _XEMBED_INFO: {e}")))?
                 .atom();
             let setup = connection.get_setup();
             let screen = setup
@@ -452,8 +824,15 @@ impl PluginWindow {
                     visual: screen.root_visual(),
                     value_list: &[
                         xcb::x::Cw::BackPixel(screen.white_pixel()),
+                        // SUBSTRUCTURE_NOTIFY delivers `CreateNotify`/`ReparentNotify` for the
+                        // window the plugin places inside this one, whether during `attached()`
+                        // or asynchronously later, which is how the embedder finds its client.
+                        // FOCUS_CHANGE lets us forward XEmbed activation/focus to the client.
                         xcb::x::Cw::EventMask(
-                            xcb::x::EventMask::EXPOSURE | xcb::x::EventMask::KEY_PRESS,
+                            xcb::x::EventMask::EXPOSURE
+                                | xcb::x::EventMask::KEY_PRESS
+                                | xcb::x::EventMask::FOCUS_CHANGE
+                                | xcb::x::EventMask::SUBSTRUCTURE_NOTIFY,
                         ),
                     ],
                 })
@@ -495,6 +874,9 @@ impl PluginWindow {
                 window,
                 wm_protocols,
                 wm_delete_window,
+                xembed,
+                xembed_info,
+                client: AtomicU32::new(0),
                 close_requested: AtomicBool::new(false),
             });
             if let Ok((width, height)) = size {
@@ -503,6 +885,12 @@ impl PluginWindow {
             if let Some(state) = self.native_window.as_ref() {
                 state.connection.send_request(&xcb::x::MapWindow { window });
                 let _ = state.connection.flush();
+                // A plugin that created its window inside `attached()` already has a queued
+                // `CreateNotify`, which the next service call would pick up. Adopt it here
+                // instead, so the editor is embedded in the frame the window first appears in
+                // rather than one frame later. A plugin that creates its window later is
+                // adopted from that event; see `service_native_window_events`.
+                self.adopt_existing_xembed_client();
             }
         }
 
@@ -518,7 +906,7 @@ impl PluginWindow {
 
     /// Pump the editor's window-level traffic that has to cross into the plugin.
     ///
-    /// **Call this from your UI event loop, once per frame, while the window is open.** Three
+    /// **Call this from your UI event loop, once per frame, while the window is open.** Four
     /// things depend on it:
     ///
     /// - **Plugin-initiated resizes.** A resizable editor (VSTGUI zoom, a "big view" toggle)
@@ -528,9 +916,15 @@ impl PluginWindow {
     ///   immediately in the window procedure and queues the new content scale for here; making
     ///   the COM call outside the window procedure prevents reentrant deadlocks on the plugin
     ///   mutex.
-    /// - **Linux/X11 title-bar closes.** `WM_DELETE_WINDOW` arrives in the XCB event queue. This
-    ///   records the request so [`Self::closed_by_user`] can report it without letting the
-    ///   window manager destroy the plugin's parent window first.
+    /// - **Windows editor timers.** Continuous host repaint keeps `WM_PAINT` pending at higher
+    ///   priority than `WM_TIMER` on Win32, which can starve plugin animations. Servicing drains a
+    ///   bounded batch of `WM_TIMER` messages for the editor window (and its child HWNDs) without
+    ///   holding the `Plugin` lock.
+    /// - **Linux/X11 title-bar closes and XEmbed.** `WM_DELETE_WINDOW` arrives in the XCB event
+    ///   queue; this records the request so [`Self::closed_by_user`] can report it without letting
+    ///   the window manager destroy the plugin's parent window first. It also handles XEmbed
+    ///   adoption for plugin child windows created or reparented asynchronously after `attached()`,
+    ///   maps/unmaps them to match `_XEMBED_INFO` (`XEMBED_MAPPED`), and forwards focus changes.
     ///
     /// Deliberately non-blocking for plugin work: if the plugin mutex is held elsewhere (the
     /// audio callback holds it per block), pending plugin work is picked up on the next call.
@@ -620,6 +1014,27 @@ impl PluginWindow {
         }
     }
 
+    /// Adopt a client window the plugin created inside `attached()`, if there is one. One
+    /// `QueryTree` round trip, once per open - not a poll.
+    #[cfg(target_os = "linux")]
+    fn adopt_existing_xembed_client(&self) {
+        let Some(state) = self.native_window.as_ref() else {
+            return;
+        };
+        let Ok(tree) = state
+            .connection
+            .wait_for_reply(state.connection.send_request(&xcb::x::QueryTree {
+                window: state.window,
+            }))
+        else {
+            return;
+        };
+        // One XEmbed parent holds one client; VST3 gives the plugin exactly one view here.
+        if let Some(&client) = tree.children().first() {
+            adopt_xembed_client(state, client);
+        }
+    }
+
     /// Read native events that the operating system delivers directly to the editor window.
     /// This stays separate from plugin servicing: it does not enter plugin code or take the
     /// plugin mutex, so a close request can be observed while audio is processing a block.
@@ -640,14 +1055,123 @@ impl PluginWindow {
                 state.wm_delete_window,
             ) {
                 state.close_requested.store(true, Ordering::Release);
+                continue;
             }
+            self.handle_xembed_event(state, &event);
         }
+        Ok(())
+    }
+
+    /// Keep the XEmbed side of the editor window in step: adopt the client the plugin creates or
+    /// reparents into us, follow its `XEMBED_MAPPED` flag, forward focus transitions, and forget
+    /// it when it goes away.
+    #[cfg(target_os = "linux")]
+    fn handle_xembed_event(&self, state: &XcbWindowState, event: &xcb::Event) {
+        use xcb::{Xid, XidNew};
+
+        let client = state.client.load(Ordering::Acquire);
+        match event {
+            // The plugin created its window inside ours, possibly long after `attached()`
+            // returned. Skip if `adopt_existing_xembed_client()` already adopted this exact window
+            // during `open()`.
+            xcb::Event::X(xcb::x::Event::CreateNotify(event)) if event.parent() == state.window => {
+                if event.window().resource_id() != client {
+                    adopt_xembed_client(state, event.window());
+                }
+            }
+            // Toolkits that create their window under root and reparent it into ours emit
+            // `ReparentNotify` instead of `CreateNotify`.
+            xcb::Event::X(xcb::x::Event::ReparentNotify(event))
+                if event.parent() == state.window =>
+            {
+                adopt_xembed_client(state, event.window());
+            }
+            xcb::Event::X(xcb::x::Event::ReparentNotify(event))
+                if client != 0 && event.window().resource_id() == client =>
+            {
+                state.client.store(0, Ordering::Release);
+            }
+            // XEmbed requires the embedder to track the flags field and map or unmap the
+            // client accordingly.
+            xcb::Event::X(xcb::x::Event::PropertyNotify(event))
+                if client != 0
+                    && event.atom() == state.xembed_info
+                    && event.window().resource_id() == client =>
+            {
+                apply_xembed_mapped(state, event.window());
+            }
+            xcb::Event::X(xcb::x::Event::DestroyNotify(event))
+                if client != 0 && event.window().resource_id() == client =>
+            {
+                state.client.store(0, Ordering::Release);
+            }
+            xcb::Event::X(xcb::x::Event::FocusIn(event))
+                if client != 0 && event.event() == state.window =>
+            {
+                let target = xcb::x::Window::new(client);
+                let c1 = send_xembed_checked(state, target, xembed::WINDOW_ACTIVATE, 0, 0, 0);
+                let c2 = send_xembed_checked(
+                    state,
+                    target,
+                    xembed::FOCUS_IN,
+                    xembed::FOCUS_CURRENT,
+                    0,
+                    0,
+                );
+                let _ = state.connection.flush();
+                let _ = state.connection.check_request(c1);
+                let _ = state.connection.check_request(c2);
+            }
+            xcb::Event::X(xcb::x::Event::FocusOut(event))
+                if client != 0 && event.event() == state.window =>
+            {
+                let target = xcb::x::Window::new(client);
+                let c1 = send_xembed_checked(state, target, xembed::FOCUS_OUT, 0, 0, 0);
+                let c2 = send_xembed_checked(state, target, xembed::WINDOW_DEACTIVATE, 0, 0, 0);
+                let _ = state.connection.flush();
+                let _ = state.connection.check_request(c1);
+                let _ = state.connection.check_request(c2);
+            }
+            _ => {}
+        }
+    }
+
+    /// Drain a bounded batch of `WM_TIMER` messages targeting this editor window (and any child
+    /// HWNDs created by the plugin) so continuous host repaint cannot starve editor animations.
+    ///
+    /// Runs before `service_platform_events` acquires the `Plugin` lock, so timer callbacks never
+    /// execute with the audio/plugin lock held.
+    #[cfg(target_os = "windows")]
+    fn service_native_window_events(&self) -> Result<()> {
+        let Some(hwnd) = self.native_window else {
+            return Ok(());
+        };
+        let _dispatched = drain_bounded_batch(
+            MAX_WINDOWS_TIMERS_PER_SERVICE,
+            || {
+                // SAFETY: `hwnd` is a live window owned by the UI thread; `PeekMessageW` with a
+                // non-null `hwnd` scopes retrieval to `hwnd` and its child windows (`IsChild`),
+                // leaving unrelated host windows untouched.
+                unsafe {
+                    let mut msg: MSG = std::mem::zeroed();
+                    (PeekMessageW(&mut msg, hwnd, WM_TIMER, WM_TIMER, PM_REMOVE) != 0)
+                        .then_some(msg)
+                }
+            },
+            |msg| {
+                // SAFETY: `msg` was just removed from the thread message queue by `PeekMessageW`
+                // and no `Plugin` mutex is held across dispatch.
+                unsafe {
+                    DispatchMessageW(&msg);
+                }
+            },
+        );
         Ok(())
     }
 
     /// Other platform event sources are either delivered by their window procedure or have no
     /// window-level events that affect the editor lifecycle.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     fn service_native_window_events(&self) -> Result<()> {
         Ok(())
     }
@@ -696,23 +1220,19 @@ impl PluginWindow {
             let Some(hwnd) = self.native_window else {
                 return;
             };
-            // The plugin sizes its *client* area; grow the frame by the window's chrome, the
-            // same way `open()` sizes the window to the editor in the first place.
-            let mut rect = RECT {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: height,
-            };
+            // The plugin sizes its *client* area; grow the frame by the window's DPI-aware chrome,
+            // the same way `open()` sizes the window to the editor in the first place.
+            let (window_width, window_height) =
+                adjust_window_size_for_dpi(width, height, WS_OVERLAPPEDWINDOW, 0, window_dpi(hwnd));
+            // SAFETY: `hwnd` is live and owned by this `PluginWindow` until `close()`.
             unsafe {
-                winapi::um::winuser::AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0);
                 SetWindowPos(
                     hwnd,
                     std::ptr::null_mut(),
                     0,
                     0,
-                    rect.right - rect.left,
-                    rect.bottom - rect.top,
+                    window_width,
+                    window_height,
                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
@@ -896,7 +1416,11 @@ impl PluginWindowBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::dpi_scale_factor;
+    use super::{
+        compute_adjusted_window_size, dpi_scale_factor, drain_bounded_batch, WindowRect,
+        MAX_WINDOWS_TIMERS_PER_SERVICE,
+    };
+    use std::collections::VecDeque;
 
     #[test]
     fn windows_dpi_converts_to_vst_content_scale() {
@@ -905,6 +1429,152 @@ mod tests {
         assert_eq!(dpi_scale_factor(120), Some(1.25));
         assert_eq!(dpi_scale_factor(144), Some(1.5));
         assert_eq!(dpi_scale_factor(192), Some(2.0));
+    }
+
+    #[test]
+    fn dpi_aware_chrome_adjustment_scales_nonclient_insets_when_available() {
+        let mut legacy_called = false;
+        let adjust_for_dpi = |rect: &mut WindowRect, dpi: u32| -> bool {
+            let border = (8 * dpi / 96) as i32;
+            let title = (31 * dpi / 96) as i32;
+            rect.left -= border;
+            rect.top -= title;
+            rect.right += border;
+            rect.bottom += border;
+            true
+        };
+
+        let at_96 = compute_adjusted_window_size(800, 600, Some(96), Some(adjust_for_dpi), |_| {
+            legacy_called = true;
+            true
+        });
+        let at_192 =
+            compute_adjusted_window_size(800, 600, Some(192), Some(adjust_for_dpi), |_| {
+                legacy_called = true;
+                true
+            });
+
+        assert!(!legacy_called);
+        assert_eq!(at_96, (816, 639));
+        assert_eq!(at_192, (832, 678));
+    }
+
+    #[test]
+    fn chrome_adjustment_falls_back_when_dpi_api_or_dpi_is_unavailable() {
+        let legacy = |rect: &mut WindowRect| -> bool {
+            rect.left -= 8;
+            rect.top -= 31;
+            rect.right += 8;
+            rect.bottom += 8;
+            true
+        };
+
+        // Older Windows without AdjustWindowRectExForDpi export.
+        let no_api = compute_adjusted_window_size(
+            800,
+            600,
+            Some(144),
+            None::<fn(&mut WindowRect, u32) -> bool>,
+            legacy,
+        );
+        assert_eq!(no_api, (816, 639));
+
+        // Zero or absent DPI must not invoke the DPI-aware path.
+        let mut dpi_called = false;
+        let zero_dpi = compute_adjusted_window_size(
+            800,
+            600,
+            Some(0),
+            Some(|_: &mut WindowRect, _| {
+                dpi_called = true;
+                true
+            }),
+            legacy,
+        );
+        let none_dpi = compute_adjusted_window_size(
+            800,
+            600,
+            None,
+            Some(|_: &mut WindowRect, _| {
+                dpi_called = true;
+                true
+            }),
+            legacy,
+        );
+        assert!(!dpi_called);
+        assert_eq!(zero_dpi, (816, 639));
+        assert_eq!(none_dpi, (816, 639));
+    }
+
+    #[test]
+    fn failing_dpi_adjustment_resets_rect_before_legacy_fallback() {
+        let size = compute_adjusted_window_size(
+            500,
+            400,
+            Some(144),
+            Some(|rect: &mut WindowRect, _| {
+                // Simulate a partial mutation before returning failure.
+                rect.left = -999;
+                rect.right = 999;
+                false
+            }),
+            |rect| {
+                assert_eq!(*rect, WindowRect::from_client_size(500, 400));
+                rect.left -= 4;
+                rect.top -= 20;
+                rect.right += 4;
+                rect.bottom += 4;
+                true
+            },
+        );
+        assert_eq!(size, (508, 424));
+
+        // If both APIs fail, client dimensions are preserved cleanly.
+        let fallback_client = compute_adjusted_window_size(
+            500,
+            400,
+            Some(144),
+            Some(|_: &mut WindowRect, _| false),
+            |_| false,
+        );
+        assert_eq!(fallback_client, (500, 400));
+    }
+
+    #[test]
+    fn bounded_timer_batch_drains_up_to_limit_in_fifo_order() {
+        let mut queue: VecDeque<u32> = (0..(MAX_WINDOWS_TIMERS_PER_SERVICE as u32 + 5)).collect();
+        let mut seen = Vec::new();
+
+        let first_pass = drain_bounded_batch(
+            MAX_WINDOWS_TIMERS_PER_SERVICE,
+            || queue.pop_front(),
+            |id| seen.push(id),
+        );
+        assert_eq!(first_pass, MAX_WINDOWS_TIMERS_PER_SERVICE);
+        assert_eq!(
+            seen,
+            (0..MAX_WINDOWS_TIMERS_PER_SERVICE as u32).collect::<Vec<_>>()
+        );
+        assert_eq!(queue.len(), 5);
+
+        let second_pass = drain_bounded_batch(
+            MAX_WINDOWS_TIMERS_PER_SERVICE,
+            || queue.pop_front(),
+            |id| seen.push(id),
+        );
+        assert_eq!(second_pass, 5);
+        assert!(queue.is_empty());
+
+        let empty_pass = drain_bounded_batch(
+            MAX_WINDOWS_TIMERS_PER_SERVICE,
+            || queue.pop_front(),
+            |id| seen.push(id),
+        );
+        assert_eq!(empty_pass, 0);
+
+        let mut untouched = VecDeque::from([42u32]);
+        assert_eq!(drain_bounded_batch(0, || untouched.pop_front(), |_| {}), 0);
+        assert_eq!(untouched.len(), 1);
     }
 
     #[cfg(target_os = "linux")]
@@ -970,11 +1640,62 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xembed_mapping_and_version_follow_spec() {
+        // Non-XEmbed clients publish no `_XEMBED_INFO` and must still be mapped.
+        assert!(super::should_map_for_xembed_info(None));
+        assert_eq!(
+            super::negotiated_xembed_version(None, super::xembed::VERSION),
+            super::xembed::VERSION
+        );
+
+        // XEmbed clients control visibility via `XEMBED_MAPPED` (bit 0).
+        assert!(!super::should_map_for_xembed_info(Some((0, 0))));
+        assert!(super::should_map_for_xembed_info(Some((
+            0,
+            super::xembed::MAPPED
+        ))));
+        assert!(!super::should_map_for_xembed_info(Some((0, 1 << 1))));
+
+        // Negotiated version is the lower of client's and host's.
+        assert_eq!(
+            super::negotiated_xembed_version(Some((0, 1)), super::xembed::VERSION),
+            0
+        );
+        assert_eq!(
+            super::negotiated_xembed_version(Some((5, 1)), super::xembed::VERSION),
+            super::xembed::VERSION
+        );
+        assert_eq!(super::negotiated_xembed_version(Some((0, 1)), 2), 0);
+        assert_eq!(super::negotiated_xembed_version(Some((3, 1)), 2), 2);
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn wm_dpi_wparam_uses_horizontal_dpi() {
         let packed = (192usize << 16) | 144;
         assert_eq!(super::dpi_from_wparam(packed), Some(144));
         assert_eq!(super::dpi_from_wparam(0), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_adjust_window_size_adds_nonclient_chrome_and_scales_with_dpi() {
+        use winapi::um::winuser::WS_OVERLAPPEDWINDOW;
+
+        let (w96, h96) =
+            super::adjust_window_size_for_dpi(800, 600, WS_OVERLAPPEDWINDOW, 0, Some(96));
+        assert!(w96 >= 800 && h96 >= 600);
+
+        let (w192, h192) =
+            super::adjust_window_size_for_dpi(800, 600, WS_OVERLAPPEDWINDOW, 0, Some(192));
+        assert!(w192 >= 800 && h192 >= 600);
+        if super::resolve_adjust_window_rect_ex_for_dpi().is_some() {
+            assert!(
+                w192 >= w96 && h192 >= h96,
+                "192 DPI chrome ({w192}x{h192}) should be at least 96 DPI chrome ({w96}x{h96})"
+            );
+        }
     }
 }

@@ -46,10 +46,13 @@ Public modules expose only safe types:
   lock-free `RtAudioHandle` / `play_realtime_with_backend`.
 - `realtime` — `RealtimePluginRunner` + `RtControl`: owns the plugin on the audio thread,
   control commands over a lock-free SPSC ring (no lock in the callback).
-- `embed` — `EmbeddedEditor` (feature `egui-widgets`): parent a plugin editor into a host
-  (egui) window. macOS only so far.
-- `parameters`, `midi`, `audio`, `error`, `discovery` (incl. `PluginReport` JSON export),
-  `backends` (CpalBackend), `process_isolation`, `window`.
+- `embed` — `EmbeddedEditor`, `EditorRect`, `EditorFocusController` (feature `native-embed`,
+  implied by `egui-widgets`): parent a plugin editor into any `raw-window-handle` host window
+  across macOS, Windows, and Linux/X11.
+- `realtime_ipc` — bounded, zero-allocation shared-memory realtime audio transport for
+  process-isolated plugins (feature `process-isolation`).
+- `parameters`, `midi`, `audio`, `error`, `discovery` (incl. `PluginReport` JSON export and
+  `DiscoveryOptions`), `backends` (`CpalBackend`), `process_isolation`, `transport`, `window`.
 
 All `unsafe`/COM lives in **`src/internal/`** (not exported):
 
@@ -73,17 +76,20 @@ same `Plugin` type either way. See `docs/explanation/architecture.md`.
   `process_audio` handles variable block sizes (clamped to the configured max).
 - **Process isolation**: the `process-isolation` feature is on by default (so the
   `vst3-host-helper` binary always builds), but the runtime default is in-process. Opt in
-  with `Vst3Host::builder().with_process_isolation(true)`. Crashes surface as
-  `Error::PluginCrashed` and `Plugin::recover()` respawns+reloads; GUI-across-boundary is
-  still not implemented. Parameters/audio/state/output-MIDI all marshal across the boundary.
-  See `docs/explanation/process-isolation.md`.
+  with `Vst3Host::builder().with_process_isolation(true)`, optionally using self-hosted
+  re-exec (`self_hosted_helper()`) and bounded shared-memory realtime audio transport
+  (`with_realtime_ipc(true)`). Crashes surface as `Error::PluginCrashed` and
+  `Plugin::recover()` respawns+reloads. Standalone native editor windows are supported in the
+  helper on macOS, Windows, and Linux/X11; parameters/audio/state/output-MIDI all marshal
+  across the boundary over protocol v2. See `docs/explanation/process-isolation.md`.
 - **Program selection** uses `IUnitInfo` program lists: `Plugin::select_program(unit_id,
   program_index)` sets the unit's `kIsProgramChange` parameter. `MidiEvent::ProgramChange` is
   routed to the **root unit (id 0)** — the MIDI channel does not map to a VST3 unit. Both
   paths marshal across process isolation.
-- Features: `cpal-backend` (default), `process-isolation` (default), `egui-widgets`
-  (`EmbeddedEditor` — embed a plugin editor in an egui window, macOS), `midi-input`
-  (`midi_input` — bind a hardware/virtual MIDI port via `midir`).
+- Features: `cpal-backend` (default), `process-isolation` (default), `native-embed`
+  (`EmbeddedEditor` + `EditorFocusController` via `raw-window-handle`, MSRV 1.85),
+  `egui-widgets` (implies `native-embed`, adds `egui::Rect` conversions, Rust 1.92+),
+  `midi-input` (`midi_input` — bind a hardware/virtual MIDI port via `midir`).
 - The `prelude` does NOT export `Result` (it would shadow `std::result::Result`); use
   `vst3_host::Result`.
 

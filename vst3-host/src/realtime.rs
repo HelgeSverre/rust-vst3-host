@@ -33,7 +33,14 @@
 //! # }
 //! ```
 
-use crate::{audio::AudioBuffers, error::Result, midi::MidiEvent, plugin::Plugin};
+use crate::{
+    audio::AudioBuffers,
+    error::Result,
+    midi::{is_valid_note_tuning_cents, MidiChannel, MidiEvent},
+    parameters::ParameterChange,
+    plugin::Plugin,
+    transport::{TimeSignature, TransportCycle, TransportState},
+};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     mem::ManuallyDrop,
@@ -76,6 +83,8 @@ pub(crate) fn drain_commands<T>(rx: &mut Consumer<T>, mut apply: impl FnMut(T)) 
 /// mutex-based playback path so both apply transport mutation the same way.
 #[derive(Clone, Copy)]
 pub(crate) enum TransportCommand {
+    /// Complete host-owned transport state for the next block.
+    State(TransportState),
     /// Explicit project position for the next block.
     Position(crate::plugin::TransportPosition),
     /// Set the transport tempo (BPM).
@@ -84,6 +93,12 @@ pub(crate) enum TransportCommand {
     TimeSignature(i32, i32),
     /// Toggle the transport playing state.
     Playing(bool),
+    /// Toggle the transport recording state.
+    Recording(bool),
+    /// Set cycle/loop active flag and optional loop bounds.
+    Cycle(bool, Option<TransportCycle>),
+    /// Set or clear bar start position in quarter notes.
+    BarPosition(Option<f64>),
 }
 
 impl TransportCommand {
@@ -91,6 +106,9 @@ impl TransportCommand {
     /// all queued control. The value was validated on the control thread before being queued.
     pub(crate) fn apply(self, plugin: &mut Plugin) {
         match self {
+            TransportCommand::State(state) => {
+                let _ = plugin.set_transport_state(state);
+            }
             TransportCommand::Position(position) => {
                 let _ = plugin.set_transport_position(position);
             }
@@ -103,6 +121,15 @@ impl TransportCommand {
             TransportCommand::Playing(playing) => {
                 let _ = plugin.set_playing(playing);
             }
+            TransportCommand::Recording(recording) => {
+                let _ = plugin.set_recording(recording);
+            }
+            TransportCommand::Cycle(active, cycle) => {
+                let _ = plugin.set_cycle(active, cycle);
+            }
+            TransportCommand::BarPosition(bar) => {
+                let _ = plugin.set_bar_position(bar);
+            }
         }
     }
 }
@@ -111,12 +138,24 @@ impl TransportCommand {
 enum RtCommand {
     /// Deliver a MIDI event at `offset` samples into the next block.
     Midi { event: MidiEvent, offset: i32 },
-    /// Set a normalized parameter value on the next block.
+    /// Deliver a key-based tuned note-on at `offset` samples into the next block.
+    TunedNoteOn {
+        channel: MidiChannel,
+        note: u8,
+        velocity: u8,
+        tuning_cents: f32,
+        offset: i32,
+    },
+    /// Queue a MIDI panic on the audio thread.
+    Panic,
+    /// Reset DSP processing (`setProcessing(0)`/`setProcessing(1)`) without `setActive`.
+    ResetProcessing,
+    /// Set a normalized parameter value at `offset` samples into the next block.
     ///
     /// Applying this only adds a point to the processor's next input-parameter queue.
     /// `IEditController::setParamNormalized` is never invoked from the audio callback.
-    Param { id: u32, value: f64 },
-    /// Apply a transport change (tempo / time signature / playing) on the next block.
+    Param { id: u32, value: f64, offset: i32 },
+    /// Apply a transport change (tempo / time signature / playing / full state) on the next block.
     Transport(TransportCommand),
 }
 
@@ -287,8 +326,24 @@ impl RealtimePluginRunner {
             RtCommand::Midi { event, offset } => {
                 let _ = plugin.send_midi_event_at(event, offset);
             }
-            RtCommand::Param { id, value } => {
-                let _ = plugin.queue_processor_parameter_at(id, value, 0);
+            RtCommand::TunedNoteOn {
+                channel,
+                note,
+                velocity,
+                tuning_cents,
+                offset,
+            } => {
+                let _ =
+                    plugin.send_midi_note_tuned_at(note, velocity, channel, tuning_cents, offset);
+            }
+            RtCommand::Panic => {
+                let _ = plugin.midi_panic();
+            }
+            RtCommand::ResetProcessing => {
+                let _ = plugin.reset_processing();
+            }
+            RtCommand::Param { id, value, offset } => {
+                let _ = plugin.queue_processor_parameter_at(id, value, offset);
             }
             RtCommand::Transport(change) => {
                 change.apply(plugin);
@@ -322,6 +377,21 @@ impl Drop for RealtimePluginRunner {
 }
 
 impl RtControl {
+    /// Queue a complete host-owned [`TransportState`] for the next block without locking the
+    /// audio thread. Invalid values (non-finite positions, bad tempo/time signature/cycle) are
+    /// rejected here without incrementing [`Self::dropped_command_count`]. Returns `false` on
+    /// invalid input or a full ring.
+    pub fn set_transport_state(&mut self, state: TransportState) -> bool {
+        if state.validate().is_err() {
+            return false;
+        }
+        let ok = self
+            .tx
+            .push(RtCommand::Transport(TransportCommand::State(state)))
+            .is_ok();
+        self.track(ok)
+    }
+
     /// Queue a seek; returns false for invalid musical position or a full ring.
     pub fn set_transport_position(&mut self, position: crate::plugin::TransportPosition) -> bool {
         if !position.quarter_notes.is_finite() {
@@ -331,6 +401,62 @@ impl RtControl {
             .tx
             .push(RtCommand::Transport(TransportCommand::Position(position)))
             .is_ok();
+        self.track(ok)
+    }
+
+    /// Queue a key-based tuned note-on at block start. Returns `false` if `note`/`velocity` is
+    /// out of `0..=127`, `tuning_cents` is invalid, or the ring is full.
+    pub fn send_midi_note_tuned(
+        &mut self,
+        note: u8,
+        velocity: u8,
+        channel: MidiChannel,
+        tuning_cents: f32,
+    ) -> bool {
+        self.send_midi_note_tuned_at(note, velocity, channel, tuning_cents, 0)
+    }
+
+    /// Queue a key-based tuned note-on at `sample_offset` samples into the next block.
+    pub fn send_midi_note_tuned_at(
+        &mut self,
+        note: u8,
+        velocity: u8,
+        channel: MidiChannel,
+        tuning_cents: f32,
+        sample_offset: i32,
+    ) -> bool {
+        if note > 127 || velocity > 127 || !is_valid_note_tuning_cents(tuning_cents) {
+            return false;
+        }
+        let tuning_cents = if tuning_cents == 0.0 {
+            0.0
+        } else {
+            tuning_cents
+        };
+        let ok = self
+            .tx
+            .push(RtCommand::TunedNoteOn {
+                channel,
+                note,
+                velocity,
+                tuning_cents,
+                offset: sample_offset.max(0),
+            })
+            .is_ok();
+        self.track(ok)
+    }
+
+    /// Queue a MIDI panic (release all active notes and reset mapped panic controllers) on the
+    /// audio thread. Returns `false` if the ring is full.
+    pub fn midi_panic(&mut self) -> bool {
+        let ok = self.tx.push(RtCommand::Panic).is_ok();
+        self.track(ok)
+    }
+
+    /// Queue a safe audio-thread DSP reset (`setProcessing(0)`/`setProcessing(1)` without
+    /// `IComponent::setActive`). Returns `false` if the ring is full.
+    pub fn reset_processing(&mut self) -> bool {
+        let ok = self.tx.push(RtCommand::ResetProcessing).is_ok();
         self.track(ok)
     }
 
@@ -386,11 +512,65 @@ impl RtControl {
     /// that never calls back in will see a stale editor. The queue is bounded and drops its
     /// oldest entry when full, so the newest value for a parameter always wins.
     pub fn set_parameter(&mut self, id: u32, value: f64) -> bool {
-        if !is_normalized(value) {
+        self.set_parameter_at(id, value, 0)
+    }
+
+    /// Queue a sample-accurate normalized parameter change at `sample_offset` samples into the
+    /// next block. Rejects non-finite / out-of-range values and negative sample offsets without
+    /// incrementing [`Self::dropped_command_count`]. Returns `false` if invalid or if the ring
+    /// is full.
+    pub fn set_parameter_at(&mut self, id: u32, value: f64, sample_offset: i32) -> bool {
+        if !is_normalized(value) || sample_offset < 0 {
             return false;
         }
-        let ok = self.tx.push(RtCommand::Param { id, value }).is_ok();
+        let ok = self
+            .tx
+            .push(RtCommand::Param {
+                id,
+                value,
+                offset: sample_offset,
+            })
+            .is_ok();
         self.track(ok)
+    }
+
+    /// Atomically queue a bounded batch of sample-accurate parameter changes into the lock-free
+    /// command ring.
+    ///
+    /// Validates every entry first (`0.0..=1.0` finite value and `sample_offset >= 0`); an
+    /// invalid batch returns `false` without pushing anything or incrementing
+    /// [`Self::dropped_command_count`]. If the ring does not have enough free slots for the whole
+    /// batch, nothing is pushed, [`Self::dropped_command_count`] is incremented by
+    /// `changes.len()`, and `false` is returned.
+    pub fn set_parameter_batch(&mut self, changes: &[ParameterChange]) -> bool {
+        if changes.is_empty() {
+            return true;
+        }
+        if changes
+            .iter()
+            .any(|c| !is_normalized(c.value) || c.sample_offset < 0)
+        {
+            return false;
+        }
+        if self.tx.slots() < changes.len() {
+            self.dropped += changes.len() as u64;
+            return false;
+        }
+        for change in changes {
+            let ok = self
+                .tx
+                .push(RtCommand::Param {
+                    id: change.id,
+                    value: change.value,
+                    offset: change.sample_offset,
+                })
+                .is_ok();
+            if !ok {
+                self.dropped += 1;
+                return false;
+            }
+        }
+        true
     }
 
     /// Queue a transport tempo change (BPM) for the next block. `bpm` must be finite and
@@ -408,10 +588,10 @@ impl RtControl {
     }
 
     /// Queue a transport time-signature change for the next block. `denominator` must be one
-    /// of `1, 2, 4, 8, 16` and `numerator` must be positive; an invalid value is rejected
+    /// of `1, 2, 4, 8, 16, 32` and `numerator` must be positive; an invalid value is rejected
     /// (returns `false`). Returns `false` if the queue is full.
     pub fn set_time_signature(&mut self, numerator: i32, denominator: i32) -> bool {
-        if numerator <= 0 || !matches!(denominator, 1 | 2 | 4 | 8 | 16) {
+        if TimeSignature::new(numerator, denominator).is_err() {
             return false;
         }
         let ok = self
@@ -430,6 +610,48 @@ impl RtControl {
         let ok = self
             .tx
             .push(RtCommand::Transport(TransportCommand::Playing(playing)))
+            .is_ok();
+        self.track(ok)
+    }
+
+    /// Queue a transport recording-state toggle (`kRecording`) for the next block. Returns
+    /// `false` if the queue is full.
+    pub fn set_recording(&mut self, recording: bool) -> bool {
+        let ok = self
+            .tx
+            .push(RtCommand::Transport(TransportCommand::Recording(recording)))
+            .is_ok();
+        self.track(ok)
+    }
+
+    /// Queue a transport cycle/loop update for the next block. Returns `false` for invalid cycle
+    /// bounds or a full ring.
+    pub fn set_cycle(&mut self, active: bool, cycle: Option<TransportCycle>) -> bool {
+        if let Some(cycle) = cycle {
+            if !cycle.is_valid() {
+                return false;
+            }
+        }
+        let ok = self
+            .tx
+            .push(RtCommand::Transport(TransportCommand::Cycle(active, cycle)))
+            .is_ok();
+        self.track(ok)
+    }
+
+    /// Queue a bar-start position update (`barPositionMusic`) for the next block. Returns
+    /// `false` for a non-finite bar position or a full ring.
+    pub fn set_bar_position(&mut self, bar_position_music: Option<f64>) -> bool {
+        if let Some(bar) = bar_position_music {
+            if !bar.is_finite() {
+                return false;
+            }
+        }
+        let ok = self
+            .tx
+            .push(RtCommand::Transport(TransportCommand::BarPosition(
+                bar_position_music,
+            )))
             .is_ok();
         self.track(ok)
     }
@@ -627,8 +849,85 @@ mod tests {
         assert!(!control.set_tempo(f64::NAN));
         assert!(!control.set_time_signature(0, 4));
         assert!(!control.set_time_signature(4, 3));
+        assert!(!control.set_time_signature(4, 64));
+        assert!(!control.set_cycle(
+            true,
+            Some(TransportCycle {
+                start_music: 8.0,
+                end_music: 4.0,
+            })
+        ));
+        assert!(!control.set_bar_position(Some(f64::NAN)));
+        assert!(!control.set_transport_state(TransportState::new().with_tempo(Some(-1.0))));
+        assert!(!control.send_midi_note_tuned(60, 100, MidiChannel::Ch1, f32::NAN));
+        assert!(!control.send_midi_note_tuned(60, 100, MidiChannel::Ch1, 20_000.0));
+        assert!(!control.send_midi_note_tuned(128, 100, MidiChannel::Ch1, 0.0));
         // Rejected on validation, not because the queue was full.
         assert_eq!(control.dropped_command_count(), 0);
+    }
+
+    #[test]
+    fn extended_transport_tuned_note_panic_and_reset_round_trip_through_ring() {
+        let (tx, mut rx) = RingBuffer::<RtCommand>::new(16);
+        let mut control = test_control(tx);
+
+        let full_state = TransportState::new()
+            .with_playing(true)
+            .with_recording(true)
+            .with_cycle_active(true)
+            .with_project_time_samples(-256)
+            .with_project_time_music(Some(-0.5))
+            .with_bar_position_music(Some(-4.0))
+            .with_cycle(Some(TransportCycle::new(0.0, 8.0).unwrap()))
+            .with_time_signature(Some(TimeSignature::new(7, 32).unwrap()));
+
+        assert!(control.set_transport_state(full_state));
+        assert!(control.set_time_signature(5, 32));
+        assert!(control.set_recording(true));
+        assert!(control.set_cycle(true, Some(TransportCycle::new(4.0, 8.0).unwrap())));
+        assert!(control.set_bar_position(Some(4.0)));
+        assert!(control.send_midi_note_tuned_at(60, 100, MidiChannel::Ch2, 31.25, 16));
+        assert!(control.midi_panic());
+        assert!(control.reset_processing());
+
+        match rx.pop().unwrap() {
+            RtCommand::Transport(TransportCommand::State(s)) => assert_eq!(s, full_state),
+            _ => panic!("expected TransportCommand::State"),
+        }
+        match rx.pop().unwrap() {
+            RtCommand::Transport(TransportCommand::TimeSignature(5, 32)) => {}
+            _ => panic!("expected 5/32 time signature"),
+        }
+        match rx.pop().unwrap() {
+            RtCommand::Transport(TransportCommand::Recording(true)) => {}
+            _ => panic!("expected Recording(true)"),
+        }
+        match rx.pop().unwrap() {
+            RtCommand::Transport(TransportCommand::Cycle(true, Some(c))) => {
+                assert_eq!((c.start_music, c.end_music), (4.0, 8.0));
+            }
+            _ => panic!("expected Cycle"),
+        }
+        match rx.pop().unwrap() {
+            RtCommand::Transport(TransportCommand::BarPosition(Some(b))) => assert_eq!(b, 4.0),
+            _ => panic!("expected BarPosition"),
+        }
+        match rx.pop().unwrap() {
+            RtCommand::TunedNoteOn {
+                channel,
+                note,
+                velocity,
+                tuning_cents,
+                offset,
+            } => {
+                assert_eq!(channel, MidiChannel::Ch2);
+                assert_eq!((note, velocity, offset), (60, 100, 16));
+                assert_eq!(tuning_cents, 31.25);
+            }
+            _ => panic!("expected TunedNoteOn"),
+        }
+        assert!(matches!(rx.pop().unwrap(), RtCommand::Panic));
+        assert!(matches!(rx.pop().unwrap(), RtCommand::ResetProcessing));
     }
 
     struct DropProbe {
@@ -731,5 +1030,50 @@ mod tests {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn parameter_batch_is_atomic_validates_inputs_and_preserves_offsets() {
+        let (tx, mut rx) = RingBuffer::<RtCommand>::new(3);
+        let mut control = test_control(tx);
+
+        // Invalid value or negative sample offset rejects the whole batch without pushing or
+        // incrementing dropped_command_count.
+        assert!(!control.set_parameter_batch(&[
+            ParameterChange::new(1, 0.25, 0),
+            ParameterChange::new(2, 1.5, 16),
+        ]));
+        assert!(!control.set_parameter_batch(&[
+            ParameterChange::new(1, 0.25, 0),
+            ParameterChange::new(2, 0.5, -1),
+        ]));
+        assert!(rx.pop().is_err());
+        assert_eq!(control.dropped_command_count(), 0);
+
+        // Batch larger than remaining ring capacity is rejected atomically and counted.
+        assert!(!control.set_parameter_batch(&[
+            ParameterChange::new(1, 0.1, 0),
+            ParameterChange::new(2, 0.2, 8),
+            ParameterChange::new(3, 0.3, 16),
+            ParameterChange::new(4, 0.4, 24),
+        ]));
+        assert!(rx.pop().is_err());
+        assert_eq!(control.dropped_command_count(), 4);
+
+        // Valid batch within capacity lands in order with exact sample offsets.
+        assert!(control.set_parameter_batch(&[
+            ParameterChange::new(1, 0.25, 4),
+            ParameterChange::new(2, 0.75, 20),
+        ]));
+        assert!(control.set_parameter_at(3, 1.0, 32));
+        // Ring is now full; another single offset push drops.
+        assert!(!control.set_parameter_at(4, 0.5, 0));
+        assert_eq!(control.dropped_command_count(), 5);
+
+        let mut seen = Vec::new();
+        while let Ok(RtCommand::Param { id, value, offset }) = rx.pop() {
+            seen.push((id, value, offset));
+        }
+        assert_eq!(seen, vec![(1, 0.25, 4), (2, 0.75, 20), (3, 1.0, 32)]);
     }
 }

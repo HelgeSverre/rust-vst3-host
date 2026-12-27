@@ -14,6 +14,7 @@ fn test_parameter_creation() {
         can_automate: true,
         is_read_only: false,
         is_bypass: false,
+        is_list: false,
         flags: 0,
         unit_id: 0,
     };
@@ -45,6 +46,7 @@ fn test_parameter_value_validation() {
         can_automate: true,
         is_read_only: false,
         is_bypass: false,
+        is_list: false,
         flags: 0,
         unit_id: 0,
     };
@@ -70,6 +72,7 @@ fn test_parameter_normalization() {
         can_automate: true,
         is_read_only: false,
         is_bypass: false,
+        is_list: false,
         flags: 0,
         unit_id: 0,
     };
@@ -100,6 +103,7 @@ fn test_parameter_formatting() {
         can_automate: true,
         is_read_only: false,
         is_bypass: false,
+        is_list: false,
         flags: 0,
         unit_id: 0,
     };
@@ -120,6 +124,7 @@ fn test_parameter_formatting() {
         can_automate: false,
         is_read_only: false,
         is_bypass: true,
+        is_list: false,
         flags: 0,
         unit_id: 0,
     };
@@ -143,6 +148,7 @@ fn test_parameter_types() {
         can_automate: true,
         is_read_only: false,
         is_bypass: false,
+        is_list: false,
         flags: 0,
         unit_id: 0,
     };
@@ -163,6 +169,7 @@ fn test_parameter_types() {
         can_automate: true,
         is_read_only: false,
         is_bypass: false,
+        is_list: false,
         flags: 0,
         unit_id: 0,
     };
@@ -185,6 +192,7 @@ fn test_parameter_types() {
         can_automate: true,
         is_read_only: false,
         is_bypass: false,
+        is_list: false,
         flags: 0,
         unit_id: 0,
     };
@@ -220,6 +228,7 @@ fn discrete_parameters_use_vst3_list_boundaries() {
         can_automate: true,
         is_read_only: false,
         is_bypass: false,
+        is_list: false,
         flags: 0,
         unit_id: 0,
     };
@@ -328,6 +337,7 @@ fn test_bypass_parameter() {
         can_automate: false,
         is_read_only: false,
         is_bypass: true,
+        is_list: false,
         flags: 0,
         unit_id: 0,
     };
@@ -370,4 +380,82 @@ fn automation_points_for_block_samples_sub_block() {
     assert!(ParameterAutomation::new()
         .points_for_block(0.0, 512, 512.0, 4)
         .is_empty());
+}
+
+#[test]
+fn list_flag_is_independent_of_step_count_and_does_not_alter_normalization() {
+    let stepped_not_list = Parameter {
+        id: 10,
+        name: "Octave".to_string(),
+        step_count: 3,
+        is_list: false,
+        ..Default::default()
+    };
+    let list_param = Parameter {
+        id: 11,
+        name: "Waveform".to_string(),
+        step_count: 3,
+        is_list: true,
+        ..Default::default()
+    };
+
+    assert!(!stepped_not_list.is_list);
+    assert!(list_param.is_list);
+    assert!(stepped_not_list.is_discrete());
+    assert!(list_param.is_discrete());
+    // Normalization and discrete step mapping are identical regardless of `is_list`.
+    for v in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        assert_eq!(stepped_not_list.step_index(v), list_param.step_index(v));
+        assert_eq!(
+            stepped_not_list.normalized_to_plain(v),
+            list_param.normalized_to_plain(v)
+        );
+        assert_eq!(
+            stepped_not_list.plain_to_normalized(v),
+            list_param.plain_to_normalized(v)
+        );
+    }
+
+    // Older serialized JSON lacking `is_list` still deserializes cleanly as `false`.
+    let legacy_json = r#"{
+        "id": 12,
+        "name": "Legacy",
+        "value": 0.5,
+        "min": 0.0,
+        "max": 1.0,
+        "default": 0.5,
+        "unit": "",
+        "step_count": 2,
+        "can_automate": true,
+        "is_read_only": false,
+        "is_bypass": false,
+        "flags": 1
+    }"#;
+    let decoded: Parameter = serde_json::from_str(legacy_json).expect("legacy parameter JSON");
+    assert!(!decoded.is_list);
+    assert_eq!(decoded.unit_id, 0);
+}
+
+#[test]
+fn parameter_change_constructors_tuple_conversion_and_mirror_types() {
+    let a = ParameterChange::new(5, 0.42, 16);
+    let b: ParameterChange = (5, 0.42, 16).into();
+    assert_eq!(a, b);
+    assert_eq!(
+        ParameterChange::at_block_start(5, 0.42),
+        ParameterChange::new(5, 0.42, 0)
+    );
+    const {
+        assert!(MAX_PARAMETER_BATCH_SIZE >= 1024);
+    }
+
+    let entry = ParameterMirrorEntry {
+        id: 5,
+        value: 0.42,
+        source: ParameterFeedbackSource::ProcessorOutput,
+        restore_revision: 2,
+        generation: 7,
+    };
+    assert_eq!(entry.source, ParameterFeedbackSource::ProcessorOutput);
+    assert_eq!(ParameterMirrorStats::default().restore_revision, 0);
 }

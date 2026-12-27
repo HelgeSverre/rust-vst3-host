@@ -16,9 +16,10 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use crate::{
     audio::{AudioBackend, AudioBuffers, AudioConfig, AudioLevels, AudioStream, ChannelLevel},
     error::{Error, Result},
-    midi::MidiEvent,
+    midi::{is_valid_note_tuning_cents, MidiChannel, MidiEvent},
     plugin::Plugin,
     realtime::{RealtimePluginRunner, RtControl, TransportCommand},
+    transport::{TimeSignature, TransportCycle, TransportState},
 };
 
 /// Capacity of each lock-free side-channel ring between the UI/control thread and the audio
@@ -29,11 +30,27 @@ const SIDE_CHANNEL_CAPACITY: usize = 4096;
 /// A control command queued by a UI/control thread and applied on the audio thread (inside the
 /// callback, under the plugin lock it already holds) at the start of the next block.
 enum HybridCommand {
-    LiveMidi { event: MidiEvent },
-    Midi { event: MidiEvent, offset: i32 },
-    Param { id: u32, value: f64 },
+    LiveMidi {
+        event: MidiEvent,
+    },
+    Midi {
+        event: MidiEvent,
+        offset: i32,
+    },
+    TunedNoteOn {
+        channel: MidiChannel,
+        note: u8,
+        velocity: u8,
+        tuning_cents: f32,
+        offset: i32,
+    },
+    Param {
+        id: u32,
+        value: f64,
+    },
     Transport(TransportCommand),
     Panic,
+    ResetProcessing,
 }
 
 /// Peak amplitude of one channel buffer, sanitizing non-finite samples to 0.
@@ -73,6 +90,16 @@ impl AudioSideChannels {
             HybridCommand::Midi { event, offset } => {
                 let _ = plugin.send_midi_event_at(event, offset);
             }
+            HybridCommand::TunedNoteOn {
+                channel,
+                note,
+                velocity,
+                tuning_cents,
+                offset,
+            } => {
+                let _ =
+                    plugin.send_midi_note_tuned_at(note, velocity, channel, tuning_cents, offset);
+            }
             HybridCommand::Param { id, value } => {
                 let _ = plugin.queue_processor_parameter_at(id, value, 0);
             }
@@ -81,6 +108,9 @@ impl AudioSideChannels {
             }
             HybridCommand::Panic => {
                 let _ = plugin.midi_panic();
+            }
+            HybridCommand::ResetProcessing => {
+                let _ = plugin.reset_processing();
             }
         });
     }
@@ -242,6 +272,16 @@ impl AudioHandle {
         self.lock().service_host_requests()
     }
 
+    /// Queue a complete host-owned [`TransportState`] for the next processing block without
+    /// locking the audio thread. Returns `false` if invalid or if the command ring is full.
+    pub fn set_transport_state(&self, state: TransportState) -> bool {
+        state.validate().is_ok()
+            && queue_command(
+                &self.ui.control_tx,
+                HybridCommand::Transport(TransportCommand::State(state)),
+            )
+    }
+
     /// Queue a seek for the next processing block. Returns false for a non-finite musical
     /// position or a full command ring.
     pub fn set_transport_position(&self, position: crate::plugin::TransportPosition) -> bool {
@@ -351,11 +391,11 @@ impl AudioHandle {
     }
 
     /// Queue a transport time-signature change without locking the audio thread; applied at the
-    /// start of the next block. `denominator` must be one of `1, 2, 4, 8, 16` and `numerator`
+    /// start of the next block. `denominator` must be one of `1, 2, 4, 8, 16, 32` and `numerator`
     /// must be positive (an invalid value is rejected, returning `false`). Returns `false` if
     /// the ring is full.
     pub fn set_time_signature(&self, numerator: i32, denominator: i32) -> bool {
-        if numerator <= 0 || !matches!(denominator, 1 | 2 | 4 | 8 | 16) {
+        if TimeSignature::new(numerator, denominator).is_err() {
             return false;
         }
         queue_command(
@@ -373,10 +413,90 @@ impl AudioHandle {
         )
     }
 
+    /// Queue a transport recording-state toggle (`kRecording`) without locking the audio thread.
+    pub fn set_recording(&self, recording: bool) -> bool {
+        queue_command(
+            &self.ui.control_tx,
+            HybridCommand::Transport(TransportCommand::Recording(recording)),
+        )
+    }
+
+    /// Queue a transport cycle/loop update without locking the audio thread.
+    pub fn set_cycle(&self, active: bool, cycle: Option<TransportCycle>) -> bool {
+        if let Some(cycle) = cycle {
+            if !cycle.is_valid() {
+                return false;
+            }
+        }
+        queue_command(
+            &self.ui.control_tx,
+            HybridCommand::Transport(TransportCommand::Cycle(active, cycle)),
+        )
+    }
+
+    /// Queue a bar-start position update (`barPositionMusic`) without locking the audio thread.
+    pub fn set_bar_position(&self, bar_position_music: Option<f64>) -> bool {
+        if let Some(bar) = bar_position_music {
+            if !bar.is_finite() {
+                return false;
+            }
+        }
+        queue_command(
+            &self.ui.control_tx,
+            HybridCommand::Transport(TransportCommand::BarPosition(bar_position_music)),
+        )
+    }
+
+    /// Queue a key-based tuned note-on at block start without locking the audio thread.
+    pub fn send_midi_note_tuned(
+        &self,
+        note: u8,
+        velocity: u8,
+        channel: MidiChannel,
+        tuning_cents: f32,
+    ) -> bool {
+        self.send_midi_note_tuned_at(note, velocity, channel, tuning_cents, 0)
+    }
+
+    /// Queue a key-based tuned note-on at `sample_offset` without locking the audio thread.
+    pub fn send_midi_note_tuned_at(
+        &self,
+        note: u8,
+        velocity: u8,
+        channel: MidiChannel,
+        tuning_cents: f32,
+        sample_offset: i32,
+    ) -> bool {
+        if note > 127 || velocity > 127 || !is_valid_note_tuning_cents(tuning_cents) {
+            return false;
+        }
+        let tuning_cents = if tuning_cents == 0.0 {
+            0.0
+        } else {
+            tuning_cents
+        };
+        queue_command(
+            &self.ui.control_tx,
+            HybridCommand::TunedNoteOn {
+                channel,
+                note,
+                velocity,
+                tuning_cents,
+                offset: sample_offset.max(0),
+            },
+        )
+    }
+
     /// Queue an all-notes-off "panic" (CC 123/120/121 on every channel) without locking the
     /// audio thread. Returns `false` if the ring is full.
     pub fn midi_panic(&self) -> bool {
         queue_command(&self.ui.control_tx, HybridCommand::Panic)
+    }
+
+    /// Queue a safe DSP reset (`setProcessing(0)`/`setProcessing(1)` without `setActive`) on the
+    /// audio thread. Returns `false` if the ring is full.
+    pub fn reset_processing(&self) -> bool {
+        queue_command(&self.ui.control_tx, HybridCommand::ResetProcessing)
     }
 
     /// Read the latest per-channel output peak levels without locking the audio thread.

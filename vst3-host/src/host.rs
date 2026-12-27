@@ -2,8 +2,9 @@
 
 use crate::{
     audio::AudioConfig,
+    discovery::DiscoveryOptions,
     error::{Error, Result},
-    plugin::{Plugin, PluginInfo, PluginInternal},
+    plugin::{EditorProbePolicy, Plugin, PluginInfo, PluginInternal},
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,39 @@ fn clamp_output_channels(reported: i32) -> usize {
     }
 }
 
+/// How the host connects a dual-component plugin's processor (`IComponent`) and edit
+/// controller (`IEditController`) over `IConnectionPoint`.
+///
+/// Single-component plugins (where one COM object implements both interfaces) do not use
+/// `IConnectionPoint` and are unaffected by this setting.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionPolicy {
+    /// Place host-owned `IConnectionPoint` proxies between component and controller (default).
+    ///
+    /// Control-thread `notify` calls forward synchronously; off-thread calls are snapshotted
+    /// into a bounded, non-waiting queue and delivered on the control thread by
+    /// [`Plugin::service_host_requests`](crate::Plugin::service_host_requests). This keeps
+    /// edit controllers off realtime/worker threads and bounds callback work.
+    #[default]
+    Proxy,
+    /// Connect the plugin's component and controller `IConnectionPoint` endpoints directly,
+    /// without a host proxy in between.
+    ///
+    /// This is an opt-in compatibility escape hatch for bridges or plugins whose
+    /// `IConnectionPoint::connect` assumes the peer pointer is a C++ object with valid RTTI.
+    /// For example, `yabridge`'s `Vst3PluginProxyImpl::connect` runs
+    /// `dynamic_cast<Vst3PluginProxy*>(other)` before falling back to proxy probing; a
+    /// Rust-implemented COM vtable carries no C++ RTTI, so that `dynamic_cast` crashes on
+    /// dual-component bridged plugins. Connecting the plugin's own endpoints directly gives
+    /// `yabridge` its own C++ proxy objects on both sides.
+    ///
+    /// **Trade-off**: direct connections bypass the host's thread gate, snapshot bounds, and
+    /// drop counters — off-thread `notify` calls reach the peer endpoint immediately (the same
+    /// trade-off made by hosts such as JUCE). Not every `yabridge` plugin needs this:
+    /// single-component plugins never establish an `IConnectionPoint` pair.
+    Direct,
+}
+
 /// VST3 host instance
 pub struct Vst3Host {
     /// Audio configuration
@@ -36,14 +70,34 @@ pub struct Vst3Host {
     pub(crate) scan_default_paths: bool,
     /// Explicit path to the isolation helper binary (overrides the heuristic search).
     pub(crate) helper_path: Option<PathBuf>,
+    /// How the isolated helper process is launched (sidecar binary by default, or opt-in
+    /// self-hosted re-exec with fixed private arguments).
+    pub(crate) helper_launch_mode: crate::process_isolation::HelperLaunchMode,
     /// How long to wait for an isolated helper response before declaring a timeout.
     pub(crate) response_timeout: std::time::Duration,
+    /// How long to wait for slow isolated commands (plugin load, state save/restore, program/unit data).
+    pub(crate) slow_command_timeout: std::time::Duration,
+    /// How helper process `stderr` diagnostics are handled.
+    pub(crate) helper_stderr_mode: crate::process_isolation::HelperStderrMode,
     /// Whether an isolated plugin auto-respawns + retries on a crash/hang (control plane only).
     pub(crate) auto_recover_plugins: bool,
     /// Max respawn+retry cycles per command when auto-recover is on.
     pub(crate) auto_recover_max_retries: u32,
     /// Per-plugin timeout for the crash-resistant discovery probe ([`Self::discover_plugins_safe`]).
     pub(crate) probe_timeout: std::time::Duration,
+    /// How dual-component plugins connect their processor and controller over `IConnectionPoint`.
+    pub(crate) connection_policy: ConnectionPolicy,
+    /// Policy controlling whether speculative `createView` editor probing runs during load/discovery.
+    pub(crate) editor_probe_policy: EditorProbePolicy,
+    /// Opt-in bounded shared-memory realtime audio transport for isolated plugins.
+    #[cfg(feature = "process-isolation")]
+    pub(crate) use_realtime_ipc: bool,
+    /// Optional explicit shared-memory realtime transport capacity configuration.
+    #[cfg(feature = "process-isolation")]
+    pub(crate) realtime_ipc_config: Option<crate::realtime_ipc::RealtimeTransportConfig>,
+    /// Per-block deadline for shared-memory realtime audio transport.
+    #[cfg(feature = "process-isolation")]
+    pub(crate) realtime_ipc_deadline: std::time::Duration,
 }
 
 impl Vst3Host {
@@ -100,9 +154,11 @@ impl Vst3Host {
         let plugin_paths = crate::discovery::scan_directories(&all_paths)?;
 
         // Get plugin info for each found plugin
+        let discovery_options =
+            DiscoveryOptions::default().with_editor_probe_policy(self.editor_probe_policy);
         let mut plugins = Vec::new();
         for path in plugin_paths {
-            match crate::discovery::get_plugin_info(&path) {
+            match crate::discovery::get_plugin_info_with_options(&path, discovery_options) {
                 Ok(info) => plugins.push(info),
                 Err(e) => {
                     log::warn!("Failed to get info for plugin {}: {}", path.display(), e);
@@ -153,9 +209,11 @@ impl Vst3Host {
             total_plugins: total,
         });
 
+        let discovery_options =
+            DiscoveryOptions::default().with_editor_probe_policy(self.editor_probe_policy);
         let mut plugins = Vec::new();
         for (index, path) in plugin_paths.into_iter().enumerate() {
-            match crate::discovery::get_plugin_info(&path) {
+            match crate::discovery::get_plugin_info_with_options(&path, discovery_options) {
                 Ok(info) => {
                     on_progress(DiscoveryProgress::Found {
                         plugin: info.clone(),
@@ -247,6 +305,17 @@ impl Vst3Host {
         }
     }
 
+    /// Build the helper process configuration reflecting this host's isolation settings.
+    fn helper_process_config(&self) -> crate::process_isolation::HelperProcessConfig {
+        crate::process_isolation::HelperProcessConfig {
+            launch_mode: self.helper_launch_mode.clone(),
+            helper_path: self.helper_path.clone(),
+            response_timeout: self.response_timeout,
+            slow_command_timeout: self.slow_command_timeout,
+            stderr_mode: self.helper_stderr_mode,
+        }
+    }
+
     /// Probe whether a plugin loads safely, **without risking the host process** — it is
     /// loaded in an isolated helper, so a crash is contained. This is the "validate
     /// plugins" operation a scanner uses to blacklist bad plugins.
@@ -254,18 +323,19 @@ impl Vst3Host {
     /// Requires the `process-isolation` feature.
     #[cfg(feature = "process-isolation")]
     pub fn probe_plugin<P: AsRef<Path>>(&self, path: P) -> ProbeResult {
-        use crate::process_isolation::{HostCommand, HostResponse, PluginHostProcess};
+        use crate::process_isolation::{
+            HostCommand, HostResponse, IsolationError, PluginHostProcess,
+        };
 
         let path = path.as_ref();
         if !path.exists() {
             return ProbeResult::Failed("plugin path does not exist".to_string());
         }
-        let mut process =
-            match PluginHostProcess::new(self.helper_path.clone(), self.response_timeout) {
-                Ok(p) => p,
-                Err(e) => return ProbeResult::Failed(format!("helper unavailable: {e}")),
-            };
-        match process.send_command(HostCommand::LoadPlugin {
+        let mut process = match PluginHostProcess::with_config(self.helper_process_config()) {
+            Ok(p) => p,
+            Err(e) => return ProbeResult::Failed(format!("helper unavailable: {e}")),
+        };
+        match process.send_command_typed(HostCommand::LoadPlugin {
             path: path.display().to_string(),
             sample_rate: self.config.sample_rate,
             block_size: self.config.block_size as u32,
@@ -277,19 +347,21 @@ impl Vst3Host {
             Ok(HostResponse::PluginInfo { .. }) => ProbeResult::Ok,
             Ok(HostResponse::Error { message }) => ProbeResult::Failed(message),
             Ok(_) => ProbeResult::Failed("unexpected response from helper".to_string()),
-            Err(e) if e.to_lowercase().contains("crash") => ProbeResult::Crashed,
-            Err(e) if e.to_lowercase().contains("timed out") => ProbeResult::TimedOut,
-            Err(e) => ProbeResult::Failed(e),
+            Err(IsolationError::Crashed(_) | IsolationError::NotRunning) => ProbeResult::Crashed,
+            Err(IsolationError::Timeout(_)) => ProbeResult::TimedOut,
+            Err(e) => ProbeResult::Failed(e.to_string()),
         }
     }
 
     /// Load a plugin in-process
     fn load_plugin_internal(&mut self, path: &Path, class_id: Option<&str>) -> Result<Plugin> {
         // Load the plugin implementation directly - it will handle path resolution
-        let mut plugin_impl = match class_id {
-            Some(class_id) => crate::internal::plugin_impl::PluginImpl::load_class(path, class_id)?,
-            None => crate::internal::plugin_impl::PluginImpl::load(path)?,
-        };
+        let mut plugin_impl = crate::internal::plugin_impl::PluginImpl::load_with_options(
+            path,
+            class_id,
+            self.connection_policy,
+            self.editor_probe_policy,
+        )?;
 
         // Apply the builder's audio config (sample rate / block size) so the plugin actually
         // processes at the requested settings, not the internal defaults.
@@ -333,14 +405,16 @@ impl Vst3Host {
     fn load_plugin_isolated(&mut self, path: &Path, class_id: Option<&str>) -> Result<Plugin> {
         use crate::process_isolation::{HostCommand, HostResponse, PluginHostProcess};
 
+        let helper_config = self.helper_process_config();
+
         // Create and start the isolated plugin process
-        let mut process =
-            PluginHostProcess::new(self.helper_path.clone(), self.response_timeout)
-                .map_err(|e| Error::Other(format!("Failed to create isolated process: {}", e)))?;
+        let mut process = PluginHostProcess::with_config(helper_config.clone()).map_err(|e| {
+            Error::ProcessError(format!("Failed to create isolated process: {}", e))
+        })?;
 
         // Load the plugin in the isolated process
         let response = process
-            .send_command(HostCommand::LoadPlugin {
+            .send_command_typed(HostCommand::LoadPlugin {
                 path: path.display().to_string(),
                 sample_rate: self.config.sample_rate,
                 block_size: self.config.block_size as u32,
@@ -349,7 +423,9 @@ impl Vst3Host {
                 time_sig_denominator: self.config.time_sig_denominator,
                 class_id: class_id.map(str::to_owned),
             })
-            .map_err(|e| Error::Other(format!("Failed to load plugin in isolation: {}", e)))?;
+            .map_err(|e| {
+                Error::ProcessError(format!("Failed to load plugin in isolation: {}", e))
+            })?;
 
         // Verify the plugin loaded successfully. Metadata comes straight from the helper's
         // accurate introspection, so the isolated path matches the in-process one.
@@ -395,7 +471,8 @@ impl Vst3Host {
         };
 
         // Create the isolated plugin implementation
-        let plugin_impl = crate::internal::isolated_plugin_impl::IsolatedPluginImpl::new(
+        #[allow(unused_mut)]
+        let mut plugin_impl = crate::internal::isolated_plugin_impl::IsolatedPluginImpl::new(
             process,
             loaded_info.clone(),
             self.config.sample_rate,
@@ -404,11 +481,22 @@ impl Vst3Host {
             self.config.time_sig_numerator,
             self.config.time_sig_denominator,
             output_channels,
-            self.helper_path.clone(),
-            self.response_timeout,
+            helper_config,
             self.auto_recover_plugins,
             self.auto_recover_max_retries,
         );
+
+        #[cfg(feature = "process-isolation")]
+        if self.use_realtime_ipc {
+            let rt_config = self.realtime_ipc_config.unwrap_or_else(|| {
+                crate::realtime_ipc::RealtimeTransportConfig::for_plugin(
+                    self.config.input_channels,
+                    output_channels,
+                    self.config.block_size,
+                )
+            });
+            let _ = plugin_impl.enable_realtime_ipc(rt_config, self.realtime_ipc_deadline)?;
+        }
 
         let plugin = Plugin {
             info: loaded_info,
@@ -429,6 +517,21 @@ impl Vst3Host {
     pub fn config(&self) -> &AudioConfig {
         &self.config
     }
+
+    /// Get the `IConnectionPoint` policy used for in-process dual-component plugins.
+    pub fn connection_policy(&self) -> ConnectionPolicy {
+        self.connection_policy
+    }
+
+    /// Get the editor probe policy used for discovery and in-process plugin loads.
+    pub fn editor_probe_policy(&self) -> EditorProbePolicy {
+        self.editor_probe_policy
+    }
+
+    /// Whether speculative editor probing (`createView`) is enabled at load time.
+    pub fn probe_editor_on_load(&self) -> bool {
+        self.editor_probe_policy == EditorProbePolicy::ProbeOnLoad
+    }
 }
 
 impl Default for Vst3Host {
@@ -439,10 +542,21 @@ impl Default for Vst3Host {
             use_process_isolation: false,
             scan_default_paths: true,
             helper_path: None,
+            helper_launch_mode: crate::process_isolation::HelperLaunchMode::Sidecar,
             response_timeout: crate::process_isolation::DEFAULT_RESPONSE_TIMEOUT,
+            slow_command_timeout: crate::process_isolation::DEFAULT_SLOW_COMMAND_TIMEOUT,
+            helper_stderr_mode: crate::process_isolation::HelperStderrMode::Inherit,
             auto_recover_plugins: false,
             auto_recover_max_retries: 1,
             probe_timeout: crate::discovery::DEFAULT_PROBE_TIMEOUT,
+            connection_policy: ConnectionPolicy::Proxy,
+            editor_probe_policy: EditorProbePolicy::ProbeOnLoad,
+            #[cfg(feature = "process-isolation")]
+            use_realtime_ipc: false,
+            #[cfg(feature = "process-isolation")]
+            realtime_ipc_config: None,
+            #[cfg(feature = "process-isolation")]
+            realtime_ipc_deadline: crate::realtime_ipc::DEFAULT_RT_BLOCK_DEADLINE,
         }
     }
 }
@@ -458,10 +572,21 @@ pub struct Vst3HostBuilder {
     use_process_isolation: bool,
     scan_default_paths: bool,
     helper_path: Option<PathBuf>,
+    helper_launch_mode: crate::process_isolation::HelperLaunchMode,
     response_timeout: Option<std::time::Duration>,
+    slow_command_timeout: Option<std::time::Duration>,
+    helper_stderr_mode: crate::process_isolation::HelperStderrMode,
     auto_recover_plugins: bool,
     auto_recover_max_retries: Option<u32>,
     probe_timeout: Option<std::time::Duration>,
+    connection_policy: ConnectionPolicy,
+    editor_probe_policy: EditorProbePolicy,
+    #[cfg(feature = "process-isolation")]
+    use_realtime_ipc: bool,
+    #[cfg(feature = "process-isolation")]
+    realtime_ipc_config: Option<crate::realtime_ipc::RealtimeTransportConfig>,
+    #[cfg(feature = "process-isolation")]
+    realtime_ipc_deadline: Option<std::time::Duration>,
 }
 
 impl Vst3HostBuilder {
@@ -505,7 +630,7 @@ impl Vst3HostBuilder {
     ///
     /// Validated by [`Self::build`] against the same rule every runtime entry point applies
     /// (see [`Plugin::set_time_signature`](crate::Plugin::set_time_signature)): `num` positive
-    /// and `den` one of `1, 2, 4, 8, 16`.
+    /// and `den` one of `1, 2, 4, 8, 16, 32`.
     pub fn time_signature(mut self, num: i32, den: i32) -> Self {
         self.config.time_sig_numerator = num;
         self.config.time_sig_denominator = den;
@@ -515,6 +640,39 @@ impl Vst3HostBuilder {
     /// Enable or disable process isolation for plugin loading
     pub fn with_process_isolation(mut self, enabled: bool) -> Self {
         self.use_process_isolation = enabled;
+        self
+    }
+
+    /// Opt into the bounded shared-memory realtime audio transport for process-isolated
+    /// plugins (Unix and Windows; unsupported platforms or helpers automatically retain the
+    /// JSON control-pipe audio fallback).
+    ///
+    /// Requires the `process-isolation` feature.
+    #[cfg(feature = "process-isolation")]
+    pub fn with_realtime_ipc(mut self, enabled: bool) -> Self {
+        self.use_realtime_ipc = enabled;
+        self
+    }
+
+    /// Configure explicit fixed-shape capacity limits for the shared-memory realtime audio
+    /// transport and enable it for process-isolated plugin loads.
+    ///
+    /// Validated against the crate's hard ceilings in [`Self::build`].
+    #[cfg(feature = "process-isolation")]
+    pub fn realtime_ipc_config(
+        mut self,
+        config: crate::realtime_ipc::RealtimeTransportConfig,
+    ) -> Self {
+        self.use_realtime_ipc = true;
+        self.realtime_ipc_config = Some(config);
+        self
+    }
+
+    /// Override the per-block deadline for shared-memory realtime audio transport (defaults to
+    /// [`DEFAULT_RT_BLOCK_DEADLINE`](crate::DEFAULT_RT_BLOCK_DEADLINE)).
+    #[cfg(feature = "process-isolation")]
+    pub fn realtime_ipc_deadline(mut self, deadline: std::time::Duration) -> Self {
+        self.realtime_ipc_deadline = Some(deadline);
         self
     }
 
@@ -537,11 +695,80 @@ impl Vst3HostBuilder {
         self
     }
 
+    /// How long to wait for slow isolated helper operations — loading a plugin binary or
+    /// saving/restoring plugin, program, or unit state — before killing the helper. Defaults
+    /// to [`DEFAULT_SLOW_COMMAND_TIMEOUT`](crate::process_isolation::DEFAULT_SLOW_COMMAND_TIMEOUT)
+    /// (30 seconds) and is never shorter than [`Self::response_timeout`].
+    pub fn slow_command_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.slow_command_timeout = Some(timeout);
+        self
+    }
+
     /// Override the path to the `vst3-host-helper` binary used for process isolation, instead
     /// of the default heuristic search. The `VST3_HOST_HELPER_PATH` environment variable does
     /// the same. Useful when the helper ships in a non-standard location.
+    ///
+    /// Resets the helper launch mode back to [`HelperLaunchMode::Sidecar`](crate::HelperLaunchMode::Sidecar).
     pub fn helper_path<P: Into<PathBuf>>(mut self, path: P) -> Self {
+        self.helper_launch_mode = crate::process_isolation::HelperLaunchMode::Sidecar;
         self.helper_path = Some(path.into());
+        self
+    }
+
+    /// Opt into re-executing the host's own executable (`std::env::current_exe()`) as the
+    /// isolated helper using [`DEFAULT_SELF_HOSTED_HELPER_ARG`](crate::DEFAULT_SELF_HOSTED_HELPER_ARG).
+    ///
+    /// Packaged and code-signed applications can call [`crate::maybe_run_helper_from_args`] at
+    /// the start of `main()` before initializing any GUI so the child enters the helper loop
+    /// directly without locating a separate sidecar binary.
+    pub fn self_hosted_helper(mut self) -> Self {
+        self.helper_launch_mode = crate::process_isolation::HelperLaunchMode::SelfHosted {
+            executable: None,
+            args: vec![std::ffi::OsString::from(
+                crate::process_isolation::DEFAULT_SELF_HOSTED_HELPER_ARG,
+            )],
+        };
+        self
+    }
+
+    /// Opt into re-executing the host's own executable (`std::env::current_exe()`) as the
+    /// isolated helper with custom fixed private `args`.
+    ///
+    /// `args` must contain at least one non-empty argument (validated by [`Self::build`]).
+    /// Pair this with [`crate::maybe_run_helper_with_args`] at the top of `main()`.
+    pub fn self_hosted_helper_with_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<std::ffi::OsString>,
+    {
+        self.helper_launch_mode = crate::process_isolation::HelperLaunchMode::SelfHosted {
+            executable: None,
+            args: args.into_iter().map(Into::into).collect(),
+        };
+        self
+    }
+
+    /// Opt into re-executing an explicit packaged executable path as the isolated helper with
+    /// fixed private `args`.
+    ///
+    /// `args` must contain at least one non-empty argument (validated by [`Self::build`]).
+    pub fn self_hosted_helper_executable<P, I, S>(mut self, executable: P, args: I) -> Self
+    where
+        P: Into<PathBuf>,
+        I: IntoIterator<Item = S>,
+        S: Into<std::ffi::OsString>,
+    {
+        self.helper_launch_mode = crate::process_isolation::HelperLaunchMode::SelfHosted {
+            executable: Some(executable.into()),
+            args: args.into_iter().map(Into::into).collect(),
+        };
+        self
+    }
+
+    /// Configure how helper process `stderr` diagnostics are handled (`Inherit` by default,
+    /// `Null`, or `CaptureBounded { max_bytes }`).
+    pub fn helper_stderr_mode(mut self, mode: crate::process_isolation::HelperStderrMode) -> Self {
+        self.helper_stderr_mode = mode;
         self
     }
 
@@ -571,6 +798,45 @@ impl Vst3HostBuilder {
     /// probe exceeds this is killed and skipped.
     pub fn probe_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.probe_timeout = Some(timeout);
+        self
+    }
+
+    /// Configure how dual-component plugins connect their processor and edit controller over
+    /// `IConnectionPoint` for in-process loads.
+    ///
+    /// Defaults to [`ConnectionPolicy::Proxy`]. Opt into [`ConnectionPolicy::Direct`] only
+    /// when hosting a bridge or plugin (such as a dual-component plugin under `yabridge`)
+    /// whose `IConnectionPoint::connect` performs C++ `dynamic_cast` on the peer pointer and
+    /// crashes on a Rust-implemented proxy.
+    pub fn connection_policy(mut self, policy: ConnectionPolicy) -> Self {
+        self.connection_policy = policy;
+        self
+    }
+
+    /// Enable or disable speculative `IEditController::createView` probing during plugin load
+    /// and discovery.
+    ///
+    /// Defaults to `true` ([`EditorProbePolicy::ProbeOnLoad`]) for backwards compatibility. Set
+    /// `false` ([`EditorProbePolicy::Lazy`]) to prevent throwaway editor views from being
+    /// created and released during load or capability/size queries — useful for plugins whose
+    /// views assume a single attached lifecycle or crash when an unattached probe view is
+    /// destroyed. Under lazy mode, `createView` is invoked only when [`Plugin::open_editor`]
+    /// (or [`crate::ControlLink::open_editor`]) attaches a real view, and editor sizing comes
+    /// strictly from the attached view.
+    pub fn probe_editor_on_load(mut self, enabled: bool) -> Self {
+        self.editor_probe_policy = if enabled {
+            EditorProbePolicy::ProbeOnLoad
+        } else {
+            EditorProbePolicy::Lazy
+        };
+        self
+    }
+
+    /// Configure the [`EditorProbePolicy`] for plugin discovery and in-process loads.
+    ///
+    /// Defaults to [`EditorProbePolicy::ProbeOnLoad`]. See [`Self::probe_editor_on_load`].
+    pub fn editor_probe_policy(mut self, policy: EditorProbePolicy) -> Self {
+        self.editor_probe_policy = policy;
         self
     }
 
@@ -604,11 +870,34 @@ impl Vst3HostBuilder {
                 self.config.time_sig_numerator
             )));
         }
-        if !matches!(self.config.time_sig_denominator, 1 | 2 | 4 | 8 | 16) {
+        if !crate::transport::TimeSignature::is_valid_denominator(self.config.time_sig_denominator)
+        {
             return Err(Error::InvalidParameter(format!(
-                "time signature denominator must be one of 1, 2, 4, 8, 16, got {}",
+                "time signature denominator must be one of 1, 2, 4, 8, 16, 32, got {}",
                 self.config.time_sig_denominator
             )));
+        }
+        if let crate::process_isolation::HelperLaunchMode::SelfHosted { ref args, .. } =
+            self.helper_launch_mode
+        {
+            if args.is_empty() || args.iter().any(|arg| arg.is_empty()) {
+                return Err(Error::InvalidParameter(
+                    "self-hosted helper mode requires at least one non-empty private argument"
+                        .to_string(),
+                ));
+            }
+        }
+        let response_timeout = self
+            .response_timeout
+            .unwrap_or(crate::process_isolation::DEFAULT_RESPONSE_TIMEOUT);
+        let slow_command_timeout = self
+            .slow_command_timeout
+            .unwrap_or(crate::process_isolation::DEFAULT_SLOW_COMMAND_TIMEOUT);
+        #[cfg(feature = "process-isolation")]
+        if let Some(ref rt_cfg) = self.realtime_ipc_config {
+            rt_cfg
+                .validate()
+                .map_err(|e| Error::InvalidParameter(e.to_string()))?;
         }
         Ok(Vst3Host {
             config: self.config,
@@ -616,14 +905,25 @@ impl Vst3HostBuilder {
             use_process_isolation: self.use_process_isolation,
             scan_default_paths: self.scan_default_paths,
             helper_path: self.helper_path,
-            response_timeout: self
-                .response_timeout
-                .unwrap_or(crate::process_isolation::DEFAULT_RESPONSE_TIMEOUT),
+            helper_launch_mode: self.helper_launch_mode,
+            response_timeout,
+            slow_command_timeout,
+            helper_stderr_mode: self.helper_stderr_mode,
             auto_recover_plugins: self.auto_recover_plugins,
             auto_recover_max_retries: self.auto_recover_max_retries.unwrap_or(1),
             probe_timeout: self
                 .probe_timeout
                 .unwrap_or(crate::discovery::DEFAULT_PROBE_TIMEOUT),
+            connection_policy: self.connection_policy,
+            editor_probe_policy: self.editor_probe_policy,
+            #[cfg(feature = "process-isolation")]
+            use_realtime_ipc: self.use_realtime_ipc,
+            #[cfg(feature = "process-isolation")]
+            realtime_ipc_config: self.realtime_ipc_config,
+            #[cfg(feature = "process-isolation")]
+            realtime_ipc_deadline: self
+                .realtime_ipc_deadline
+                .unwrap_or(crate::realtime_ipc::DEFAULT_RT_BLOCK_DEADLINE),
         })
     }
 }
@@ -774,15 +1074,15 @@ mod tests {
     /// had a transport that `Plugin::set_time_signature` and `RtControl` both refuse.
     #[test]
     fn builder_rejects_time_signatures_the_runtime_rejects() {
-        for (num, den) in [(4, 3), (4, 0), (0, 4), (-1, 4), (4, 5), (4, 32), (4, -4)] {
+        for (num, den) in [(4, 3), (4, 0), (0, 4), (-1, 4), (4, 5), (4, 64), (4, -4)] {
             let built = Vst3HostBuilder::default().time_signature(num, den).build();
             assert!(
                 built.is_err(),
                 "builder accepted {num}/{den}, which every runtime setter rejects"
             );
         }
-        // The denominators VST3 transports actually express still build.
-        for den in [1, 2, 4, 8, 16] {
+        // The denominators VST3 transports actually express (1/1 down to 1/32) build.
+        for den in [1, 2, 4, 8, 16, 32] {
             assert!(Vst3HostBuilder::default()
                 .time_signature(3, den)
                 .build()
@@ -811,5 +1111,107 @@ mod tests {
         assert_eq!(host.config().tempo, 140.0);
         assert_eq!(host.config().time_sig_numerator, 7);
         assert_eq!(host.config().time_sig_denominator, 8);
+    }
+
+    #[test]
+    fn connection_policy_defaults_to_proxy_and_allows_direct_opt_in() {
+        assert_eq!(
+            Vst3Host::default().connection_policy(),
+            ConnectionPolicy::Proxy
+        );
+        let default_built = Vst3HostBuilder::default().build().unwrap();
+        assert_eq!(default_built.connection_policy(), ConnectionPolicy::Proxy);
+
+        let direct = Vst3HostBuilder::default()
+            .connection_policy(ConnectionPolicy::Direct)
+            .build()
+            .unwrap();
+        assert_eq!(direct.connection_policy(), ConnectionPolicy::Direct);
+    }
+
+    #[test]
+    fn helper_launch_defaults_to_sidecar_and_configures_self_hosted_and_timeouts() {
+        use crate::process_isolation::{
+            HelperLaunchMode, HelperStderrMode, DEFAULT_DIAGNOSTIC_STDERR_BYTES,
+            DEFAULT_SELF_HOSTED_HELPER_ARG, DEFAULT_SLOW_COMMAND_TIMEOUT,
+        };
+        use std::time::Duration;
+
+        let default_host = Vst3HostBuilder::default().build().unwrap();
+        assert_eq!(default_host.helper_launch_mode, HelperLaunchMode::Sidecar);
+        assert_eq!(
+            default_host.slow_command_timeout,
+            DEFAULT_SLOW_COMMAND_TIMEOUT
+        );
+        assert_eq!(default_host.helper_stderr_mode, HelperStderrMode::Inherit);
+
+        let custom = Vst3HostBuilder::default()
+            .self_hosted_helper()
+            .slow_command_timeout(Duration::from_secs(45))
+            .helper_stderr_mode(HelperStderrMode::CaptureBounded {
+                max_bytes: DEFAULT_DIAGNOSTIC_STDERR_BYTES,
+            })
+            .build()
+            .unwrap();
+        assert_eq!(
+            custom.helper_launch_mode,
+            HelperLaunchMode::SelfHosted {
+                executable: None,
+                args: vec![std::ffi::OsString::from(DEFAULT_SELF_HOSTED_HELPER_ARG)],
+            }
+        );
+        assert_eq!(custom.slow_command_timeout, Duration::from_secs(45));
+        assert_eq!(
+            custom.helper_stderr_mode,
+            HelperStderrMode::CaptureBounded {
+                max_bytes: DEFAULT_DIAGNOSTIC_STDERR_BYTES,
+            }
+        );
+    }
+
+    #[test]
+    fn builder_rejects_empty_self_hosted_helper_args() {
+        assert!(Vst3HostBuilder::default()
+            .self_hosted_helper_with_args::<Vec<&str>, &str>(Vec::new())
+            .build()
+            .is_err());
+        assert!(Vst3HostBuilder::default()
+            .self_hosted_helper_with_args([""])
+            .build()
+            .is_err());
+        assert!(Vst3HostBuilder::default()
+            .self_hosted_helper_executable("/bin/true", Vec::<&str>::new())
+            .build()
+            .is_err());
+    }
+
+    #[test]
+    fn editor_probe_policy_defaults_to_probe_on_load_and_allows_lazy_opt_in() {
+        assert_eq!(
+            Vst3Host::default().editor_probe_policy(),
+            EditorProbePolicy::ProbeOnLoad
+        );
+        assert!(Vst3Host::default().probe_editor_on_load());
+
+        let default_built = Vst3HostBuilder::default().build().unwrap();
+        assert_eq!(
+            default_built.editor_probe_policy(),
+            EditorProbePolicy::ProbeOnLoad
+        );
+        assert!(default_built.probe_editor_on_load());
+
+        let lazy_via_bool = Vst3HostBuilder::default()
+            .probe_editor_on_load(false)
+            .build()
+            .unwrap();
+        assert_eq!(lazy_via_bool.editor_probe_policy(), EditorProbePolicy::Lazy);
+        assert!(!lazy_via_bool.probe_editor_on_load());
+
+        let lazy_via_enum = Vst3HostBuilder::default()
+            .editor_probe_policy(EditorProbePolicy::Lazy)
+            .build()
+            .unwrap();
+        assert_eq!(lazy_via_enum.editor_probe_policy(), EditorProbePolicy::Lazy);
+        assert!(!lazy_via_enum.probe_editor_on_load());
     }
 }

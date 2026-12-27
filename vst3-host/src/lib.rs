@@ -68,7 +68,7 @@ pub mod window;
 
 pub mod discovery;
 
-#[cfg(feature = "egui-widgets")]
+#[cfg(feature = "native-embed")]
 pub mod embed;
 
 #[cfg(feature = "cpal-backend")]
@@ -76,23 +76,32 @@ pub mod backends;
 
 pub mod process_isolation;
 
+#[cfg(feature = "process-isolation")]
+pub mod realtime_ipc;
+
 #[cfg(feature = "midi-input")]
 pub mod midi_input;
 
 mod internal;
 
 pub use audio::{
-    read_wav, AudioBackend, AudioBuffers, AudioBusBuffer, AudioBusConfig, AudioBusLayout,
-    AudioConfig, AudioLevels, AudioStream, BusArrangements, BusAudioBuffers, BusDirection,
-    ChannelLevel, InputSource, MediaType, PeakMeter, RmsWindow, SignalSource, SpeakerArrangement,
+    read_wav, AudioBackend, AudioBuffers, AudioBusBuffer, AudioBusConfig, AudioBusInfo,
+    AudioBusLayout, AudioConfig, AudioLevels, AudioStream, BusArrangements, BusAudioBuffers,
+    BusDirection, BusType, ChannelLevel, EventBusInfo, EventBusLayout, InputSource, MediaType,
+    PeakMeter, PlanarAudioBuffers, PlanarInPlaceBuffers, PlanarInPlaceBus, PlanarInputBus,
+    PlanarOutputBus, PluginBusTopology, RmsWindow, SignalSource, SpeakerArrangement,
 };
 pub use discovery::{
-    discover_plugins_safe, get_detailed_plugin_info, list_plugin_classes,
-    probe_plugin_info_isolated, BusInfo, BusLayout, ClassInfo, DetailedPluginInfo, FactoryClasses,
-    FactoryInfo, PluginReport, SafeDiscoveryReport, SafeDiscoverySkip, DEFAULT_PROBE_TIMEOUT,
+    discover_plugins_safe, get_detailed_plugin_info, get_detailed_plugin_info_with_options,
+    get_plugin_info_with_options, list_plugin_classes, probe_plugin_info_isolated, BusInfo,
+    BusLayout, ClassInfo, DetailedPluginInfo, DiscoveryOptions, FactoryClasses, FactoryInfo,
+    PluginReport, SafeDiscoveryReport, SafeDiscoverySkip, DEFAULT_PROBE_TIMEOUT,
 };
-#[cfg(feature = "egui-widgets")]
-pub use embed::{EditorRect, EmbeddedEditor};
+#[cfg(feature = "native-embed")]
+pub use embed::{
+    EditorFocusController, EditorFocusPolicy, EditorKeyEvent, EditorKeyModifiers, EditorRect,
+    EmbeddedEditor, KeyRelease, KeyRoute, KeyboardOwner,
+};
 pub use error::{Error, Result};
 pub use host::{DiscoveryProgress, ProbeResult, Vst3Host, Vst3HostBuilder};
 pub use midi::{
@@ -111,13 +120,27 @@ pub use playback::{
     RtAudioHandle,
 };
 pub use plugin::{
-    AutomationState, BuiltCaches, CacheRebuild, ContextMenuItem, ControlLink, DataExchangeBlock,
-    HostNotification, OutputMidiConsumer, ParameterEdit, ParameterEditKind, Plugin, PluginInfo,
-    PluginPreset, PluginUnit, ProcessMode, ProgramPitchName, ProgressKind, ProgressValue,
-    ReplacedCaches, RestartFlags, StateContext, TransportPosition, WindowHandle,
-    PROGRAM_ATTRIBUTES,
+    AutomationState, BuiltCaches, CacheRebuild, ContextMenuItem, ControlLink,
+    ControllerArchitecture, DataExchangeBlock, EditorCapability, EditorProbePolicy,
+    HostNotification, HostingMode, OutputMidiConsumer, ParameterEdit, ParameterEditKind, Plugin,
+    PluginCapabilities, PluginInfo, PluginMetadata, PluginPreset, PluginUnit, ProcessMode,
+    ProgramPitchName, ProgressKind, ProgressValue, ReplacedCaches, RestartFlags, SamplePrecision,
+    StateContext, TransportPosition, WindowHandle, PROGRAM_ATTRIBUTES,
+};
+pub use process_isolation::{
+    maybe_run_helper_from_args, maybe_run_helper_with_args, run_helper_process,
+    should_run_helper_for_args, HelperGeneration, HelperLaunchMode, HelperProcessConfig,
+    HelperStderrMode, DEFAULT_DIAGNOSTIC_STDERR_BYTES, DEFAULT_SELF_HOSTED_HELPER_ARG,
+    DEFAULT_SLOW_COMMAND_TIMEOUT, PROCESS_ISOLATION_CAP_NATIVE_GUI,
+    PROCESS_ISOLATION_CAP_REALTIME_IPC,
 };
 pub use realtime::{RealtimePluginRunner, RtControl};
+#[cfg(feature = "process-isolation")]
+pub use realtime_ipc::{
+    RealtimeBlockReport, RealtimeIpcError, RealtimeLayout, RealtimeTransportConfig,
+    RealtimeTransportDescriptor, SharedBusDesc, SharedMidiEvent, SharedParamChange,
+    DEFAULT_RT_BLOCK_DEADLINE,
+};
 pub use transport::{AutomationLane, BlockEvents, MidiClip, Timeline};
 pub use window::PluginWindow;
 
@@ -125,10 +148,12 @@ pub use window::PluginWindow;
 pub mod prelude {
     pub use crate::{
         audio::{
-            AudioBackend, AudioBuffers, AudioBusBuffer, AudioBusConfig, AudioBusLayout,
-            AudioConfig, AudioLevels, AudioStream, BusArrangements, BusAudioBuffers, BusDirection,
-            ChannelLevel, InputSource, MediaType, PeakMeter, RmsWindow, SignalSource,
-            SpeakerArrangement,
+            AudioBackend, AudioBuffers, AudioBusBuffer, AudioBusConfig, AudioBusInfo,
+            AudioBusLayout, AudioConfig, AudioLevels, AudioStream, BusArrangements,
+            BusAudioBuffers, BusDirection, BusType, ChannelLevel, EventBusInfo, EventBusLayout,
+            InputSource, MediaType, PeakMeter, PlanarAudioBuffers, PlanarInPlaceBuffers,
+            PlanarInPlaceBus, PlanarInputBus, PlanarOutputBus, PluginBusTopology, RmsWindow,
+            SignalSource, SpeakerArrangement,
         },
         // NOTE: `Result` is intentionally NOT re-exported here. A single-type-param
         // `Result<T>` alias in a glob prelude shadows `std::result::Result` and breaks
@@ -142,10 +167,11 @@ pub mod prelude {
         parameters::{AutomationCurve, AutomationPoint, Parameter, ParameterAutomation},
         playback::{play_with_backend, AudioHandle},
         plugin::{
-            AutomationState, ContextMenuItem, DataExchangeBlock, HostNotification,
+            AutomationState, ContextMenuItem, ControllerArchitecture, DataExchangeBlock,
+            EditorCapability, EditorProbePolicy, HostNotification, HostingMode,
             OutputEventConsumer, OutputMidiConsumer, ParameterEdit, ParameterEditKind, Plugin,
-            PluginInfo, ProcessMode, ProgramPitchName, ProgressKind, ProgressValue, StateContext,
-            WindowHandle,
+            PluginCapabilities, PluginInfo, PluginMetadata, ProcessMode, ProgramPitchName,
+            ProgressKind, ProgressValue, SamplePrecision, StateContext, WindowHandle,
         },
         transport::{AutomationLane, MidiClip, Timeline},
         window::PluginWindow,

@@ -3,8 +3,8 @@ name = "vst3-host"
 version = "0.12.0"
 authors = ["Helge Sverre <helge.sverre@gmail.com>"]
 edition = "2021"
-# Default-feature floor (cpal 0.18 needs 1.85). The optional `egui-widgets` feature
-# requires a newer toolchain (egui/eframe 0.34 need Rust 1.92).
+# Default-feature floor (cpal 0.18 needs 1.85; `native-embed` also works on 1.85). The optional
+# `egui-widgets` feature requires a newer toolchain (egui/eframe 0.34 need Rust 1.92).
 rust-version = "1.85"
 description = "Safe, simple VST3 plugin hosting with audio playback, MIDI, and crash protection"
 documentation = "https://docs.rs/vst3-host"
@@ -67,7 +67,19 @@ objc2-app-kit = { version = "0.3.2", features = [
 ] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-winapi = { version = "0.3", features = ["winuser", "windef", "libloaderapi", "processthreadsapi"] }
+winapi = { version = "0.3", features = [
+    "winuser",
+    "windef",
+    "libloaderapi",
+    "processthreadsapi",
+    "memoryapi",
+    "handleapi",
+    "winnt",
+    "synchapi",
+    "winbase",
+    "ole2",
+    "winerror",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # X11 plugin-editor window support (ported from the khremeviuc1004 fork). Requires
@@ -83,7 +95,12 @@ xcb = "1.7"
 default = ["cpal-backend", "process-isolation"]
 cpal-backend = ["cpal"]
 process-isolation = []
-egui-widgets = ["egui", "raw-window-handle"]
+# Embed a plugin editor into any host window via `raw-window-handle` without pulling in `egui`.
+# Compatible with the crate MSRV (1.85).
+native-embed = ["dep:raw-window-handle"]
+# Optional egui integration (implies `native-embed` for backwards compatibility).
+# Note: egui 0.34 requires Rust 1.92+.
+egui-widgets = ["native-embed", "dep:egui"]
 # Bind a live MIDI input device (hardware/virtual port) and forward parsed events.
 midi-input = ["dep:midir"]
 

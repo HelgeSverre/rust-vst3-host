@@ -31,10 +31,418 @@
 //! ```
 
 use crate::audio::AudioBuffers;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::midi::MidiEvent;
 use crate::parameters::ParameterAutomation;
-use crate::plugin::Plugin;
+use crate::plugin::{Plugin, TransportPosition};
+use serde::{Deserialize, Serialize};
+
+/// Musical time signature (`numerator / denominator`) advertised in VST3 `ProcessContext`.
+///
+/// VST3 hosts support positive numerators and power-of-two denominators from whole notes (`1`)
+/// down to thirty-second notes (`32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TimeSignature {
+    /// Beats (or denominator units) per bar; must be strictly positive.
+    pub numerator: i32,
+    /// Note value per beat unit (`1`, `2`, `4`, `8`, `16`, or `32`).
+    pub denominator: i32,
+}
+
+impl Default for TimeSignature {
+    fn default() -> Self {
+        Self {
+            numerator: 4,
+            denominator: 4,
+        }
+    }
+}
+
+impl TimeSignature {
+    /// Construct and validate a time signature.
+    pub fn new(numerator: i32, denominator: i32) -> Result<Self> {
+        let ts = Self {
+            numerator,
+            denominator,
+        };
+        ts.validate()?;
+        Ok(ts)
+    }
+
+    /// Whether `denominator` is a supported VST3 time-signature denominator (`1..=32` powers of 2).
+    pub const fn is_valid_denominator(denominator: i32) -> bool {
+        matches!(denominator, 1 | 2 | 4 | 8 | 16 | 32)
+    }
+
+    /// Whether both `numerator` and `denominator` are valid.
+    pub const fn is_valid(self) -> bool {
+        self.numerator > 0 && Self::is_valid_denominator(self.denominator)
+    }
+
+    /// Validate this time signature, returning [`Error::InvalidParameter`] if malformed.
+    pub fn validate(self) -> Result<()> {
+        if self.numerator <= 0 {
+            return Err(Error::InvalidParameter(format!(
+                "time signature numerator must be positive, got {}",
+                self.numerator
+            )));
+        }
+        if !Self::is_valid_denominator(self.denominator) {
+            return Err(Error::InvalidParameter(format!(
+                "time signature denominator must be one of 1, 2, 4, 8, 16, 32, got {}",
+                self.denominator
+            )));
+        }
+        Ok(())
+    }
+
+    /// Length of one bar in quarter notes (`4.0 * numerator / denominator`).
+    pub fn quarter_notes_per_bar(self) -> f64 {
+        4.0 * f64::from(self.numerator) / f64::from(self.denominator)
+    }
+
+    /// Start of the bar containing `project_time_music` (in quarter notes), assuming bar 0 starts
+    /// at quarter note `0.0`. Handles negative preroll positions cleanly using floor division.
+    pub fn bar_start_music(self, project_time_music: f64) -> f64 {
+        let qpb = self.quarter_notes_per_bar();
+        if !(project_time_music.is_finite() && qpb.is_finite() && qpb > 0.0) {
+            return 0.0;
+        }
+        (project_time_music / qpb).floor() * qpb
+    }
+}
+
+/// Loop / cycle bounds in quarter notes (`cycleStartMusic` .. `cycleEndMusic`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TransportCycle {
+    /// Cycle start position in quarter notes (must be finite).
+    pub start_music: f64,
+    /// Cycle end position in quarter notes (must be finite and `>= start_music`).
+    pub end_music: f64,
+}
+
+impl TransportCycle {
+    /// Construct and validate cycle bounds in quarter notes.
+    pub fn new(start_music: f64, end_music: f64) -> Result<Self> {
+        let cycle = Self {
+            start_music,
+            end_music,
+        };
+        cycle.validate()?;
+        Ok(cycle)
+    }
+
+    /// Whether both endpoints are finite and `end_music >= start_music`.
+    pub fn is_valid(self) -> bool {
+        self.start_music.is_finite()
+            && self.end_music.is_finite()
+            && self.end_music >= self.start_music
+    }
+
+    /// Validate the cycle bounds.
+    pub fn validate(self) -> Result<()> {
+        if !self.start_music.is_finite() || !self.end_music.is_finite() {
+            return Err(Error::InvalidParameter(
+                "transport cycle bounds must be finite".into(),
+            ));
+        }
+        if self.end_music < self.start_music {
+            return Err(Error::InvalidParameter(format!(
+                "transport cycle end ({}) must be >= start ({})",
+                self.end_music, self.start_music
+            )));
+        }
+        Ok(())
+    }
+
+    /// Length of the cycle in quarter notes.
+    pub fn length_music(self) -> f64 {
+        (self.end_music - self.start_music).max(0.0)
+    }
+}
+
+/// Explicit validity flags for the optional fields in [`TransportState`].
+///
+/// Mirrors the `k*Valid` bits of VST3's `ProcessContext::StatesAndFlags`. A field's validity bit
+/// is advertised in `ProcessContext::state` only when both its flag here is `true` and the
+/// corresponding value in [`TransportState`] is present (and requested by the plugin's
+/// `IProcessContextRequirements`, when declared).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TransportValidity {
+    /// Advertise `kContTimeValid` for the host-maintained monotonic `continousTimeSamples`.
+    pub continuous_time: bool,
+    /// Advertise `kProjectTimeMusicValid` when `project_time_music` is present.
+    pub project_time_music: bool,
+    /// Advertise `kBarPositionValid` when `bar_position_music` is present.
+    pub bar_position: bool,
+    /// Advertise `kCycleValid` when `cycle` is present.
+    pub cycle: bool,
+    /// Advertise `kTempoValid` when `tempo` is present.
+    pub tempo: bool,
+    /// Advertise `kTimeSigValid` when `time_signature` is present.
+    pub time_signature: bool,
+    /// Advertise `kSystemTimeValid` when `system_time_ns` is present.
+    pub system_time: bool,
+    /// Advertise `kClockValid` when `samples_to_next_clock` is present.
+    pub clock: bool,
+}
+
+impl Default for TransportValidity {
+    fn default() -> Self {
+        Self {
+            continuous_time: true,
+            project_time_music: true,
+            bar_position: true,
+            cycle: true,
+            tempo: true,
+            time_signature: true,
+            system_time: false,
+            clock: true,
+        }
+    }
+}
+
+impl TransportValidity {
+    /// Validity mask with every flag cleared.
+    pub const fn none() -> Self {
+        Self {
+            continuous_time: false,
+            project_time_music: false,
+            bar_position: false,
+            cycle: false,
+            tempo: false,
+            time_signature: false,
+            system_time: false,
+            clock: false,
+        }
+    }
+
+    /// Validity mask with every flag enabled.
+    pub const fn all() -> Self {
+        Self {
+            continuous_time: true,
+            project_time_music: true,
+            bar_position: true,
+            cycle: true,
+            tempo: true,
+            time_signature: true,
+            system_time: true,
+            clock: true,
+        }
+    }
+}
+
+/// Host-owned musical and timeline transport state mapped directly to VST3 `ProcessContext`.
+///
+/// Passing a `TransportState` to [`Plugin::set_transport_state`] (or
+/// [`RtControl::set_transport_state`](crate::RtControl::set_transport_state)) gives the host
+/// full ownership of bar position, 1/32 time signatures, cycle/loop bounds, recording/cycle
+/// flags, negative preroll positions, and explicit `k*Valid` flags, while the library keeps
+/// `continousTimeSamples` strictly monotonic across seeks, reverse/preroll, loop wraps, and
+/// split audio blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TransportState {
+    /// Transport is playing (`kPlaying`).
+    pub playing: bool,
+    /// Transport is recording (`kRecording`).
+    #[serde(default)]
+    pub recording: bool,
+    /// Loop/cycle playback is active (`kCycleActive`).
+    #[serde(default)]
+    pub cycle_active: bool,
+    /// Project sample position at the start of the next block (`projectTimeSamples`).
+    /// Negative values are valid and represent preroll.
+    pub project_time_samples: i64,
+    /// Musical position in quarter notes at the start of the next block (`projectTimeMusic`).
+    #[serde(default)]
+    pub project_time_music: Option<f64>,
+    /// Last bar start position in quarter notes (`barPositionMusic`).
+    #[serde(default)]
+    pub bar_position_music: Option<f64>,
+    /// Cycle/loop range in quarter notes (`cycleStartMusic` / `cycleEndMusic`).
+    #[serde(default)]
+    pub cycle: Option<TransportCycle>,
+    /// Tempo in beats per minute (`tempo`).
+    #[serde(default)]
+    pub tempo: Option<f64>,
+    /// Time signature (`timeSigNumerator` / `timeSigDenominator`).
+    #[serde(default)]
+    pub time_signature: Option<TimeSignature>,
+    /// Optional host-supplied system time in nanoseconds (`systemTime`).
+    #[serde(default)]
+    pub system_time_ns: Option<i64>,
+    /// Optional MIDI clock offset in samples (`samplesToNextClock`).
+    #[serde(default)]
+    pub samples_to_next_clock: Option<i32>,
+    /// Explicit per-field validity mask (`k*Valid` flags).
+    #[serde(default)]
+    pub validity: TransportValidity,
+}
+
+impl Default for TransportState {
+    fn default() -> Self {
+        Self {
+            playing: true,
+            recording: false,
+            cycle_active: false,
+            project_time_samples: 0,
+            project_time_music: Some(0.0),
+            bar_position_music: None,
+            cycle: None,
+            tempo: Some(120.0),
+            time_signature: Some(TimeSignature::default()),
+            system_time_ns: None,
+            samples_to_next_clock: None,
+            validity: TransportValidity::default(),
+        }
+    }
+}
+
+impl TransportState {
+    /// Default legacy-compatible transport state (playing, 120 BPM, 4/4, position 0).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the `kPlaying` flag (fluent).
+    pub fn with_playing(mut self, playing: bool) -> Self {
+        self.playing = playing;
+        self
+    }
+
+    /// Set the `kRecording` flag (fluent).
+    pub fn with_recording(mut self, recording: bool) -> Self {
+        self.recording = recording;
+        self
+    }
+
+    /// Set the `kCycleActive` flag (fluent).
+    pub fn with_cycle_active(mut self, cycle_active: bool) -> Self {
+        self.cycle_active = cycle_active;
+        self
+    }
+
+    /// Set `projectTimeSamples` (fluent; negative values support preroll).
+    pub fn with_project_time_samples(mut self, samples: i64) -> Self {
+        self.project_time_samples = samples;
+        self
+    }
+
+    /// Set `projectTimeMusic` in quarter notes (fluent).
+    pub fn with_project_time_music(mut self, quarter_notes: Option<f64>) -> Self {
+        self.project_time_music = quarter_notes;
+        self
+    }
+
+    /// Set `barPositionMusic` in quarter notes (fluent).
+    pub fn with_bar_position_music(mut self, bar_position_music: Option<f64>) -> Self {
+        self.bar_position_music = bar_position_music;
+        self
+    }
+
+    /// Derive `bar_position_music` from `project_time_music` and `time_signature` when both are
+    /// present and valid (fluent).
+    pub fn with_derived_bar_position(mut self) -> Self {
+        if let (Some(qn), Some(ts)) = (self.project_time_music, self.time_signature) {
+            if qn.is_finite() && ts.is_valid() {
+                self.bar_position_music = Some(ts.bar_start_music(qn));
+            }
+        }
+        self
+    }
+
+    /// Set cycle/loop bounds in quarter notes (fluent).
+    pub fn with_cycle(mut self, cycle: Option<TransportCycle>) -> Self {
+        self.cycle = cycle;
+        self
+    }
+
+    /// Set tempo in BPM (fluent).
+    pub fn with_tempo(mut self, tempo: Option<f64>) -> Self {
+        self.tempo = tempo;
+        self
+    }
+
+    /// Set time signature (fluent).
+    pub fn with_time_signature(mut self, time_signature: Option<TimeSignature>) -> Self {
+        self.time_signature = time_signature;
+        self
+    }
+
+    /// Set host-supplied `systemTime` in nanoseconds and update `validity.system_time` (fluent).
+    pub fn with_system_time_ns(mut self, system_time_ns: Option<i64>) -> Self {
+        self.system_time_ns = system_time_ns;
+        self.validity.system_time = system_time_ns.is_some();
+        self
+    }
+
+    /// Set `samplesToNextClock` (fluent).
+    pub fn with_samples_to_next_clock(mut self, samples_to_next_clock: Option<i32>) -> Self {
+        self.samples_to_next_clock = samples_to_next_clock;
+        self
+    }
+
+    /// Set explicit validity flags (fluent).
+    pub fn with_validity(mut self, validity: TransportValidity) -> Self {
+        self.validity = validity;
+        self
+    }
+
+    /// Validate all numeric and structural invariants of this transport state.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(qn) = self.project_time_music {
+            if !qn.is_finite() {
+                return Err(Error::InvalidParameter(
+                    "transport musical position must be finite".into(),
+                ));
+            }
+        }
+        if let Some(bar) = self.bar_position_music {
+            if !bar.is_finite() {
+                return Err(Error::InvalidParameter(
+                    "transport bar position must be finite".into(),
+                ));
+            }
+        }
+        if let Some(cycle) = self.cycle {
+            cycle.validate()?;
+        }
+        if let Some(bpm) = self.tempo {
+            if !(bpm.is_finite() && bpm > 0.0) {
+                return Err(Error::InvalidParameter(format!(
+                    "tempo must be finite and positive, got {bpm}"
+                )));
+            }
+        }
+        if let Some(ts) = self.time_signature {
+            ts.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Extract the compatibility [`TransportPosition`] projection.
+    pub fn position(&self) -> TransportPosition {
+        TransportPosition {
+            samples: self.project_time_samples,
+            quarter_notes: self.project_time_music.unwrap_or(0.0),
+        }
+    }
+
+    /// Update `project_time_samples` and `project_time_music` from a [`TransportPosition`],
+    /// keeping `bar_position_music` aligned if it is already active.
+    pub fn set_position(&mut self, position: TransportPosition) {
+        self.project_time_samples = position.samples;
+        self.project_time_music = Some(position.quarter_notes);
+        self.validity.project_time_music = true;
+        if let (Some(prev_bar), Some(ts)) = (self.bar_position_music, self.time_signature) {
+            if ts.is_valid() {
+                let qpb = ts.quarter_notes_per_bar();
+                let bars = ((position.quarter_notes - prev_bar) / qpb).floor();
+                self.bar_position_music = Some(prev_bar + bars * qpb);
+            }
+        }
+    }
+}
 
 /// A clip of MIDI events placed at beat positions on the timeline.
 #[derive(Debug, Clone, Default)]
@@ -387,5 +795,81 @@ mod tests {
             vec![(note_on(60), 0)],
             "lands at offset 0 of the next block"
         );
+    }
+
+    #[test]
+    fn time_signature_supports_denominators_up_to_32_and_bar_math() {
+        for den in [1, 2, 4, 8, 16, 32] {
+            let ts = TimeSignature::new(5, den).expect("valid denominator");
+            assert!(ts.is_valid());
+            assert_eq!(ts.quarter_notes_per_bar(), 4.0 * 5.0 / f64::from(den));
+        }
+        // 7/32 => 7 * 4 / 32 = 0.875 quarter notes per bar.
+        let ts32 = TimeSignature::new(7, 32).unwrap();
+        assert!((ts32.quarter_notes_per_bar() - 0.875).abs() < 1e-12);
+        assert!((ts32.bar_start_music(0.5) - 0.0).abs() < 1e-12);
+        assert!((ts32.bar_start_music(1.0) - 0.875).abs() < 1e-12);
+        // Negative preroll bar starts floor toward -infinity.
+        let ts44 = TimeSignature::new(4, 4).unwrap();
+        assert_eq!(ts44.bar_start_music(-0.5), -4.0);
+        assert_eq!(ts44.bar_start_music(-4.0), -4.0);
+        assert_eq!(ts44.bar_start_music(-4.1), -8.0);
+
+        for (num, den) in [(0, 4), (-3, 4), (4, 0), (4, 3), (4, 64), (4, -8)] {
+            assert!(
+                TimeSignature::new(num, den).is_err(),
+                "{num}/{den} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_cycle_and_state_validation_and_serde_round_trip() {
+        let cycle = TransportCycle::new(4.0, 12.0).expect("valid cycle");
+        assert_eq!(cycle.length_music(), 8.0);
+        assert!(TransportCycle::new(8.0, 4.0).is_err());
+        assert!(TransportCycle::new(f64::NAN, 4.0).is_err());
+        assert!(TransportCycle::new(0.0, f64::INFINITY).is_err());
+
+        let state = TransportState::new()
+            .with_playing(true)
+            .with_recording(true)
+            .with_cycle_active(true)
+            .with_project_time_samples(-512)
+            .with_project_time_music(Some(-0.25))
+            .with_time_signature(Some(TimeSignature::new(5, 32).unwrap()))
+            .with_derived_bar_position()
+            .with_cycle(Some(cycle))
+            .with_tempo(Some(132.5))
+            .with_system_time_ns(Some(1_000_000))
+            .with_samples_to_next_clock(Some(42));
+        state.validate().expect("valid state");
+        // In 5/32 (0.625 qn/bar), -0.25 qn is in bar starting at -0.625.
+        assert!((state.bar_position_music.unwrap() - (-0.625)).abs() < 1e-12);
+
+        let json = serde_json::to_string(&state).expect("serialize");
+        let decoded: TransportState = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, state);
+
+        // Invalid states are rejected cleanly.
+        assert!(TransportState::new()
+            .with_project_time_music(Some(f64::NAN))
+            .validate()
+            .is_err());
+        assert!(TransportState::new()
+            .with_bar_position_music(Some(f64::INFINITY))
+            .validate()
+            .is_err());
+        assert!(TransportState::new()
+            .with_tempo(Some(0.0))
+            .validate()
+            .is_err());
+        assert!(TransportState::new()
+            .with_time_signature(Some(TimeSignature {
+                numerator: 4,
+                denominator: 64,
+            }))
+            .validate()
+            .is_err());
     }
 }

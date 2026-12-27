@@ -457,3 +457,165 @@ fn safe_discovery_finds_dexed_out_of_process() {
 
     std::env::remove_var("VST3_HOST_PROBE_PATH");
 }
+
+// ---------------------------------------------------------------------------
+// moduleinfo.json edge cases (#30, #52) through the public discovery API.
+// ---------------------------------------------------------------------------
+
+struct TempVst3Bundle(std::path::PathBuf);
+
+impl TempVst3Bundle {
+    fn new(label: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "vst3-discovery-test-{label}-{}-{id}.vst3",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(path.join("Contents/Resources")).expect("create bundle");
+        Self(path)
+    }
+}
+
+impl Drop for TempVst3Bundle {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn read_module_info_handles_absent_empty_whitespace_valid_and_malformed() {
+    // Absent
+    let absent = TempVst3Bundle::new("absent");
+    assert_eq!(
+        vst3_host::discovery::read_module_info(&absent.0).expect("absent is Ok(None)"),
+        None
+    );
+
+    // Empty (0-byte) in standard and legacy locations
+    for rel in [
+        "Contents/Resources/moduleinfo.json",
+        "Contents/moduleinfo.json",
+    ] {
+        let empty = TempVst3Bundle::new("empty");
+        std::fs::write(empty.0.join(rel), b"").expect("write empty");
+        assert_eq!(
+            vst3_host::discovery::read_module_info(&empty.0).expect("empty is Ok(None)"),
+            None,
+            "path={rel}"
+        );
+    }
+
+    // Whitespace-only
+    let ws = TempVst3Bundle::new("whitespace");
+    std::fs::write(ws.0.join("Contents/Resources/moduleinfo.json"), " \t\r\n  ")
+        .expect("write whitespace");
+    assert_eq!(
+        vst3_host::discovery::read_module_info(&ws.0).expect("whitespace is Ok(None)"),
+        None
+    );
+
+    // Valid
+    let valid = TempVst3Bundle::new("valid");
+    std::fs::write(
+        valid.0.join("Contents/Resources/moduleinfo.json"),
+        r#"{
+            "Name": "Synth",
+            "Version": "1.0.0",
+            "Classes": [
+                {
+                    "CID": "00112233445566778899AABBCCDDEEFF",
+                    "Category": "Audio Module Class",
+                    "Name": "Synth"
+                }
+            ]
+        }"#,
+    )
+    .expect("write valid");
+    let info = vst3_host::discovery::read_module_info(&valid.0)
+        .expect("valid moduleinfo")
+        .expect("present");
+    assert_eq!(info.name, "Synth");
+    assert_eq!(info.classes.len(), 1);
+
+    // Malformed non-empty
+    let malformed = TempVst3Bundle::new("malformed");
+    std::fs::write(
+        malformed.0.join("Contents/Resources/moduleinfo.json"),
+        b"{ invalid json",
+    )
+    .expect("write malformed");
+    assert!(matches!(
+        vst3_host::discovery::read_module_info(&malformed.0),
+        Err(vst3_host::Error::PluginLoadFailed(_))
+    ));
+
+    // Size limit is still enforced even for whitespace-only files > 4 MiB.
+    let oversized_ws = TempVst3Bundle::new("oversized-ws");
+    std::fs::write(
+        oversized_ws.0.join("Contents/Resources/moduleinfo.json"),
+        vec![b' '; 4 * 1024 * 1024 + 1],
+    )
+    .expect("write oversized whitespace");
+    assert!(matches!(
+        vst3_host::discovery::read_module_info(&oversized_ws.0),
+        Err(vst3_host::Error::PluginLoadFailed(_))
+    ));
+}
+
+#[test]
+fn read_module_info_drops_malformed_compatibility_but_keeps_core_strict() {
+    let mixed = TempVst3Bundle::new("compat-mixed");
+    std::fs::write(
+        mixed.0.join("Contents/Resources/moduleinfo.json"),
+        r#"{
+            "Name": "CompatPlugin",
+            "Version": "2.0.0",
+            "Classes": [
+                {
+                    "CID": "00112233445566778899AABBCCDDEEFF",
+                    "Category": "Audio Module Class",
+                    "Name": "CompatPlugin"
+                }
+            ],
+            "Compatibility": [
+                { "New": "00112233445566778899AABBCCDDEEFF", "Old": ["bad-id"] },
+                { "New": 42, "Old": "wrong-shape" },
+                { "New": "00112233445566778899AABBCCDDEEFF", "Old": ["FFEEDDCCBBAA99887766554433221100"] }
+            ]
+        }"#,
+    )
+    .expect("write mixed compat");
+    let info = vst3_host::discovery::read_module_info(&mixed.0)
+        .expect("malformed compatibility entries should be dropped")
+        .expect("present");
+    assert_eq!(info.name, "CompatPlugin");
+    assert_eq!(
+        info.resolve_class_id("FFEEDDCCBBAA99887766554433221100"),
+        Some("00112233445566778899AABBCCDDEEFF")
+    );
+    assert_eq!(info.compatibility.len(), 1);
+
+    // Core class validation stays strict.
+    let bad_core = TempVst3Bundle::new("bad-core");
+    std::fs::write(
+        bad_core.0.join("Contents/Resources/moduleinfo.json"),
+        r#"{
+            "Name": "BadCore",
+            "Classes": [
+                {
+                    "CID": "short",
+                    "Category": "Audio Module Class",
+                    "Name": "BadCore"
+                }
+            ],
+            "Compatibility": []
+        }"#,
+    )
+    .expect("write bad core");
+    assert!(matches!(
+        vst3_host::discovery::read_module_info(&bad_core.0),
+        Err(vst3_host::Error::PluginLoadFailed(_))
+    ));
+}

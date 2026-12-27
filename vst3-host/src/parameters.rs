@@ -32,6 +32,13 @@ pub struct Parameter {
     pub is_read_only: bool,
     /// Whether the parameter is a bypass control
     pub is_bypass: bool,
+    /// Whether the parameter represents an enumerated list (VST3 `ParameterFlags::kIsList`).
+    ///
+    /// List parameters still use normalized `0.0..=1.0` values; use
+    /// [`crate::Plugin::format_parameter`] or [`crate::ControlLink::format_parameter`] for the
+    /// plugin's own item labels.
+    #[serde(default)]
+    pub is_list: bool,
     /// Parameter flags
     pub flags: u32,
     /// The unit (`IUnitInfo`) the parameter belongs to: the plugin's own grouping, like a
@@ -58,6 +65,7 @@ impl Default for Parameter {
             can_automate: false,
             is_read_only: false,
             is_bypass: false,
+            is_list: false,
             flags: 0,
             unit_id: 0,
         }
@@ -146,8 +154,12 @@ impl Parameter {
     }
 }
 
+/// Maximum number of parameter changes accepted in a single bounded batch call
+/// ([`crate::Plugin::set_parameter_batch`]).
+pub const MAX_PARAMETER_BATCH_SIZE: usize = 4096;
+
 /// Parameter change event
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ParameterChange {
     /// Parameter ID
     pub id: u32,
@@ -155,6 +167,85 @@ pub struct ParameterChange {
     pub value: f64,
     /// Sample offset within the current block
     pub sample_offset: i32,
+}
+
+impl ParameterChange {
+    /// Create a sample-accurate parameter change at `sample_offset` within the next block.
+    pub const fn new(id: u32, value: f64, sample_offset: i32) -> Self {
+        Self {
+            id,
+            value,
+            sample_offset,
+        }
+    }
+
+    /// Create a parameter change at block start (`sample_offset == 0`).
+    pub const fn at_block_start(id: u32, value: f64) -> Self {
+        Self {
+            id,
+            value,
+            sample_offset: 0,
+        }
+    }
+}
+
+impl From<(u32, f64, i32)> for ParameterChange {
+    fn from((id, value, sample_offset): (u32, f64, i32)) -> Self {
+        Self {
+            id,
+            value,
+            sample_offset,
+        }
+    }
+}
+
+/// Which independent source recorded a mirrored parameter value.
+///
+/// Keeping editor gestures, processor-emitted output values, and post-restore preset refreshes
+/// in separate lanes lets host observers, the plugin's own edit controller, and state refresh
+/// logic inspect or drain latest values without stealing from or overwriting one another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ParameterFeedbackSource {
+    /// An edit reported by the plugin's own editor (`IComponentHandler::performEdit`).
+    Editor,
+    /// A value emitted by the audio processor (`ProcessData::outputParameterChanges`), such as
+    /// gain-reduction meters, analyzers, or internal modulation outputs.
+    ProcessorOutput,
+    /// A value read from the edit controller during a state/preset refresh.
+    PresetRefresh,
+}
+
+/// A coalesced latest parameter value recorded for one [`ParameterFeedbackSource`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParameterMirrorEntry {
+    /// Parameter ID.
+    pub id: u32,
+    /// Latest normalized value (`0.0..=1.0`).
+    pub value: f64,
+    /// Which source recorded this value.
+    pub source: ParameterFeedbackSource,
+    /// State-restore revision active when this value was recorded.
+    pub restore_revision: u64,
+    /// Monotonic cross-source write generation for ordering refreshes against newer edits.
+    pub generation: u64,
+}
+
+/// Overflow and revision statistics for a plugin's bounded latest-value parameter mirror.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ParameterMirrorStats {
+    /// Current state-restore revision (incremented on every state restore).
+    pub restore_revision: u64,
+    /// Latest cross-source write generation.
+    pub generation: u64,
+    /// Updates dropped because the bounded editor lane was at capacity.
+    pub editor_overflows: u64,
+    /// Updates dropped because the bounded processor-output lane was at capacity.
+    pub processor_output_overflows: u64,
+    /// Updates dropped because the bounded preset-refresh lane was at capacity.
+    pub preset_refresh_overflows: u64,
+    /// Stale writes discarded because they belonged to an older restore revision or were
+    /// superseded by a newer edit generation.
+    pub stale_writes_discarded: u64,
 }
 
 /// Batch parameter update
@@ -467,6 +558,7 @@ mod tests {
             can_automate: true,
             is_read_only: false,
             is_bypass: false,
+            is_list: false,
             flags: 0,
             unit_id: 0,
         }

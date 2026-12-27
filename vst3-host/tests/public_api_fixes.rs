@@ -8,8 +8,12 @@ use std::time::{Duration, Instant};
 /// pattern as `PROBE_ENV` in `discovery_tests.rs`.
 static PROBE_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn probe_env_guard() -> std::sync::MutexGuard<'static, ()> {
-    PROBE_ENV.lock().unwrap_or_else(|p| p.into_inner())
+/// Proof that the caller holds `PROBE_ENV` while touching `VST3_HOST_PROBE_PATH` or writing
+/// executable fake probe scripts.
+struct ProbeEnvGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+fn probe_env_guard() -> ProbeEnvGuard {
+    ProbeEnvGuard(PROBE_ENV.lock().unwrap_or_else(|p| p.into_inner()))
 }
 
 /// Create a temp directory named after the calling test, cleaned of any previous run.
@@ -20,13 +24,23 @@ fn scratch_dir(name: &str) -> std::path::PathBuf {
     dir
 }
 
-/// Write `script` as an executable `vst3-host-probe` in `dir`.
+/// Write `script` as an executable `vst3-host-probe` in `dir`, requiring a [`ProbeEnvGuard`]
+/// proof so no parallel test can spawn a child while the script file descriptor is still open
+/// for writing (`ETXTBSY` race prevention).
 #[cfg(unix)]
-fn write_fake_probe(dir: &std::path::Path, script: &str) -> std::path::PathBuf {
+fn write_fake_probe(
+    _env: &ProbeEnvGuard,
+    dir: &std::path::Path,
+    script: &str,
+) -> std::path::PathBuf {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     let probe = dir.join("vst3-host-probe");
-    std::fs::write(&probe, script).expect("write fake probe");
-    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).expect("chmod probe");
+    let mut file = std::fs::File::create(&probe).expect("create fake probe");
+    file.write_all(script.as_bytes()).expect("write fake probe");
+    file.set_permissions(std::fs::Permissions::from_mode(0o755))
+        .expect("chmod probe");
+    drop(file);
     probe
 }
 
@@ -51,7 +65,7 @@ fn probe_timeout_holds_when_a_grandchild_inherits_the_stdout_pipe() {
     let dir = scratch_dir("probe-grandchild");
 
     // The "probe" leaves a long-lived grandchild holding stdout, then exits immediately.
-    let probe = write_fake_probe(&dir, "#!/bin/sh\nsleep 30 &\nexit 0\n");
+    let probe = write_fake_probe(&_env, &dir, "#!/bin/sh\nsleep 30 &\nexit 0\n");
     let scan = dir.join("scan");
     std::fs::create_dir_all(&scan).expect("mk scan dir");
     fake_bundle(&scan, "daemon.vst3");
@@ -93,7 +107,7 @@ fn probe_timeout_holds_when_the_probe_hangs_with_a_pipe_holding_grandchild() {
     let _env = probe_env_guard();
     let dir = scratch_dir("probe-hang");
 
-    let probe = write_fake_probe(&dir, "#!/bin/sh\nsleep 30 &\nsleep 30\n");
+    let probe = write_fake_probe(&_env, &dir, "#!/bin/sh\nsleep 30 &\nsleep 30\n");
     let bundle = fake_bundle(&dir, "hangs.vst3");
 
     std::env::set_var("VST3_HOST_PROBE_PATH", &probe);

@@ -35,6 +35,11 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::sync::Mutex;
+
+/// Serialize `editor_smoke` subprocesses so two `TestSynth` runs never open identically titled
+/// windows on the same X11/Xvfb display at the same time.
+static SMOKE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Path to a bundled test plugin; `None` (with a printed note) if it is missing, so an
 /// `--ignored` run on a machine without it degrades gracefully.
@@ -76,6 +81,7 @@ fn run_editor_smoke(plugin: &PathBuf) -> String {
 
 /// [`run_editor_smoke`] with extra arguments for the smoke binary.
 fn run_editor_smoke_with(plugin: &PathBuf, extra: &[&str]) -> String {
+    let _guard = SMOKE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let binary = editor_smoke_binary();
 
     let Output {
