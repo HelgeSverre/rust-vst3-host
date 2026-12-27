@@ -57,89 +57,6 @@ fn note_name_to_midi(name: &str) -> Option<u8> {
     vst3_host::midi::name_to_note(name)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ab_slot_label_maps() {
-        assert_eq!(ab_slot_label(AbSlot::A), "A");
-        assert_eq!(ab_slot_label(AbSlot::B), "B");
-    }
-
-    #[test]
-    fn a_plugin_is_only_current_once_its_load_succeeded() {
-        let path = "/plugins/Dexed.vst3";
-        // Nothing loaded yet: the row must offer to load it.
-        assert_eq!(
-            plugin_row_state(path, None, None),
-            PluginRowState::Available
-        );
-        // Requested but not finished — and a load that then fails leaves no loaded path, so the
-        // row goes back to offering "Load" rather than claiming to be current forever.
-        assert_eq!(
-            plugin_row_state(path, None, Some(path)),
-            PluginRowState::Loading
-        );
-        assert_eq!(
-            plugin_row_state(path, Some("/plugins/Other.vst3"), None),
-            PluginRowState::Available
-        );
-        assert_eq!(
-            plugin_row_state(path, Some(path), None),
-            PluginRowState::Loaded
-        );
-        // Reloading the current plugin reports the in-flight state, not "Current".
-        assert_eq!(
-            plugin_row_state(path, Some(path), Some(path)),
-            PluginRowState::Loading
-        );
-    }
-
-    #[test]
-    fn page_is_clamped_to_the_last_page_with_rows() {
-        // 25 items at 25 per page is one page: any page index collapses to 0.
-        assert_eq!(clamp_page(0, 25, 25), 0);
-        assert_eq!(clamp_page(1, 25, 25), 0);
-        assert_eq!(clamp_page(9, 25, 25), 0);
-        // 26 items is two pages.
-        assert_eq!(clamp_page(1, 26, 25), 1);
-        assert_eq!(clamp_page(2, 26, 25), 1);
-        // An empty list still has a (single) page 0.
-        assert_eq!(clamp_page(3, 0, 25), 0);
-        // A pathological page size must not divide by zero (it degrades to one item per page).
-        assert_eq!(clamp_page(3, 10, 0), 3);
-        assert_eq!(clamp_page(30, 10, 0), 9);
-    }
-
-    #[test]
-    fn test_midi_conversions() {
-        // Test some known values using C3=60 convention
-        assert_eq!(note_name_to_midi("C3"), Some(60)); // User's desired C3
-        assert_eq!(note_name_to_midi("C2"), Some(48));
-        assert_eq!(note_name_to_midi("A3"), Some(69)); // Concert A
-        assert_eq!(note_name_to_midi("C-2"), Some(0));
-        assert_eq!(note_name_to_midi("G8"), Some(127));
-
-        // Test reverse conversion
-        assert_eq!(midi_note_to_name(60), "C3");
-        assert_eq!(midi_note_to_name(48), "C2");
-        assert_eq!(midi_note_to_name(69), "A3");
-        assert_eq!(midi_note_to_name(0), "C-2");
-        assert_eq!(midi_note_to_name(127), "G8");
-
-        // Test accidentals
-        assert_eq!(note_name_to_midi("C#3"), Some(61));
-        assert_eq!(note_name_to_midi("Db3"), Some(61));
-        assert_eq!(note_name_to_midi("F#3"), Some(66));
-
-        // Print for debugging
-        println!("C3 = MIDI {}", note_name_to_midi("C3").unwrap());
-        println!("C4 = MIDI {}", note_name_to_midi("C4").unwrap());
-        println!("C5 = MIDI {}", note_name_to_midi("C5").unwrap());
-    }
-}
-
 // Default plugin to auto-load at startup — the bundled Dexed test plugin (a full-featured
 // FM synth, a good exercise of params/MIDI/audio). Relative to the repo root, which is the
 // working directory under `just inspector` / `cargo run`. If it isn't present, startup falls
@@ -4109,4 +4026,87 @@ fn get_plugin_name_from_path(path: &str) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or(path)
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ab_slot_label_maps() {
+        assert_eq!(ab_slot_label(AbSlot::A), "A");
+        assert_eq!(ab_slot_label(AbSlot::B), "B");
+    }
+
+    #[test]
+    fn a_plugin_is_only_current_once_its_load_succeeded() {
+        let path = "/plugins/Dexed.vst3";
+        // Nothing loaded yet: the row must offer to load it.
+        assert_eq!(
+            plugin_row_state(path, None, None),
+            PluginRowState::Available
+        );
+        // Requested but not finished — and a load that then fails leaves no loaded path, so the
+        // row goes back to offering "Load" rather than claiming to be current forever.
+        assert_eq!(
+            plugin_row_state(path, None, Some(path)),
+            PluginRowState::Loading
+        );
+        assert_eq!(
+            plugin_row_state(path, Some("/plugins/Other.vst3"), None),
+            PluginRowState::Available
+        );
+        assert_eq!(
+            plugin_row_state(path, Some(path), None),
+            PluginRowState::Loaded
+        );
+        // Reloading the current plugin reports the in-flight state, not "Current".
+        assert_eq!(
+            plugin_row_state(path, Some(path), Some(path)),
+            PluginRowState::Loading
+        );
+    }
+
+    #[test]
+    fn page_is_clamped_to_the_last_page_with_rows() {
+        // 25 items at 25 per page is one page: any page index collapses to 0.
+        assert_eq!(clamp_page(0, 25, 25), 0);
+        assert_eq!(clamp_page(1, 25, 25), 0);
+        assert_eq!(clamp_page(9, 25, 25), 0);
+        // 26 items is two pages.
+        assert_eq!(clamp_page(1, 26, 25), 1);
+        assert_eq!(clamp_page(2, 26, 25), 1);
+        // An empty list still has a (single) page 0.
+        assert_eq!(clamp_page(3, 0, 25), 0);
+        // A pathological page size must not divide by zero (it degrades to one item per page).
+        assert_eq!(clamp_page(3, 10, 0), 3);
+        assert_eq!(clamp_page(30, 10, 0), 9);
+    }
+
+    #[test]
+    fn test_midi_conversions() {
+        // Test some known values using C3=60 convention
+        assert_eq!(note_name_to_midi("C3"), Some(60)); // User's desired C3
+        assert_eq!(note_name_to_midi("C2"), Some(48));
+        assert_eq!(note_name_to_midi("A3"), Some(69)); // Concert A
+        assert_eq!(note_name_to_midi("C-2"), Some(0));
+        assert_eq!(note_name_to_midi("G8"), Some(127));
+
+        // Test reverse conversion
+        assert_eq!(midi_note_to_name(60), "C3");
+        assert_eq!(midi_note_to_name(48), "C2");
+        assert_eq!(midi_note_to_name(69), "A3");
+        assert_eq!(midi_note_to_name(0), "C-2");
+        assert_eq!(midi_note_to_name(127), "G8");
+
+        // Test accidentals
+        assert_eq!(note_name_to_midi("C#3"), Some(61));
+        assert_eq!(note_name_to_midi("Db3"), Some(61));
+        assert_eq!(note_name_to_midi("F#3"), Some(66));
+
+        // Print for debugging
+        println!("C3 = MIDI {}", note_name_to_midi("C3").unwrap());
+        println!("C4 = MIDI {}", note_name_to_midi("C4").unwrap());
+        println!("C5 = MIDI {}", note_name_to_midi("C5").unwrap());
+    }
 }
