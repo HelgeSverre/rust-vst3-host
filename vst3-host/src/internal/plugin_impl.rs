@@ -11390,15 +11390,19 @@ mod transport_midi_fixture_tests {
         unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
             kResultOk
         }
+        #[allow(clippy::unnecessary_cast)]
         unsafe fn getBusCount(&self, media_type: MediaType, dir: BusDirection) -> int32 {
             let m = media_type as u32;
             let d = dir as u32;
-            if (m == kAudio && d == kOutput) || (m == kEvent && d == kInput) {
+            if (m == kAudio as u32 && d == kOutput as u32)
+                || (m == kEvent as u32 && d == kInput as u32)
+            {
                 1
             } else {
                 0
             }
         }
+        #[allow(clippy::unnecessary_cast)]
         unsafe fn getBusInfo(
             &self,
             media_type: MediaType,
@@ -11412,9 +11416,13 @@ mod transport_midi_fixture_tests {
             let b = &mut *bus;
             b.mediaType = media_type;
             b.direction = dir;
-            b.channelCount = if media_type as u32 == kAudio { 2 } else { 1 };
+            b.channelCount = if media_type as u32 == kAudio as u32 {
+                2
+            } else {
+                1
+            };
             b.busType = BusTypes_::kMain as i32;
-            b.flags = BusInfo_::BusFlags_::kDefaultActive;
+            b.flags = BusInfo_::BusFlags_::kDefaultActive as u32;
             kResultOk
         }
         unsafe fn getRoutingInfo(
@@ -11463,13 +11471,14 @@ mod transport_midi_fixture_tests {
         ) -> tresult {
             kResultOk
         }
+        #[allow(clippy::unnecessary_cast)]
         unsafe fn getBusArrangement(
             &self,
             dir: BusDirection,
             index: int32,
             arr: *mut SpeakerArrangement,
         ) -> tresult {
-            if dir as u32 == kOutput && index == 0 {
+            if dir as u32 == kOutput as u32 && index == 0 {
                 *arr = 3; // stereo
                 kResultOk
             } else {

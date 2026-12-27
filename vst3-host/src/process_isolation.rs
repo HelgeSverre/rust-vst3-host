@@ -4701,6 +4701,7 @@ pub mod crash_protection {
 /// `ETXTBSY` races under parallel test runs).
 #[cfg(test)]
 pub(crate) mod script_writes {
+    #[cfg(unix)]
     use std::path::Path;
     use std::sync::{RwLock, RwLockReadGuard};
 
