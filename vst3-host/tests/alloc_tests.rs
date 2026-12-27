@@ -241,3 +241,49 @@ fn reserved_sysex_through_process_is_allocation_free() {
          against {echoed} plugin-emitted SysEx copies"
     );
 }
+
+#[test]
+#[ignore = "Requires the bundled test plugin"]
+fn steady_state_process_planar_is_allocation_free() {
+    use vst3_host::audio::{PlanarAudioBuffers, PlanarOutputBus};
+
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_plugins/Dexed.vst3");
+    if !std::path::Path::new(path).exists() {
+        println!("Test plugin not found, skipping");
+        return;
+    }
+    let mut host = Vst3Host::builder()
+        .sample_rate(48000.0)
+        .block_size(512)
+        .build()
+        .unwrap();
+    let mut plugin = host.load_plugin(path).unwrap();
+    plugin.start_processing().unwrap();
+
+    let mut out_l = vec![0.0f32; 512];
+    let mut out_r = vec![0.0f32; 512];
+    for _ in 0..8 {
+        let mut chans: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+        let mut out_buses = [PlanarOutputBus::new(true, &mut chans)];
+        let mut planar = PlanarAudioBuffers::new(&[], &mut out_buses, 512);
+        plugin.process_planar(&mut planar).unwrap();
+    }
+
+    ALLOCS.store(0, Ordering::Relaxed);
+    ON.store(true, Ordering::Relaxed);
+    for _ in 0..100 {
+        let mut chans: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+        let mut out_buses = [PlanarOutputBus::new(true, &mut chans)];
+        let mut planar = PlanarAudioBuffers::new(&[], &mut out_buses, 512);
+        plugin.process_planar(&mut planar).unwrap();
+    }
+    ON.store(false, Ordering::Relaxed);
+
+    let n = ALLOCS.load(Ordering::Relaxed);
+    println!("steady-state process_planar allocations over 100 blocks: {n}");
+    assert_eq!(
+        n, 0,
+        "steady-state process_planar() must not allocate; saw {n} allocations over 100 blocks"
+    );
+}

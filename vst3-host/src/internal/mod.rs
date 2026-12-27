@@ -5,6 +5,7 @@ pub(crate) mod data_exchange;
 pub(crate) mod denormal;
 pub(crate) mod module_info;
 pub(crate) mod module_loader;
+pub(crate) mod parameter_mirror;
 pub(crate) mod plugin_impl;
 pub(crate) mod utils;
 

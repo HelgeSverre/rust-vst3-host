@@ -552,30 +552,16 @@ impl AudioLevels {
         }
     }
 
-    /// Update levels from audio buffers
+    /// Update levels from audio buffers in a single sample pass.
     pub fn update_from_buffers(&mut self, buffers: &[Vec<f32>]) {
-        for (i, buffer) in buffers.iter().enumerate() {
-            if i >= self.channels.len() {
-                break;
-            }
-
-            // Calculate peak
-            let peak = buffer.iter().map(|&x| x.abs()).fold(0.0f32, f32::max);
-
-            // Calculate RMS (guard against a zero-length channel buffer → 0/0 = NaN).
-            let sum_squares: f32 = buffer.iter().map(|&x| x * x).sum();
-            let rms = if buffer.is_empty() {
+        for (channel, buffer) in self.channels.iter_mut().zip(buffers.iter()) {
+            let (peak, sum_squares) = peak_and_sum_squares(buffer);
+            channel.peak = peak;
+            channel.rms = if buffer.is_empty() {
                 0.0
             } else {
                 (sum_squares / buffer.len() as f32).sqrt()
             };
-
-            // Update channel levels
-            let channel = &mut self.channels[i];
-            channel.peak = peak;
-            channel.rms = rms;
-
-            // Update peak hold if necessary
             if peak > channel.peak_hold {
                 channel.peak_hold = peak;
             }
@@ -633,8 +619,7 @@ impl AudioLevels {
                 Some(limit) => &channel[..limit.min(channel.len())],
                 None => channel,
             };
-            let peak = slice.iter().map(|sample| sample.abs()).fold(0.0, f32::max);
-            let sum_squares: f32 = slice.iter().map(|sample| sample * sample).sum();
+            let (peak, sum_squares) = peak_and_sum_squares(slice);
             level.peak = peak;
             level.rms = if slice.is_empty() {
                 0.0
@@ -661,6 +646,48 @@ impl AudioLevels {
     pub fn is_clipping(&self) -> bool {
         self.channels.iter().any(|ch| ch.is_clipping())
     }
+}
+
+/// Fused single-pass peak + sum-of-squares computation over a channel slice.
+///
+/// Unrolled 4-way into independent accumulators so LLVM can emit 4-wide SIMD FMA + FMAX
+/// instructions (`fmla.4s` / `fmaxnm.4s` on ARM64, `vfmadd` / `vmaxps` on x86_64) instead of
+/// serializing floating-point additions across every sample.
+#[inline]
+fn peak_and_sum_squares(samples: &[f32]) -> (f32, f32) {
+    let mut p0 = 0.0f32;
+    let mut p1 = 0.0f32;
+    let mut p2 = 0.0f32;
+    let mut p3 = 0.0f32;
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+
+    let chunks = samples.chunks_exact(4);
+    let remainder = chunks.remainder();
+    for chunk in chunks {
+        let a = chunk[0];
+        let b = chunk[1];
+        let c = chunk[2];
+        let d = chunk[3];
+        p0 = p0.max(a.abs());
+        p1 = p1.max(b.abs());
+        p2 = p2.max(c.abs());
+        p3 = p3.max(d.abs());
+        s0 += a * a;
+        s1 += b * b;
+        s2 += c * c;
+        s3 += d * d;
+    }
+
+    let mut peak = p0.max(p1).max(p2.max(p3));
+    let mut sum_squares = (s0 + s1) + (s2 + s3);
+    for &sample in remainder {
+        peak = peak.max(sample.abs());
+        sum_squares += sample * sample;
+    }
+    (peak, sum_squares)
 }
 
 /// A VST3 speaker arrangement: a bitmask where each set bit is one channel (so the channel

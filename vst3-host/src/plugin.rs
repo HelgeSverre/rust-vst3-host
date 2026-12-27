@@ -242,91 +242,99 @@ pub struct PluginMetadata {
 }
 
 /// Validate a borrowed out-of-place [`PlanarAudioBuffers`] against the current audio bus layout.
+fn validate_planar_bus_slice(
+    label: &str,
+    bus_index: usize,
+    supplied_active: bool,
+    channel_count: usize,
+    channel_lens: impl Iterator<Item = usize>,
+    expected: AudioBusConfig,
+    num_samples: usize,
+) -> Result<()> {
+    if supplied_active != expected.active {
+        return Err(Error::InvalidParameter(format!(
+            "{label} bus {bus_index} activation is stale: expected {}, got {supplied_active}",
+            expected.active
+        )));
+    }
+    if expected.active {
+        if channel_count != expected.channel_count {
+            return Err(Error::InvalidParameter(format!(
+                "{label} bus {bus_index} channel count mismatch: expected {}, got {channel_count}",
+                expected.channel_count
+            )));
+        }
+        for (ch_index, len) in channel_lens.enumerate() {
+            if len < num_samples {
+                return Err(Error::InvalidParameter(format!(
+                    "{label} bus {bus_index} channel {ch_index} is too short: need {num_samples} frames, got {len}"
+                )));
+            }
+        }
+    } else if channel_count != 0 && channel_count != expected.channel_count {
+        return Err(Error::InvalidParameter(format!(
+            "inactive {label} bus {bus_index} channel count mismatch: expected 0 or {}, got {channel_count}",
+            expected.channel_count
+        )));
+    }
+    Ok(())
+}
+
+/// Validate borrowed [`PlanarAudioBuffers`] against an audio bus layout described by iterators
+/// (zero heap allocation on the hot audio path).
+pub(crate) fn validate_planar_buffers_against_iter(
+    expected_inputs: impl ExactSizeIterator<Item = AudioBusConfig>,
+    expected_outputs: impl ExactSizeIterator<Item = AudioBusConfig>,
+    buffers: &PlanarAudioBuffers<'_, '_, '_>,
+) -> Result<()> {
+    if buffers.inputs.len() != expected_inputs.len() {
+        return Err(Error::InvalidParameter(format!(
+            "input bus count mismatch: expected {}, got {}",
+            expected_inputs.len(),
+            buffers.inputs.len()
+        )));
+    }
+    if buffers.outputs.len() != expected_outputs.len() {
+        return Err(Error::InvalidParameter(format!(
+            "output bus count mismatch: expected {}, got {}",
+            expected_outputs.len(),
+            buffers.outputs.len()
+        )));
+    }
+    for (index, (supplied, expected)) in buffers.inputs.iter().zip(expected_inputs).enumerate() {
+        validate_planar_bus_slice(
+            "input",
+            index,
+            supplied.active,
+            supplied.channels.len(),
+            supplied.channels.iter().map(|ch| ch.len()),
+            expected,
+            buffers.num_samples,
+        )?;
+    }
+    for (index, (supplied, expected)) in buffers.outputs.iter().zip(expected_outputs).enumerate() {
+        validate_planar_bus_slice(
+            "output",
+            index,
+            supplied.active,
+            supplied.channels.len(),
+            supplied.channels.iter().map(|ch| ch.len()),
+            expected,
+            buffers.num_samples,
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_planar_buffers_against_layout(
     layout: &AudioBusLayout,
     buffers: &PlanarAudioBuffers<'_, '_, '_>,
 ) -> Result<()> {
-    if buffers.inputs.len() != layout.inputs.len() {
-        return Err(Error::InvalidParameter(format!(
-            "input bus count mismatch: expected {}, got {}",
-            layout.inputs.len(),
-            buffers.inputs.len()
-        )));
-    }
-    if buffers.outputs.len() != layout.outputs.len() {
-        return Err(Error::InvalidParameter(format!(
-            "output bus count mismatch: expected {}, got {}",
-            layout.outputs.len(),
-            buffers.outputs.len()
-        )));
-    }
-    for (index, (supplied, expected)) in buffers.inputs.iter().zip(&layout.inputs).enumerate() {
-        if supplied.active != expected.active {
-            return Err(Error::InvalidParameter(format!(
-                "input bus {index} activation is stale: expected {}, got {}",
-                expected.active, supplied.active
-            )));
-        }
-        if expected.active {
-            if supplied.channels.len() != expected.channel_count {
-                return Err(Error::InvalidParameter(format!(
-                    "input bus {index} channel count mismatch: expected {}, got {}",
-                    expected.channel_count,
-                    supplied.channels.len()
-                )));
-            }
-            for (ch_index, channel) in supplied.channels.iter().enumerate() {
-                if channel.len() < buffers.num_samples {
-                    return Err(Error::InvalidParameter(format!(
-                        "input bus {index} channel {ch_index} is too short: need {} frames, got {}",
-                        buffers.num_samples,
-                        channel.len()
-                    )));
-                }
-            }
-        } else if !supplied.channels.is_empty() && supplied.channels.len() != expected.channel_count
-        {
-            return Err(Error::InvalidParameter(format!(
-                "inactive input bus {index} channel count mismatch: expected 0 or {}, got {}",
-                expected.channel_count,
-                supplied.channels.len()
-            )));
-        }
-    }
-    for (index, (supplied, expected)) in buffers.outputs.iter().zip(&layout.outputs).enumerate() {
-        if supplied.active != expected.active {
-            return Err(Error::InvalidParameter(format!(
-                "output bus {index} activation is stale: expected {}, got {}",
-                expected.active, supplied.active
-            )));
-        }
-        if expected.active {
-            if supplied.channels.len() != expected.channel_count {
-                return Err(Error::InvalidParameter(format!(
-                    "output bus {index} channel count mismatch: expected {}, got {}",
-                    expected.channel_count,
-                    supplied.channels.len()
-                )));
-            }
-            for (ch_index, channel) in supplied.channels.iter().enumerate() {
-                if channel.len() < buffers.num_samples {
-                    return Err(Error::InvalidParameter(format!(
-                        "output bus {index} channel {ch_index} is too short: need {} frames, got {}",
-                        buffers.num_samples,
-                        channel.len()
-                    )));
-                }
-            }
-        } else if !supplied.channels.is_empty() && supplied.channels.len() != expected.channel_count
-        {
-            return Err(Error::InvalidParameter(format!(
-                "inactive output bus {index} channel count mismatch: expected 0 or {}, got {}",
-                expected.channel_count,
-                supplied.channels.len()
-            )));
-        }
-    }
-    Ok(())
+    validate_planar_buffers_against_iter(
+        layout.inputs.iter().copied(),
+        layout.outputs.iter().copied(),
+        buffers,
+    )
 }
 
 /// Whether `layout` satisfies the bus-shape requirements for in-place processing (each output
@@ -343,107 +351,81 @@ pub(crate) fn audio_layout_supports_in_place(layout: &AudioBusLayout) -> bool {
             })
 }
 
-/// Validate borrowed [`PlanarInPlaceBuffers`] against the current audio bus layout.
-pub(crate) fn validate_planar_in_place_against_layout(
-    layout: &AudioBusLayout,
+/// Validate borrowed [`PlanarInPlaceBuffers`] against an audio bus layout described by iterators
+/// (zero heap allocation on the hot audio path).
+pub(crate) fn validate_planar_in_place_against_iter(
+    expected_inputs: impl ExactSizeIterator<Item = AudioBusConfig> + Clone,
+    expected_outputs: impl ExactSizeIterator<Item = AudioBusConfig> + Clone,
     buffers: &PlanarInPlaceBuffers<'_, '_, '_>,
 ) -> Result<()> {
-    if !audio_layout_supports_in_place(layout) {
+    let input_len = expected_inputs.len();
+    let output_len = expected_outputs.len();
+    let supports_in_place = output_len <= input_len
+        && expected_outputs
+            .clone()
+            .zip(expected_inputs.clone())
+            .all(|(output, input)| {
+                output.active == input.active && output.channel_count == input.channel_count
+            });
+    if !supports_in_place {
         return Err(Error::InvalidParameter(format!(
-            "audio bus layout does not support in-place processing (inputs: {}, outputs: {}); \
-             use process_planar for asymmetric or mismatched bus shapes",
-            layout.inputs.len(),
-            layout.outputs.len()
+            "audio bus layout does not support in-place processing (inputs: {input_len}, outputs: {output_len}); \
+             use process_planar for asymmetric or mismatched bus shapes"
         )));
     }
-    if buffers.buses.len() != layout.outputs.len() {
+    if buffers.buses.len() != output_len {
         return Err(Error::InvalidParameter(format!(
-            "in-place bus count mismatch: expected {}, got {}",
-            layout.outputs.len(),
+            "in-place bus count mismatch: expected {output_len}, got {}",
             buffers.buses.len()
         )));
     }
-    let expected_aux = layout.inputs.len() - layout.outputs.len();
+    let expected_aux = input_len - output_len;
     if buffers.aux_inputs.len() != expected_aux {
         return Err(Error::InvalidParameter(format!(
             "auxiliary input bus count mismatch: expected {expected_aux}, got {}",
             buffers.aux_inputs.len()
         )));
     }
-    for (index, (supplied, expected)) in buffers.buses.iter().zip(&layout.outputs).enumerate() {
-        if supplied.active != expected.active {
-            return Err(Error::InvalidParameter(format!(
-                "in-place bus {index} activation is stale: expected {}, got {}",
-                expected.active, supplied.active
-            )));
-        }
-        if expected.active {
-            if supplied.channels.len() != expected.channel_count {
-                return Err(Error::InvalidParameter(format!(
-                    "in-place bus {index} channel count mismatch: expected {}, got {}",
-                    expected.channel_count,
-                    supplied.channels.len()
-                )));
-            }
-            for (ch_index, channel) in supplied.channels.iter().enumerate() {
-                if channel.len() < buffers.num_samples {
-                    return Err(Error::InvalidParameter(format!(
-                        "in-place bus {index} channel {ch_index} is too short: need {} frames, got {}",
-                        buffers.num_samples,
-                        channel.len()
-                    )));
-                }
-            }
-        } else if !supplied.channels.is_empty() && supplied.channels.len() != expected.channel_count
-        {
-            return Err(Error::InvalidParameter(format!(
-                "inactive in-place bus {index} channel count mismatch: expected 0 or {}, got {}",
-                expected.channel_count,
-                supplied.channels.len()
-            )));
-        }
+    for (index, (supplied, expected)) in buffers.buses.iter().zip(expected_outputs).enumerate() {
+        validate_planar_bus_slice(
+            "in-place",
+            index,
+            supplied.active,
+            supplied.channels.len(),
+            supplied.channels.iter().map(|ch| ch.len()),
+            expected,
+            buffers.num_samples,
+        )?;
     }
-    let aux_start = layout.outputs.len();
     for (offset, (supplied, expected)) in buffers
         .aux_inputs
         .iter()
-        .zip(&layout.inputs[aux_start..])
+        .zip(expected_inputs.skip(output_len))
         .enumerate()
     {
-        let bus_index = aux_start + offset;
-        if supplied.active != expected.active {
-            return Err(Error::InvalidParameter(format!(
-                "auxiliary input bus {bus_index} activation is stale: expected {}, got {}",
-                expected.active, supplied.active
-            )));
-        }
-        if expected.active {
-            if supplied.channels.len() != expected.channel_count {
-                return Err(Error::InvalidParameter(format!(
-                    "auxiliary input bus {bus_index} channel count mismatch: expected {}, got {}",
-                    expected.channel_count,
-                    supplied.channels.len()
-                )));
-            }
-            for (ch_index, channel) in supplied.channels.iter().enumerate() {
-                if channel.len() < buffers.num_samples {
-                    return Err(Error::InvalidParameter(format!(
-                        "auxiliary input bus {bus_index} channel {ch_index} is too short: need {} frames, got {}",
-                        buffers.num_samples,
-                        channel.len()
-                    )));
-                }
-            }
-        } else if !supplied.channels.is_empty() && supplied.channels.len() != expected.channel_count
-        {
-            return Err(Error::InvalidParameter(format!(
-                "inactive auxiliary input bus {bus_index} channel count mismatch: expected 0 or {}, got {}",
-                expected.channel_count,
-                supplied.channels.len()
-            )));
-        }
+        validate_planar_bus_slice(
+            "auxiliary input",
+            output_len + offset,
+            supplied.active,
+            supplied.channels.len(),
+            supplied.channels.iter().map(|ch| ch.len()),
+            expected,
+            buffers.num_samples,
+        )?;
     }
     Ok(())
+}
+
+/// Validate borrowed [`PlanarInPlaceBuffers`] against the current audio bus layout.
+pub(crate) fn validate_planar_in_place_against_layout(
+    layout: &AudioBusLayout,
+    buffers: &PlanarInPlaceBuffers<'_, '_, '_>,
+) -> Result<()> {
+    validate_planar_in_place_against_iter(
+        layout.inputs.iter().copied(),
+        layout.outputs.iter().copied(),
+        buffers,
+    )
 }
 
 /// A saved plugin preset: the plugin's identity plus its opaque state blob.
@@ -3523,14 +3505,15 @@ impl Plugin {
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
             .process(buffers)?;
 
-        // Update audio levels
-        if let Ok(mut levels) = self.audio_levels.lock() {
-            levels.update_from_buffers(&buffers.outputs);
-
-            // Trigger audio callback if set
-            if let Some(ref callback) = self.audio_callback {
+        // Update audio levels without blocking the audio thread when a UI thread is polling
+        // `get_output_levels()` (unless a host callback explicitly opted in to every block).
+        if let Some(ref callback) = self.audio_callback {
+            if let Ok(mut levels) = self.audio_levels.lock() {
+                levels.update_from_buffers(&buffers.outputs);
                 callback(&levels);
             }
+        } else if let Ok(mut levels) = self.audio_levels.try_lock() {
+            levels.update_from_buffers(&buffers.outputs);
         }
 
         Ok(())
@@ -3575,11 +3558,13 @@ impl Plugin {
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
             .process_buses(buffers)?;
-        if let Ok(mut levels) = self.audio_levels.lock() {
-            levels.update_from_bus_buffers(&buffers.outputs);
-            if let Some(ref callback) = self.audio_callback {
+        if let Some(ref callback) = self.audio_callback {
+            if let Ok(mut levels) = self.audio_levels.lock() {
+                levels.update_from_bus_buffers(&buffers.outputs);
                 callback(&levels);
             }
+        } else if let Ok(mut levels) = self.audio_levels.try_lock() {
+            levels.update_from_bus_buffers(&buffers.outputs);
         }
         Ok(())
     }
@@ -3601,11 +3586,13 @@ impl Plugin {
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
             .process_planar(buffers)?;
-        if let Ok(mut levels) = self.audio_levels.lock() {
-            levels.update_from_planar_outputs(buffers.outputs, buffers.num_samples);
-            if let Some(ref callback) = self.audio_callback {
+        if let Some(ref callback) = self.audio_callback {
+            if let Ok(mut levels) = self.audio_levels.lock() {
+                levels.update_from_planar_outputs(buffers.outputs, buffers.num_samples);
                 callback(&levels);
             }
+        } else if let Ok(mut levels) = self.audio_levels.try_lock() {
+            levels.update_from_planar_outputs(buffers.outputs, buffers.num_samples);
         }
         Ok(())
     }
@@ -3630,11 +3617,13 @@ impl Plugin {
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
             .process_planar_in_place(buffers)?;
-        if let Ok(mut levels) = self.audio_levels.lock() {
-            levels.update_from_planar_in_place(buffers.buses, buffers.num_samples);
-            if let Some(ref callback) = self.audio_callback {
+        if let Some(ref callback) = self.audio_callback {
+            if let Ok(mut levels) = self.audio_levels.lock() {
+                levels.update_from_planar_in_place(buffers.buses, buffers.num_samples);
                 callback(&levels);
             }
+        } else if let Ok(mut levels) = self.audio_levels.try_lock() {
+            levels.update_from_planar_in_place(buffers.buses, buffers.num_samples);
         }
         Ok(())
     }

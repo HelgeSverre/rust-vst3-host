@@ -376,10 +376,17 @@ fn safe_discovery_survives_a_probe_that_aborts() {
 
     // A "probe" that kills itself with SIGABRT (signal 6) the moment it runs.
     let fake_probe = dir.join("vst3-host-probe");
-    std::fs::write(&fake_probe, "#!/bin/sh\nkill -ABRT $$\n").expect("write fake probe");
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&fake_probe, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod fake probe");
+    {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let mut f = std::fs::File::create(&fake_probe).expect("create fake probe");
+        f.write_all(b"#!/bin/sh\nkill -ABRT $$\n")
+            .expect("write fake probe");
+        f.sync_all().expect("sync fake probe");
+        drop(f);
+        std::fs::set_permissions(&fake_probe, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake probe");
+    }
 
     // A candidate plugin for the scan to feed to the (aborting) probe.
     let scan = dir.join("scan");
@@ -394,7 +401,14 @@ fn safe_discovery_survives_a_probe_that_aborts() {
     )
     .expect("write fake bin");
 
+    struct ProbeEnvReset;
+    impl Drop for ProbeEnvReset {
+        fn drop(&mut self) {
+            std::env::remove_var("VST3_HOST_PROBE_PATH");
+        }
+    }
     std::env::set_var("VST3_HOST_PROBE_PATH", &fake_probe);
+    let _reset = ProbeEnvReset;
     // Generous timeout: this asserts how a child death is *classified*, not how fast it happens,
     // and reaping a SIGABRT child on macOS can take seconds under load (the crash reporter). The
     // old 5s budget made a slow reap look like a hang, flipping the outcome to `TimedOut`.
@@ -402,7 +416,7 @@ fn safe_discovery_survives_a_probe_that_aborts() {
         std::slice::from_ref(&scan),
         std::time::Duration::from_secs(30),
     );
-    std::env::remove_var("VST3_HOST_PROBE_PATH");
+    drop(_reset);
 
     // We are still alive (the abort killed the child, not us), no plugin was returned, and
     // the casualty is recorded as a crash skip.

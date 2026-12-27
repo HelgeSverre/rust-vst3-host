@@ -67,10 +67,22 @@ pub struct IsolatedPluginImpl {
     editor_can_resize: Mutex<Option<bool>>,
     /// Total output audio channels (reported by the helper's introspection).
     output_channels: usize,
+    /// Explicit bus arrangement override configured by the host (replayed on post-crash recovery).
+    bus_arrangements: Option<(
+        Vec<crate::audio::SpeakerArrangement>,
+        Vec<crate::audio::SpeakerArrangement>,
+    )>,
+    /// Explicit bus activation overrides configured by the host (replayed in order on recovery).
+    bus_active_overrides: Vec<(
+        crate::audio::MediaType,
+        crate::audio::BusDirection,
+        i32,
+        bool,
+    )>,
     /// MIDI the plugin has emitted across the boundary, buffered for the host to poll
     /// (mirrors PluginImpl::output_midi). Pre-allocated to [`MAX_OUTPUT_MIDI`] so pushing
     /// inline events from the shared-memory realtime audio path performs zero allocations.
-    output_events: Mutex<Vec<PluginEvent>>,
+    output_events: Mutex<std::collections::VecDeque<PluginEvent>>,
     /// Helper spawn configuration (launch mode, private args, timeouts, stderr mode) reused
     /// verbatim when respawning after a crash.
     helper_config: HelperProcessConfig,
@@ -84,6 +96,10 @@ pub struct IsolatedPluginImpl {
     /// Active shared-memory realtime audio transport client, if negotiated with the helper.
     #[cfg(feature = "process-isolation")]
     realtime_host: Mutex<Option<crate::realtime_ipc::RealtimeAudioHost>>,
+    /// Set by the audio path when the shared-memory realtime transport suffers a terminal fault
+    /// (e.g. deadline exceeded or disconnect), telling the control plane to terminate and
+    /// recover the wedged helper rather than stranding `process()` permanently.
+    rt_faulted: AtomicBool,
     /// Pre-allocated scratch buffer for output MIDI events decoded from shared memory on the
     /// audio callback hot path (zero allocations per block).
     #[cfg(feature = "process-isolation")]
@@ -161,7 +177,9 @@ impl IsolatedPluginImpl {
             editor_size: Mutex::new(None),
             editor_can_resize: Mutex::new(None),
             output_channels,
-            output_events: Mutex::new(Vec::with_capacity(MAX_OUTPUT_MIDI)),
+            bus_arrangements: None,
+            bus_active_overrides: Vec::new(),
+            output_events: Mutex::new(std::collections::VecDeque::with_capacity(MAX_OUTPUT_MIDI)),
             helper_config,
             #[cfg(feature = "process-isolation")]
             realtime_ipc_config: None,
@@ -169,6 +187,7 @@ impl IsolatedPluginImpl {
             realtime_ipc_deadline: crate::realtime_ipc::DEFAULT_RT_BLOCK_DEADLINE,
             #[cfg(feature = "process-isolation")]
             realtime_host: Mutex::new(None),
+            rt_faulted: AtomicBool::new(false),
             #[cfg(feature = "process-isolation")]
             rt_output_midi_scratch: Vec::new(),
             #[cfg(feature = "process-isolation")]
@@ -292,6 +311,7 @@ impl IsolatedPluginImpl {
             RealtimeIpcError::NotProcessing => Error::NotProcessing,
             RealtimeIpcError::ProcessFailed(code) => Error::ProcessFailed(code),
             RealtimeIpcError::DeadlineExceeded(_) => {
+                self.rt_faulted.store(true, Ordering::Release);
                 self.advance_generation_and_invalidate(None);
                 Error::PluginTimeout
             }
@@ -304,6 +324,7 @@ impl IsolatedPluginImpl {
             | RealtimeIpcError::BoundsExceeded { .. }
             | RealtimeIpcError::Io(_)
             | RealtimeIpcError::UnsupportedPlatform => {
+                self.rt_faulted.store(true, Ordering::Release);
                 self.advance_generation_and_invalidate(None);
                 Error::PluginCrashed
             }
@@ -314,7 +335,7 @@ impl IsolatedPluginImpl {
     /// pre-allocated `output_events` ring without performing any heap allocation.
     #[cfg(feature = "process-isolation")]
     fn record_rt_output_midi(
-        output_events: &Mutex<Vec<PluginEvent>>,
+        output_events: &Mutex<std::collections::VecDeque<PluginEvent>>,
         scratch: &[crate::realtime_ipc::SharedMidiEvent],
         count: usize,
     ) {
@@ -325,9 +346,9 @@ impl IsolatedPluginImpl {
             for shared in scratch.iter().take(count) {
                 if let Some(ev) = shared.to_plugin_event() {
                     if buf.len() >= MAX_OUTPUT_MIDI {
-                        buf.drain(0..1);
+                        buf.pop_front();
                     }
-                    buf.push(ev);
+                    buf.push_back(ev);
                 }
             }
         }
@@ -335,17 +356,22 @@ impl IsolatedPluginImpl {
 
     /// Advance the fault/instance generation and invalidate any deferred operations bound to
     /// older generations so they can never replay into a replacement helper.
+    ///
+    /// When `exact_replacement` is `None` (fault), allocates from the same global monotonic
+    /// [`HelperGeneration::allocate`] counter that [`PluginHostProcess`] uses on spawn so a
+    /// freshly spawned replacement always gets a strictly newer generation. When
+    /// `exact_replacement` is `Some(gen)`, adopts `gen` directly so `self.generation()` stays
+    /// synchronized with `process.generation()`.
     fn advance_generation_and_invalidate(
         &self,
-        min_next: Option<HelperGeneration>,
+        exact_replacement: Option<HelperGeneration>,
     ) -> HelperGeneration {
+        let target_raw = exact_replacement
+            .unwrap_or_else(HelperGeneration::allocate)
+            .get();
         let mut current = self.generation.load(Ordering::Acquire);
         loop {
-            let candidate = current.saturating_add(1);
-            let target = match min_next {
-                Some(gen) => candidate.max(gen.get()),
-                None => candidate,
-            };
+            let target = current.max(target_raw);
             match self.generation.compare_exchange_weak(
                 current,
                 target,
@@ -483,6 +509,11 @@ impl IsolatedPluginImpl {
             .process
             .lock()
             .map_err(|e| Error::Other(format!("Failed to lock process: {}", e)))?;
+
+        if self.rt_faulted.load(Ordering::Acquire) {
+            process.kill_for_fault();
+            return Err(Error::PluginCrashed);
+        }
 
         process
             .send_command_typed(command)
@@ -915,10 +946,11 @@ impl PluginInternal for IsolatedPluginImpl {
                 // Buffer any MIDI the plugin emitted this block for the host to poll.
                 if !output_events.is_empty() {
                     if let Ok(mut buf) = self.output_events.lock() {
-                        buf.extend(output_events);
-                        if buf.len() > MAX_OUTPUT_MIDI {
-                            let drop = buf.len() - MAX_OUTPUT_MIDI;
-                            buf.drain(0..drop);
+                        for ev in output_events {
+                            if buf.len() >= MAX_OUTPUT_MIDI {
+                                buf.pop_front();
+                            }
+                            buf.push_back(ev);
                         }
                     }
                 }
@@ -1017,10 +1049,11 @@ impl PluginInternal for IsolatedPluginImpl {
                 }
                 if !output_events.is_empty() {
                     if let Ok(mut queued) = self.output_events.lock() {
-                        queued.extend(output_events);
-                        if queued.len() > MAX_OUTPUT_MIDI {
-                            let drop_count = queued.len() - MAX_OUTPUT_MIDI;
-                            queued.drain(0..drop_count);
+                        for ev in output_events {
+                            if queued.len() >= MAX_OUTPUT_MIDI {
+                                queued.pop_front();
+                            }
+                            queued.push_back(ev);
                         }
                     }
                 }
@@ -1109,7 +1142,18 @@ impl PluginInternal for IsolatedPluginImpl {
                 active,
             },
             "SetBusActive",
-        )
+        )?;
+        if let Some(existing) = self
+            .bus_active_overrides
+            .iter_mut()
+            .find(|(m, d, idx, _)| *m == media_type && *d == direction && *idx == bus_index)
+        {
+            existing.3 = active;
+        } else {
+            self.bus_active_overrides
+                .push((media_type, direction, bus_index, active));
+        }
+        Ok(())
     }
 
     fn bus_arrangements(&self) -> Result<crate::audio::BusArrangements> {
@@ -1136,6 +1180,7 @@ impl PluginInternal for IsolatedPluginImpl {
             },
             "SetBusArrangements",
         )?;
+        self.bus_arrangements = Some((inputs.to_vec(), outputs.to_vec()));
         // The negotiated layout may have changed the channel count: refresh the cached
         // total from what the helper's plugin actually applied (it may decline a request
         // and keep its own arrangement), so output_channel_count() stays live like the
@@ -1771,7 +1816,7 @@ impl PluginInternal for IsolatedPluginImpl {
     fn take_output_events(&self) -> Vec<PluginEvent> {
         self.output_events
             .lock()
-            .map(|mut o| std::mem::take(&mut *o))
+            .map(|mut o| o.drain(..).collect())
             .unwrap_or_default()
     }
 
@@ -1875,31 +1920,95 @@ impl IsolatedPluginImpl {
             Err(error) => return Err(self.map_isolation_error(error)),
         }
 
+        // Replay a single recovery command. Terminal helper failures always abort recovery so a
+        // dead helper is never installed; `required` commands (like `StartProcessing`) also abort
+        // on plugin-level `HostResponse::Error`.
+        let replay = |fresh: &mut PluginHostProcess,
+                      command: HostCommand,
+                      what: &str,
+                      required: bool|
+         -> Result<()> {
+            match fresh.send_command_typed(command) {
+                Ok(HostResponse::Error { message }) if required => Err(Error::ProcessError(
+                    format!("recovery {what} failed: {message}"),
+                )),
+                Ok(_) => Ok(()),
+                Err(error) => Err(self.map_isolation_error(error)),
+            }
+        };
+
         // Re-apply a non-default process mode before (re)starting processing — the fresh
-        // helper's plugin comes up in `Realtime`. Best-effort, like the rest of the replay.
+        // helper's plugin comes up in `Realtime`.
         if self.process_mode != crate::plugin::ProcessMode::Realtime {
-            let _ = fresh.send_command_typed(HostCommand::SetProcessMode {
-                mode: self.process_mode,
-            });
+            replay(
+                &mut fresh,
+                HostCommand::SetProcessMode {
+                    mode: self.process_mode,
+                },
+                "SetProcessMode",
+                false,
+            )?;
+        }
+
+        // Re-apply custom speaker arrangements and bus activation overrides before starting
+        // processing so the recovered helper matches the host's bus layout.
+        if let Some((ref inputs, ref outputs)) = self.bus_arrangements {
+            replay(
+                &mut fresh,
+                HostCommand::SetBusArrangements {
+                    inputs: inputs.clone(),
+                    outputs: outputs.clone(),
+                },
+                "SetBusArrangements",
+                false,
+            )?;
+        }
+        for &(media_type, direction, bus_index, active) in &self.bus_active_overrides {
+            replay(
+                &mut fresh,
+                HostCommand::SetBusActive {
+                    media_type,
+                    direction,
+                    bus_index,
+                    active,
+                },
+                "SetBusActive",
+                false,
+            )?;
         }
 
         // Tempo and time signature travel with `LoadPlugin` above; the transport's playing
         // state does not, and a fresh plugin comes up playing.
         if !self.is_playing {
-            let _ = fresh.send_command_typed(HostCommand::SetPlaying { playing: false });
+            replay(
+                &mut fresh,
+                HostCommand::SetPlaying { playing: false },
+                "SetPlaying",
+                false,
+            )?;
         }
 
         // Replay full host-owned transport state (bar position, cycle bounds, recording/cycle
         // flags, explicit validity mask, negative preroll positions) when configured.
         if self.has_explicit_transport_state {
-            let _ = fresh.send_command_typed(HostCommand::SetTransportState {
-                state: self.transport_state,
-            });
+            replay(
+                &mut fresh,
+                HostCommand::SetTransportState {
+                    state: self.transport_state,
+                },
+                "SetTransportState",
+                false,
+            )?;
         }
 
         // Restore processing state (parameter values are NOT replayed; see Plugin::recover).
         if self.is_processing {
-            let _ = fresh.send_command_typed(HostCommand::StartProcessing);
+            replay(
+                &mut fresh,
+                HostCommand::StartProcessing,
+                "StartProcessing",
+                true,
+            )?;
         }
 
         // Re-establish shared-memory realtime audio transport bound to the new generation when
@@ -1911,15 +2020,16 @@ impl IsolatedPluginImpl {
 
         let fresh_generation = fresh.generation();
         *process = fresh;
+        self.rt_faulted.store(false, Ordering::Release);
 
         #[cfg(feature = "process-isolation")]
         if let Ok(mut rt_slot) = self.realtime_host.lock() {
             *rt_slot = fresh_rt;
         }
 
-        // Advance generation strictly past both the previous fault generation and the fresh
-        // helper's generation, invalidating every deferred operation (including deferred MIDI
-        // panic obligations) from earlier helper instances.
+        // Adopt the fresh helper's generation (guaranteed strictly newer than any prior fault
+        // generation because both draw from `HelperGeneration::allocate()`), keeping
+        // `self.generation()` synchronized with `process.generation()`.
         self.advance_generation_and_invalidate(Some(fresh_generation));
         self.midi_generation.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut pending) = self.deferred_panic_generation.lock() {
@@ -2328,7 +2438,7 @@ mod tests {
             .defer_command(HostCommand::SetParameter { id: 99, value: 0.9 })
             .expect("defer command");
         assert_eq!(deferred_gen, old_gen);
-        plugin.output_events.lock().unwrap().push(
+        plugin.output_events.lock().unwrap().push_back(
             MidiEvent::NoteOn {
                 channel: crate::midi::MidiChannel::Ch1,
                 note: 60,
@@ -2546,5 +2656,91 @@ mod tests {
         let mut buf = AudioBuffers::new(0, 2, 2, 48_000.0);
         plugin.process(&mut buf).expect("JSON fallback succeeds");
         assert_eq!(buf.outputs[0], vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn recovery_keeps_generation_in_sync_and_replays_bus_state_and_checks_start_processing() {
+        let marker_dir = std::env::temp_dir().join(format!(
+            "vst3_iso_recover_marker_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&marker_dir);
+        std::fs::create_dir_all(&marker_dir).expect("marker dir");
+        let fail_start = marker_dir.join("fail_start");
+
+        let extra = format!(
+            concat!(
+                "    *SetBusArrangements*) printf '%s\\n' '{{\"Success\":{{\"message\":\"ok\"}}}}' ;;\n",
+                "    *BusArrangements*) printf '%s\\n' '{{\"BusArrangements\":{{\"arrangements\":{{\"inputs\":[3],\"outputs\":[3]}}}}}}' ;;\n",
+                "    *StartProcessing*)\n",
+                "      if [ -f '{fail_start}' ]; then\n",
+                "        printf '%s\\n' '{{\"Error\":{{\"message\":\"boom on start\"}}}}'\n",
+                "      else\n",
+                "        printf '%s\\n' '{{\"Success\":{{\"message\":\"ok\"}}}}'\n",
+                "      fi ;;\n",
+                "    *StopProcessing*) exit 42 ;;\n",
+            ),
+            fail_start = fail_start.display(),
+        );
+        let fake = FakeHelper::with_extra_cases("recover_audit", &extra);
+        let mut plugin = isolated(&fake);
+
+        plugin
+            .set_bus_arrangements(
+                &[crate::audio::SpeakerArrangement::STEREO],
+                &[crate::audio::SpeakerArrangement::STEREO],
+            )
+            .expect("set_bus_arrangements");
+        plugin
+            .set_bus_active(
+                crate::audio::MediaType::Audio,
+                crate::audio::BusDirection::Input,
+                1,
+                true,
+            )
+            .expect("set_bus_active");
+        plugin.start_processing().expect("start_processing");
+
+        // Crash the helper via StopProcessing (exits 42).
+        let err = plugin.stop_processing().unwrap_err();
+        assert!(matches!(err, Error::PluginCrashed));
+
+        // Fail StartProcessing on the first recovery attempt -> recover() MUST return Err and
+        // NOT install the helper or increment recovery_count.
+        std::fs::write(&fail_start, b"1").expect("create marker");
+        assert!(plugin.recover().is_err());
+        assert_eq!(plugin.recovery_count(), 0);
+
+        // Allow StartProcessing to succeed -> recover() succeeds, replays bus arrangements and
+        // bus activation, and keeps plugin.generation() in sync with process.generation().
+        std::fs::remove_file(&fail_start).expect("remove marker");
+        plugin.recover().expect("recover succeeds");
+        assert_eq!(plugin.recovery_count(), 1);
+
+        let g = plugin.generation();
+        assert_eq!(
+            plugin
+                .defer_command(HostCommand::GetParameter { id: 0 })
+                .expect("defer_command"),
+            g
+        );
+        assert!(plugin
+            .send_command_once_for_generation(g, HostCommand::GetParameter { id: 0 })
+            .is_ok());
+
+        let requests = fake.requests();
+        let last_load_idx = requests
+            .iter()
+            .rposition(|line| line.contains("LoadPlugin"))
+            .expect("LoadPlugin logged");
+        let after_load = &requests[last_load_idx + 1..];
+        assert!(
+            after_load.iter().any(|l| l.contains("SetBusArrangements"))
+                && after_load.iter().any(|l| l.contains("SetBusActive")),
+            "bus arrangements and activation must be replayed after LoadPlugin: {after_load:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&marker_dir);
     }
 }

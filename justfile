@@ -131,3 +131,8 @@ clippy:
 # Run formatting, lint, and tests
 [group('lint')]
 check: fmt-check clippy test
+
+# Remove Cargo build artifacts to reclaim disk space
+[group('build')]
+clean:
+    cargo clean

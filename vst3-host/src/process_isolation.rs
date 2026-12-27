@@ -2489,6 +2489,19 @@ impl PluginHostProcess {
         self.join_readers_bounded();
         self.dead = true;
     }
+
+    /// Immediately terminate a wedged or faulted helper (for example after a shared-memory
+    /// realtime audio deadline fault) without waiting for a graceful `Shutdown` reply, marking
+    /// this process dead so `auto_recover` can respawn a fresh helper.
+    pub(crate) fn kill_for_fault(&mut self) {
+        self.stdin = None;
+        if let Some(mut process) = self.process.take() {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
+        self.join_readers_bounded();
+        self.dead = true;
+    }
 }
 
 impl Drop for PluginHostProcess {

@@ -454,9 +454,29 @@ pub fn get_plugin_info(path: &Path) -> Result<PluginInfo> {
 ///
 /// [`EditorProbePolicy::Lazy`]: crate::plugin::EditorProbePolicy::Lazy
 pub fn get_plugin_info_with_options(path: &Path, options: DiscoveryOptions) -> Result<PluginInfo> {
+    inspect_plugin_bundle(path, options, false).map(|(info, _)| info)
+}
+
+/// Shared single-pass bundle introspection backing both [`get_plugin_info_with_options`] and
+/// [`get_detailed_plugin_info_with_options`] so detailed inspection loads the module and
+/// instantiates `IComponent` only once instead of twice.
+fn inspect_plugin_bundle(
+    path: &Path,
+    options: DiscoveryOptions,
+    collect_details: bool,
+) -> Result<(PluginInfo, Option<DetailedPluginDetails>)> {
     use vst3::Steinberg::Vst::BusDirections_::*;
+    use vst3::Steinberg::Vst::BusInfo as VstBusInfo;
     use vst3::Steinberg::Vst::MediaTypes_::*;
     use vst3::{ComPtr, Interface, Steinberg::Vst::*, Steinberg::*};
+
+    // When detailed info is requested, read static metadata before loading executable code so
+    // malformed or hostile `moduleinfo.json` is rejected by the bounded parser first.
+    let module_info = if collect_details {
+        read_module_info(path)?
+    } else {
+        None
+    };
 
     unsafe {
         // Declared before the module and factory so it drops *after* them: locals drop in
@@ -483,10 +503,31 @@ pub fn get_plugin_info_with_options(path: &Path, options: DiscoveryOptions) -> R
         })?;
 
         // Get factory info
-        let mut factory_info: PFactoryInfo = std::mem::zeroed();
-        factory.getFactoryInfo(&mut factory_info);
+        let mut factory_info_raw: PFactoryInfo = std::mem::zeroed();
+        factory.getFactoryInfo(&mut factory_info_raw);
 
-        let vendor = crate::internal::utils::c_str_to_string(&factory_info.vendor);
+        let vendor = crate::internal::utils::c_str_to_string(&factory_info_raw.vendor);
+
+        let factory_info = collect_details.then(|| FactoryInfo {
+            vendor: vendor.clone(),
+            url: crate::internal::utils::c_str_to_string(&factory_info_raw.url),
+            email: crate::internal::utils::c_str_to_string(&factory_info_raw.email),
+            flags: factory_info_raw.flags,
+        });
+        let compatibility = if collect_details {
+            match module_info.as_ref() {
+                Some(module_info) => module_info.compatibility.clone(),
+                None => crate::internal::module_info::read_factory_compatibility(&factory)?,
+            }
+        } else {
+            Vec::new()
+        };
+        let classes = if collect_details {
+            collect_classes(&factory)
+        } else {
+            Vec::new()
+        };
+        let mut buses = BusLayout::default();
 
         // Find audio component
         let num_classes = factory.countClasses();
@@ -545,7 +586,7 @@ pub fn get_plugin_info_with_options(path: &Path, options: DiscoveryOptions) -> R
 
                     uid = crate::internal::utils::format_class_uid(&class_info.cid);
 
-                    // Try to create component to get more info
+                    // Try to create component to get bus counts (and detailed bus info if asked).
                     let mut component_ptr: *mut IComponent = ptr::null_mut();
                     let result = factory.createInstance(
                         class_info.cid.as_ptr() as *const std::os::raw::c_char,
@@ -569,6 +610,34 @@ pub fn get_plugin_info_with_options(path: &Path, options: DiscoveryOptions) -> R
                         // MIDI capability from event bus presence.
                         has_midi_input = component.getBusCount(kEvent as i32, kInput as i32) > 0;
                         has_midi_output = component.getBusCount(kEvent as i32, kOutput as i32) > 0;
+
+                        if collect_details {
+                            let collect =
+                                |media: i32, dir: i32| -> Vec<crate::discovery::BusInfo> {
+                                    let mut out = Vec::new();
+                                    let count = component.getBusCount(media, dir);
+                                    for idx in 0..count {
+                                        let mut bi: VstBusInfo = std::mem::zeroed();
+                                        if component.getBusInfo(media, dir, idx, &mut bi)
+                                            == kResultOk
+                                        {
+                                            out.push(crate::discovery::BusInfo {
+                                                name: crate::internal::utils::vst_string_to_string(
+                                                    &bi.name,
+                                                ),
+                                                bus_type: bi.busType,
+                                                flags: bi.flags as i32,
+                                                channel_count: bi.channelCount,
+                                            });
+                                        }
+                                    }
+                                    out
+                                };
+                            buses.audio_inputs = collect(kAudio as i32, kInput as i32);
+                            buses.audio_outputs = collect(kAudio as i32, kOutput as i32);
+                            buses.event_inputs = collect(kEvent as i32, kInput as i32);
+                            buses.event_outputs = collect(kEvent as i32, kOutput as i32);
+                        }
 
                         // GUI detection (lightweight, never calls `createView`). Under
                         // `EditorProbePolicy::Lazy`, do not treat unprobed controller presence as
@@ -601,7 +670,7 @@ pub fn get_plugin_info_with_options(path: &Path, options: DiscoveryOptions) -> R
             }
         }
 
-        Ok(PluginInfo {
+        let info = PluginInfo {
             path: path.to_path_buf(),
             name: if plugin_name.is_empty() {
                 path.file_stem()
@@ -620,8 +689,24 @@ pub fn get_plugin_info_with_options(path: &Path, options: DiscoveryOptions) -> R
             has_midi_input,
             has_midi_output,
             has_gui,
-        })
+        };
+        let details = factory_info.map(|factory| DetailedPluginDetails {
+            factory,
+            classes,
+            buses,
+            module_info,
+            compatibility,
+        });
+        Ok((info, details))
     }
+}
+
+struct DetailedPluginDetails {
+    factory: FactoryInfo,
+    classes: Vec<ClassInfo>,
+    buses: BusLayout,
+    module_info: Option<ModuleInfo>,
+    compatibility: Vec<ClassCompatibility>,
 }
 
 /// What a module's factory declares, without instantiating anything.
@@ -804,112 +889,18 @@ pub fn get_detailed_plugin_info_with_options(
     path: &Path,
     options: DiscoveryOptions,
 ) -> Result<DetailedPluginInfo> {
-    use vst3::Steinberg::Vst::BusDirections_::*;
-    use vst3::Steinberg::Vst::BusInfo as VstBusInfo;
-    use vst3::Steinberg::Vst::MediaTypes_::*;
-    use vst3::{ComPtr, Interface, Steinberg::Vst::*, Steinberg::*};
-
-    // Static metadata is read before loading code so malformed or hostile metadata is rejected
-    // by the bounded parser. Runtime bus information still comes from the component.
-    let module_info = read_module_info(path)?;
-
-    // Reuse the lightweight pass for the basic info.
-    let info = get_plugin_info_with_options(path, options)?;
-
-    unsafe {
-        // Declared first so it outlives the module and factory — see `get_plugin_info` for
-        // why `setHostContext` makes this ordering load-bearing.
-        let host_app = crate::internal::com_implementations::create_host_application();
-        let host_ctx = host_app.to_com_ptr::<IHostApplication>();
-        let context = host_ctx
-            .as_ref()
-            .map(|p| p.as_ptr() as *mut FUnknown)
-            .unwrap_or(ptr::null_mut());
-
-        let module = crate::internal::module_loader::load_module(path)?;
-        let factory_ptr = module.get_factory()?;
-        let factory = ComPtr::<IPluginFactory>::from_raw(factory_ptr).ok_or_else(|| {
-            crate::Error::PluginLoadFailed("Failed to create factory ComPtr".to_string())
-        })?;
-        let compatibility = match module_info.as_ref() {
-            Some(module_info) => module_info.compatibility.clone(),
-            None => crate::internal::module_info::read_factory_compatibility(&factory)?,
-        };
-
-        // Factory identity.
-        let mut fi: PFactoryInfo = std::mem::zeroed();
-        factory.getFactoryInfo(&mut fi);
-        let factory_info = FactoryInfo {
-            vendor: crate::internal::utils::c_str_to_string(&fi.vendor),
-            url: crate::internal::utils::c_str_to_string(&fi.url),
-            email: crate::internal::utils::c_str_to_string(&fi.email),
-            flags: fi.flags,
-        };
-
-        // Exported classes + locate the audio component class id.
-        let classes = collect_classes(&factory);
-        let mut audio_cid: Option<[std::os::raw::c_char; 16]> = None;
-        for index in 0..factory.countClasses() {
-            let mut ci: PClassInfo = std::mem::zeroed();
-            if factory.getClassInfo(index, &mut ci) == kResultOk
-                && crate::internal::utils::c_str_to_string(&ci.category)
-                    .contains("Audio Module Class")
-            {
-                audio_cid = Some(ci.cid);
-                break;
-            }
-        }
-
-        // Bus layout from the audio component.
-        let mut buses = BusLayout::default();
-        if let Some(cid) = audio_cid {
-            let mut component_ptr: *mut IComponent = ptr::null_mut();
-            let result = factory.createInstance(
-                cid.as_ptr(),
-                IComponent::IID.as_ptr() as *const std::os::raw::c_char,
-                &mut component_ptr as *mut _ as *mut _,
-            );
-            if result == kResultOk && !component_ptr.is_null() {
-                if let Some(component) = ComPtr::<IComponent>::from_raw(component_ptr) {
-                    // Initialize with a host context (null crashes u-he/Waves plugins).
-                    component.initialize(context);
-
-                    let collect = |media: i32, dir: i32| -> Vec<crate::discovery::BusInfo> {
-                        let mut out = Vec::new();
-                        let count = component.getBusCount(media, dir);
-                        for i in 0..count {
-                            let mut bi: VstBusInfo = std::mem::zeroed();
-                            if component.getBusInfo(media, dir, i, &mut bi) == kResultOk {
-                                out.push(crate::discovery::BusInfo {
-                                    name: crate::internal::utils::vst_string_to_string(&bi.name),
-                                    bus_type: bi.busType,
-                                    flags: bi.flags as i32,
-                                    channel_count: bi.channelCount,
-                                });
-                            }
-                        }
-                        out
-                    };
-
-                    buses.audio_inputs = collect(kAudio as i32, kInput as i32);
-                    buses.audio_outputs = collect(kAudio as i32, kOutput as i32);
-                    buses.event_inputs = collect(kEvent as i32, kInput as i32);
-                    buses.event_outputs = collect(kEvent as i32, kOutput as i32);
-
-                    component.terminate();
-                }
-            }
-        }
-
-        Ok(DetailedPluginInfo {
-            info,
-            factory: factory_info,
-            classes,
-            buses,
-            module_info,
-            compatibility,
-        })
-    }
+    let (info, details) = inspect_plugin_bundle(path, options, true)?;
+    let details = details.ok_or_else(|| {
+        crate::Error::PluginLoadFailed("missing detailed plugin metadata".to_string())
+    })?;
+    Ok(DetailedPluginInfo {
+        info,
+        factory: details.factory,
+        classes: details.classes,
+        buses: details.buses,
+        module_info: details.module_info,
+        compatibility: details.compatibility,
+    })
 }
 
 // ---------------------------------------------------------------------------

@@ -354,6 +354,25 @@ mod xembed {
     pub const VERSION: u32 = 0;
 }
 
+/// Whether an X11 `FocusIn` / `FocusOut` event on the embedder window represents a real
+/// top-level focus transition that should be forwarded as XEmbed activation/focus messages.
+///
+/// Per the XEmbed 0.5 specification, `NotifyInferior` (focus moving between the embedder and its
+/// embedded child) and `NotifyGrab` / `NotifyUngrab` (temporary pointer/keyboard grabs such as
+/// popup menus) must NOT trigger `XEMBED_FOCUS_OUT` / `XEMBED_WINDOW_DEACTIVATE`.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn should_forward_xembed_focus(is_inferior: bool, is_grab_or_ungrab: bool) -> bool {
+    !is_inferior && !is_grab_or_ungrab
+}
+
+/// Whether a child window reported by `CreateNotify` / `ReparentNotify` should be adopted as the
+/// active XEmbed client. Only adopts when no client is currently tracked so secondary transient
+/// children (tooltips, popups, GL overlays) do not overwrite the primary editor window.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn should_adopt_xembed_child(current_client: u32, candidate_window: u32) -> bool {
+    current_client == 0 && candidate_window != 0
+}
+
 /// Whether the embedder should map a client given its `_XEMBED_INFO` `(version, flags)`.
 ///
 /// A client that publishes no `_XEMBED_INFO` at all is not speaking XEmbed, so map it
@@ -730,6 +749,16 @@ impl PluginWindow {
                 if hwnd.is_null() {
                     return Err(Error::Other("Failed to create native window".to_string()));
                 }
+                let hwnd_key = hwnd as usize;
+                // Clear any stale entries in case Windows reused an HWND slot.
+                close_requests()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&hwnd_key);
+                dpi_changes()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&hwnd_key);
 
                 // Try to open plugin editor.
                 // SAFETY: `hwnd` was just created above and null-checked; it is destroyed only
@@ -741,6 +770,14 @@ impl PluginWindow {
                     if let Err(error) = plugin.set_editor_scale_factor(scale_factor) {
                         drop(plugin);
                         DestroyWindow(hwnd);
+                        close_requests()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(&hwnd_key);
+                        dpi_changes()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(&hwnd_key);
                         return Err(error);
                     }
                 }
@@ -759,6 +796,14 @@ impl PluginWindow {
                     Err(e) => {
                         drop(plugin);
                         DestroyWindow(hwnd);
+                        close_requests()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(&hwnd_key);
+                        dpi_changes()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(&hwnd_key);
                         return Err(e);
                     }
                 }
@@ -1072,10 +1117,10 @@ impl PluginWindow {
         let client = state.client.load(Ordering::Acquire);
         match event {
             // The plugin created its window inside ours, possibly long after `attached()`
-            // returned. Skip if `adopt_existing_xembed_client()` already adopted this exact window
-            // during `open()`.
+            // returned. Only adopt when no primary client is currently tracked so transient
+            // secondary child windows (tooltips, GL overlays) cannot clobber the main editor.
             xcb::Event::X(xcb::x::Event::CreateNotify(event)) if event.parent() == state.window => {
-                if event.window().resource_id() != client {
+                if should_adopt_xembed_child(client, event.window().resource_id()) {
                     adopt_xembed_client(state, event.window());
                 }
             }
@@ -1084,12 +1129,15 @@ impl PluginWindow {
             xcb::Event::X(xcb::x::Event::ReparentNotify(event))
                 if event.parent() == state.window =>
             {
-                adopt_xembed_client(state, event.window());
+                if should_adopt_xembed_child(client, event.window().resource_id()) {
+                    adopt_xembed_client(state, event.window());
+                }
             }
             xcb::Event::X(xcb::x::Event::ReparentNotify(event))
                 if client != 0 && event.window().resource_id() == client =>
             {
                 state.client.store(0, Ordering::Release);
+                adopt_existing_xembed_client(state);
             }
             // XEmbed requires the embedder to track the flags field and map or unmap the
             // client accordingly.
@@ -1104,9 +1152,18 @@ impl PluginWindow {
                 if client != 0 && event.window().resource_id() == client =>
             {
                 state.client.store(0, Ordering::Release);
+                adopt_existing_xembed_client(state);
             }
             xcb::Event::X(xcb::x::Event::FocusIn(event))
-                if client != 0 && event.event() == state.window =>
+                if client != 0
+                    && event.event() == state.window
+                    && should_forward_xembed_focus(
+                        event.detail() == xcb::x::NotifyDetail::Inferior,
+                        matches!(
+                            event.mode(),
+                            xcb::x::NotifyMode::Grab | xcb::x::NotifyMode::Ungrab
+                        ),
+                    ) =>
             {
                 let target = xcb::x::Window::new(client);
                 let c1 = send_xembed_checked(state, target, xembed::WINDOW_ACTIVATE, 0, 0, 0);
@@ -1123,7 +1180,15 @@ impl PluginWindow {
                 let _ = state.connection.check_request(c2);
             }
             xcb::Event::X(xcb::x::Event::FocusOut(event))
-                if client != 0 && event.event() == state.window =>
+                if client != 0
+                    && event.event() == state.window
+                    && should_forward_xembed_focus(
+                        event.detail() == xcb::x::NotifyDetail::Inferior,
+                        matches!(
+                            event.mode(),
+                            xcb::x::NotifyMode::Grab | xcb::x::NotifyMode::Ungrab
+                        ),
+                    ) =>
             {
                 let target = xcb::x::Window::new(client);
                 let c1 = send_xembed_checked(state, target, xembed::FOCUS_OUT, 0, 0, 0);
@@ -1669,6 +1734,21 @@ mod tests {
         );
         assert_eq!(super::negotiated_xembed_version(Some((0, 1)), 2), 0);
         assert_eq!(super::negotiated_xembed_version(Some((3, 1)), 2), 2);
+    }
+
+    #[test]
+    fn xembed_focus_filter_and_secondary_child_guard() {
+        // Real focus transitions are forwarded; Inferior and Grab/Ungrab transitions are not.
+        assert!(super::should_forward_xembed_focus(false, false));
+        assert!(!super::should_forward_xembed_focus(true, false));
+        assert!(!super::should_forward_xembed_focus(false, true));
+        assert!(!super::should_forward_xembed_focus(true, true));
+
+        // Only adopt when no primary client is tracked.
+        assert!(super::should_adopt_xembed_child(0, 42));
+        assert!(!super::should_adopt_xembed_child(0, 0));
+        assert!(!super::should_adopt_xembed_child(42, 42));
+        assert!(!super::should_adopt_xembed_child(42, 99));
     }
 
     #[cfg(target_os = "windows")]

@@ -1,6 +1,3 @@
-#![allow(non_upper_case_globals)]
-#![allow(non_snake_case)]
-
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;

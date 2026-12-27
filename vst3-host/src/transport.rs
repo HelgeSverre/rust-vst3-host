@@ -104,10 +104,10 @@ impl TimeSignature {
     /// Start of the bar containing `project_time_music` (in quarter notes), assuming bar 0 starts
     /// at quarter note `0.0`. Handles negative preroll positions cleanly using floor division.
     pub fn bar_start_music(self, project_time_music: f64) -> f64 {
-        let qpb = self.quarter_notes_per_bar();
-        if !(project_time_music.is_finite() && qpb.is_finite() && qpb > 0.0) {
+        if !(project_time_music.is_finite() && self.is_valid()) {
             return 0.0;
         }
+        let qpb = self.quarter_notes_per_bar();
         (project_time_music / qpb).floor() * qpb
     }
 }
@@ -871,5 +871,80 @@ mod tests {
             }))
             .validate()
             .is_err());
+
+        // Exact boundary & validity guards pinned for mutation coverage:
+        assert!(TimeSignature {
+            numerator: 1,
+            denominator: 4,
+        }
+        .is_valid());
+        assert!(!TimeSignature {
+            numerator: 0,
+            denominator: 4,
+        }
+        .is_valid());
+        assert!(!TimeSignature {
+            numerator: 4,
+            denominator: 3,
+        }
+        .is_valid());
+
+        // bar_start_music returns 0.0 for non-finite input or invalid time signature.
+        let valid_ts = TimeSignature::new(4, 4).unwrap();
+        assert_eq!(valid_ts.bar_start_music(f64::NAN), 0.0);
+        assert_eq!(
+            TimeSignature {
+                numerator: 0,
+                denominator: 4,
+            }
+            .bar_start_music(8.0),
+            0.0
+        );
+        assert_eq!(
+            TimeSignature {
+                numerator: 4,
+                denominator: 3,
+            }
+            .bar_start_music(8.0),
+            0.0
+        );
+
+        // Zero-length cycle (`start == end`) is valid per `TransportCycle`'s `>= start_music`
+        // contract, while inverted cycles (`end < start`) are rejected.
+        let zero_cycle = TransportCycle::new(4.0, 4.0).expect("zero-length cycle is valid");
+        assert_eq!(zero_cycle.length_music(), 0.0);
+
+        // with_derived_bar_position leaves bar_position_music untouched when music pos is
+        // missing/non-finite or time signature is missing/invalid.
+        let no_music = TransportState::new()
+            .with_bar_position_music(Some(99.0))
+            .with_project_time_music(None)
+            .with_time_signature(Some(valid_ts))
+            .with_derived_bar_position();
+        assert_eq!(no_music.bar_position_music, Some(99.0));
+
+        let nan_music = TransportState::new()
+            .with_bar_position_music(Some(99.0))
+            .with_project_time_music(Some(f64::NAN))
+            .with_time_signature(Some(valid_ts))
+            .with_derived_bar_position();
+        assert_eq!(nan_music.bar_position_music, Some(99.0));
+
+        let no_sig = TransportState::new()
+            .with_bar_position_music(Some(99.0))
+            .with_project_time_music(Some(4.0))
+            .with_time_signature(None)
+            .with_derived_bar_position();
+        assert_eq!(no_sig.bar_position_music, Some(99.0));
+
+        let bad_sig = TransportState::new()
+            .with_bar_position_music(Some(99.0))
+            .with_project_time_music(Some(4.0))
+            .with_time_signature(Some(TimeSignature {
+                numerator: 0,
+                denominator: 4,
+            }))
+            .with_derived_bar_position();
+        assert_eq!(bad_sig.bar_position_music, Some(99.0));
     }
 }

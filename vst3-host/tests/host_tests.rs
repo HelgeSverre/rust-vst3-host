@@ -39,58 +39,56 @@ fn test_host_default_config() {
 }
 
 #[test]
-#[ignore] // TODO: Implement discover_plugins_with_callback method
 fn test_discovery_callback() {
-    let mut host = Vst3Host::new().unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "vst3_host_discovery_cb_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp scan dir");
 
-    // Track discovery progress
+    let mut host = Vst3Host::builder().add_scan_path(&dir).build().unwrap();
+
+    // Track discovery progress events through the real callback API.
     let progress_events = Arc::new(Mutex::new(Vec::new()));
     let events_clone = progress_events.clone();
 
-    // Note: This test won't actually discover plugins unless they exist on the system
-    // but it tests the callback mechanism
-    let _ = host.discover_plugins().map(|_plugins| {
-        // TODO: Replace with actual callback when implemented
-        events_clone
-            .lock()
-            .unwrap()
-            .push("Started: 0 plugins".to_string());
-        events_clone
-            .lock()
-            .unwrap()
-            .push("Completed: 0 found".to_string());
-    });
+    let plugins = host
+        .discover_plugins_with_callback(move |progress| {
+            events_clone.lock().unwrap().push(match progress {
+                DiscoveryProgress::Started { total_plugins } => {
+                    format!("Started: {total_plugins} plugins")
+                }
+                DiscoveryProgress::Found {
+                    plugin,
+                    current,
+                    total,
+                } => format!("Found: {} ({current}/{total})", plugin.name),
+                DiscoveryProgress::Error { path, error } => {
+                    format!("Error: {path} - {error}")
+                }
+                DiscoveryProgress::Completed { total_found } => {
+                    format!("Completed: {total_found} found")
+                }
+            });
+        })
+        .expect("discover_plugins_with_callback should succeed on an empty dir");
 
-    /*let _ = host.discover_plugins_with_callback(move |progress| {
-        events_clone.lock().unwrap().push(match progress {
-            DiscoveryProgress::Started { total_plugins } => {
-                format!("Started: {} plugins", total_plugins)
-            }
-            DiscoveryProgress::Found {
-                plugin,
-                current,
-                total,
-            } => format!("Found: {} ({}/{})", plugin.name, current, total),
-            DiscoveryProgress::Error { path, error } => format!("Error: {} - {}", path, error),
-            DiscoveryProgress::Completed { total_found } => {
-                format!("Completed: {} found", total_found)
-            }
-        // });
-    }); */
+    assert!(plugins.is_empty());
 
-    // Verify we got at least the started and completed events
     let events = progress_events.lock().unwrap();
-    assert!(!events.is_empty());
+    assert!(events.len() >= 2, "expected Started and Completed events");
+    assert_eq!(
+        events.first().map(String::as_str),
+        Some("Started: 0 plugins")
+    );
+    assert_eq!(
+        events.last().map(String::as_str),
+        Some("Completed: 0 found")
+    );
 
-    // Should have at least started event
-    if !events.is_empty() {
-        assert!(events[0].starts_with("Started:"));
-    }
-
-    // Should have completed event at the end
-    if events.len() > 1 {
-        assert!(events[events.len() - 1].starts_with("Completed:"));
-    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(feature = "cpal-backend")]

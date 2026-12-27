@@ -36,8 +36,23 @@ All notable changes to `vst3-host` are documented here. The format is based on
 - **Opt-in direct `IConnectionPoint` policy for yabridge** ([#49]):
   - Added `Vst3HostBuilder::connection_policy(ConnectionPolicy::Direct)` while keeping safe `ConnectionPolicy::Proxy` as the default.
 
+### Changed
+
+- **Hot-path audio, parameter, and IPC performance**:
+  - Made `Plugin::process_planar` and `Plugin::process_planar_in_place` strictly zero-allocation in steady state by validating borrowed bus layouts directly against active `AudioBusBuffers` instead of allocating temporary `AudioBusLayout` vectors per block (verified by `alloc_tests`).
+  - Replaced per-chunk full-table `ParameterMirror` atomic scans with a lane-level `dirty_consumers` gate and compact per-consumer `AtomicU64` dirty bitsets (with 64-byte aligned slots), reducing idle audio-thread drains to a single atomic load.
+  - Fused `AudioLevels` peak + RMS computation into a single 4-way unrolled pass, switched `Plugin::process_*` level updates to non-blocking `try_lock` when no audio callback is registered, switched `ParameterAutomation::value_at_time` to `O(log N)` binary search (`partition_point`), added atomic fast paths to `HostEventList`/`ParameterChanges`, added a single-chunk event clamping fast path, frame-scoped `clear_outputs(frames)`, O(1) `MidiMappingCache` lookup, `swap_remove` in `NoteReleaseTracker::note_off`, 64-byte cache-line separation in `realtime_ipc::SharedHeader`, coalesced `DataExchangeState` worker wakeups, and single-pass module inspection in `get_detailed_plugin_info_with_options`.
+  - Added a zero-dependency micro-benchmark suite (`vst3-host/benches/hot_paths.rs`), extracted `internal::parameter_mirror` from `plugin_impl.rs`, and added `just clean` to `justfile`.
+
 ### Fixed
 
+- **Concurrency, COM, focus, and isolation lifecycle hardening**:
+  - Gated concurrent `ControlLink` COM calls and `CacheRebuild::build` behind an in-flight `ControlCallGate` drained by `PluginImpl::drop` before `terminate_component()` and module unload, eliminating a use-after-terminate / use-after-unload race.
+  - Guarded `HostAttributeList::getString` against `size_in_bytes < 2` (preventing an out-of-bounds UTF-16 NUL write).
+  - Filtered Linux XEmbed `FocusIn`/`FocusOut` events for `NotifyDetail::Inferior` and `NotifyMode::Grab`/`Ungrab`, prevented transient secondary child windows from clobbering the tracked XEmbed client, and cleared stale Windows `HWND` close/DPI entries and orphaned macOS `NSView` subviews on editor-open errors.
+  - Suppressed OS `is_repeat` key-downs in `EditorFocusController::on_key_down` after synthetic focus-change/hide/teardown releases so repeats cannot re-arm stuck keys.
+  - Kept `IsolatedPluginImpl::generation()` synchronized with `PluginHostProcess::generation()` across recovery, checked recovery replay errors (including `StartProcessing`), replayed `SetBusArrangements` and `SetBusActive` overrides on recovery, and wired shared-memory realtime transport faults into `kill_for_fault()` so `auto_recover` recovers cleanly instead of stranding `process()`.
+  - Checked `set_component_active(false)` failures across all lifecycle transitions, prevented duplicate `controller.setState` on single-component plugins in `load_state_with_context`, closed the delayed host-input vs preset-refresh race in `ParameterMirror`, fixed `ConnectionProxy` close-race drop double-counting and rollback cleanup, released pending `IContextMenuTarget` refs before `terminate()`, validated `self.is_valid()` in `TimeSignature::bar_start_music`, and added missing `required-features = ["cpal-backend"]` for `parameter_automation` and `trance_timeline_gui` examples.
 - **Plugin factory lifetime through teardown** ([#28], contributed by [SaadAttieh]):
   - Kept the `IPluginFactory` COM reference alive on `PluginImpl` until after component/controller teardown and release, immediately before the module is unloaded. Closing a Waves plugin (`WaveShell1-VST3 14.19` on Windows) previously often crashed with an access violation when `terminate()` touched the already-released factory.
 - **Linux unload segfaults & shared module leases** ([#27], [#29]):

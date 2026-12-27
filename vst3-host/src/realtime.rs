@@ -1076,4 +1076,87 @@ mod tests {
         }
         assert_eq!(seen, vec![(1, 0.25, 4), (2, 0.75, 20), (3, 1.0, 32)]);
     }
+
+    #[test]
+    fn owner_thread_teardown_drop_drains_and_service_returns_false_when_empty() {
+        let drops = AtomicUsize::new(0);
+        let (tx, mut rx) = teardown_handoff();
+        assert!(!rx.service_one());
+        assert!(try_handoff_teardown(&tx, DropCounter(&drops)));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        // Dropping on the owner thread must drain and drop the queued payload.
+        drop(rx);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        let (ring_tx, _ring_rx) = RingBuffer::<RtCommand>::new(4);
+        let mut control = test_control(ring_tx);
+        assert!(!control.service_teardown());
+    }
+
+    #[test]
+    fn rt_control_boundaries_transport_position_and_exact_batch_capacity() {
+        let (tx, mut rx) = RingBuffer::<RtCommand>::new(4);
+        let mut control = test_control(tx);
+
+        // set_transport_position rejects non-finite without counting as dropped, queues finite.
+        assert!(
+            !control.set_transport_position(crate::plugin::TransportPosition {
+                samples: 0,
+                quarter_notes: f64::NAN,
+            })
+        );
+        assert_eq!(control.dropped_command_count(), 0);
+        assert!(
+            control.set_transport_position(crate::plugin::TransportPosition {
+                samples: 1024,
+                quarter_notes: 2.5,
+            })
+        );
+        assert_eq!(control.dropped_command_count(), 0);
+
+        // send_midi_note_tuned + exact 127/128 boundaries for note and velocity.
+        assert!(control.send_midi_note_tuned(127, 127, MidiChannel::Ch1, 0.0));
+        assert!(!control.send_midi_note_tuned_at(128, 100, MidiChannel::Ch1, 0.0, 0));
+        assert!(!control.send_midi_note_tuned_at(60, 128, MidiChannel::Ch1, 0.0, 0));
+        assert!(!control.send_midi_note_tuned_at(60, 200, MidiChannel::Ch1, 0.0, 0));
+        assert_eq!(control.dropped_command_count(), 0);
+
+        // Exactly 2 slots remain in a 4-slot ring: a 2-item batch must succeed (`slots == len`).
+        assert!(control.set_parameter_batch(&[
+            ParameterChange::new(10, 0.25, 0),
+            ParameterChange::new(11, 0.75, 8),
+        ]));
+        assert_eq!(control.dropped_command_count(), 0);
+
+        // Ring is full: one single drop sets dropped=1, then a 3-item batch drop sets dropped=4
+        // (distinct from 1 - 3 or 1 * 3).
+        assert!(!control.set_parameter(12, 0.5));
+        assert_eq!(control.dropped_command_count(), 1);
+        assert!(!control.set_parameter_batch(&[
+            ParameterChange::new(1, 0.1, 0),
+            ParameterChange::new(2, 0.2, 0),
+            ParameterChange::new(3, 0.3, 0),
+        ]));
+        assert_eq!(control.dropped_command_count(), 4);
+
+        let mut drained = Vec::new();
+        while let Ok(cmd) = rx.pop() {
+            drained.push(cmd);
+        }
+        assert_eq!(drained.len(), 4);
+        assert!(matches!(
+            drained[0],
+            RtCommand::Transport(TransportCommand::Position(pos))
+                if pos.samples == 1024 && (pos.quarter_notes - 2.5).abs() < 1e-12
+        ));
+        assert!(matches!(
+            drained[1],
+            RtCommand::TunedNoteOn {
+                note: 127,
+                velocity: 127,
+                offset: 0,
+                ..
+            }
+        ));
+    }
 }

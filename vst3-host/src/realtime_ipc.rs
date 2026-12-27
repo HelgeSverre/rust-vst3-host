@@ -870,19 +870,20 @@ struct SharedHeader {
     input_param_offset: u64,
     output_param_offset: u64,
 
-    // Atomic handshake and generation/sequence state.
+    // Separate hot cross-core handshake state from immutable config and split host-written
+    // request metadata from helper-written response metadata onto distinct 64-byte cache lines
+    // to prevent false sharing during spin/poll loops.
+    _pad_state_line: [u8; 64],
     state: AtomicU32,
-    response_status: AtomicU32,
-    response_code: AtomicI32,
     helper_attached: AtomicU32,
     shutdown_requested: AtomicU32,
-    req_flags: AtomicU32,
+    _pad_req_line: [u8; 52],
+
+    // Host-written per-block request metadata (own 64-byte cache line).
     generation: AtomicU64,
     request_seq: AtomicU64,
-    response_seq: AtomicU64,
-    response_generation: AtomicU64,
-
-    // Per-block request metadata.
+    req_sample_rate_bits: AtomicU64,
+    req_flags: AtomicU32,
     req_mode: AtomicU32,
     req_frames: AtomicU32,
     req_input_buses: AtomicU32,
@@ -891,9 +892,13 @@ struct SharedHeader {
     req_output_channels: AtomicU32,
     req_input_midi_count: AtomicU32,
     req_input_param_count: AtomicU32,
-    req_sample_rate_bits: AtomicU64,
+    _pad_resp_line: [u8; 64],
 
-    // Per-block response metadata.
+    // Helper-written per-block response metadata (own 64-byte cache line).
+    response_seq: AtomicU64,
+    response_generation: AtomicU64,
+    response_status: AtomicU32,
+    response_code: AtomicI32,
     resp_output_buses: AtomicU32,
     resp_output_channels: AtomicU32,
     resp_output_midi_count: AtomicU32,

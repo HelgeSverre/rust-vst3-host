@@ -274,7 +274,13 @@ pub struct DataExchangeState {
     processor: AtomicPtr<IAudioProcessor>,
     active: AtomicBool,
     in_process: AtomicBool,
+    /// Set by `free_block` when background blocks were queued during `process()` and flushed
+    /// once in `leave_process()`, avoiding per-block `unpark()` syscalls inside the callback.
+    background_wake_pending: AtomicBool,
     allocated_bytes: AtomicUsize,
+    /// Cache-line padded away from audio-thread atomics (`in_process`, `background_wake_pending`)
+    /// so foreground UI ticks do not cause false sharing on every audio block.
+    _pad_ui: [u8; 64],
     foreground_cursor: AtomicUsize,
     snapshots: Mutex<SnapshotSink>,
     control_thread: ThreadId,
@@ -300,7 +306,9 @@ impl DataExchangeState {
             processor: AtomicPtr::new(ptr::null_mut()),
             active: AtomicBool::new(false),
             in_process: AtomicBool::new(false),
+            background_wake_pending: AtomicBool::new(false),
             allocated_bytes: AtomicUsize::new(0),
+            _pad_ui: [0; 64],
             foreground_cursor: AtomicUsize::new(0),
             snapshots: Mutex::new(SnapshotSink::default()),
             control_thread: thread::current().id(),
@@ -394,6 +402,11 @@ impl DataExchangeState {
 
     pub fn leave_process(&self) {
         self.in_process.store(false, Ordering::Release);
+        if self.background_wake_pending.swap(false, Ordering::AcqRel) {
+            if let Some(worker) = self.worker_thread.get() {
+                worker.unpark();
+            }
+        }
     }
 
     fn queue(&self, id: u32) -> Option<&ExchangeQueue> {
@@ -633,8 +646,15 @@ impl DataExchangeState {
         };
         let result = queue.free(block_id, send);
         if result == kResultTrue && send && queue.background {
-            if let Some(worker) = self.worker_thread.get() {
-                worker.unpark();
+            // Coalesce wakeups: if `leave_process()` will run at the end of the block, defer
+            // `unpark()` there so multiple background sends per callback issue at most one wakeup.
+            self.background_wake_pending.store(true, Ordering::Release);
+            if !self.in_process.load(Ordering::Acquire)
+                && self.background_wake_pending.swap(false, Ordering::AcqRel)
+            {
+                if let Some(worker) = self.worker_thread.get() {
+                    worker.unpark();
+                }
             }
         }
         result
@@ -672,6 +692,11 @@ impl DataExchangeState {
             return 0;
         }
         let _lease = DispatchLease::acquire(queue, self, on_background_thread);
+        let receiver = self
+            .receiver
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         let mut delivered = 0;
         while delivered < max_blocks {
             if queue.is_closed() {
@@ -694,12 +719,7 @@ impl DataExchangeState {
                     data: bytes.to_vec(),
                 });
             }
-            let receiver = self
-                .receiver
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            if let Some(receiver) = receiver {
+            if let Some(ref receiver) = receiver {
                 let mut raw = vst3::Steinberg::Vst::DataExchangeBlock {
                     data: block.ptr.as_ptr().cast(),
                     size: queue.block_size as u32,

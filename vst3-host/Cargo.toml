@@ -16,6 +16,8 @@ categories = ["multimedia::audio", "api-bindings", "multimedia", "development-to
 exclude = [
     "tests/*",
     "examples/*",
+    "benches/*",
+    "*.log",
     ".github/*",
     ".gitignore",
     ".cargo/*",
@@ -149,6 +151,14 @@ name = "test_loading"
 [[example]]
 name = "debug_loader"
 
+[[example]]
+name = "parameter_automation"
+required-features = ["cpal-backend"]
+
+[[example]]
+name = "trance_timeline_gui"
+required-features = ["cpal-backend"]
+
 [[bin]]
 name = "vst3-host-helper"
 required-features = ["process-isolation"]
@@ -157,6 +167,10 @@ required-features = ["process-isolation"]
 # No special features needed — it only calls the library's introspection API.
 [[bin]]
 name = "vst3-host-probe"
+
+[[bench]]
+name = "hot_paths"
+harness = false
 
 [package.metadata.docs.rs]
 all-features = true

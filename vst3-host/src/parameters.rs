@@ -373,18 +373,11 @@ impl ParameterAutomation {
             time
         };
 
-        // Find surrounding points
-        let mut prev = None;
-        let mut next = None;
-
-        for (i, point) in self.points.iter().enumerate() {
-            if point.time <= time {
-                prev = Some(i);
-            } else {
-                next = Some(i);
-                break;
-            }
-        }
+        // Binary search over `self.points` (kept sorted by `time` in `add_point`) to find the
+        // first point strictly after `time` in O(log N) instead of a linear scan.
+        let next_idx = self.points.partition_point(|point| point.time <= time);
+        let prev = next_idx.checked_sub(1);
+        let next = (next_idx < self.points.len()).then_some(next_idx);
 
         // Every branch clamps to the normalized range and maps non-finite to a usable value.
         // `add_point` accepts any `f64`, and the consumers don't tolerate out-of-range input:

@@ -15,7 +15,7 @@ use crate::{
     },
     plugin::{
         audio_layout_supports_in_place, decode_state_snapshot, encode_state_snapshot,
-        validate_planar_buffers_against_layout, validate_planar_in_place_against_layout,
+        validate_planar_buffers_against_iter, validate_planar_in_place_against_iter,
         ControllerArchitecture, EditorCapability, EditorProbePolicy, HostingMode,
         PluginCapabilities, PluginInfo, PluginInternal, PluginStateSnapshot, SamplePrecision,
         StateContext, StateSnapshot,
@@ -23,7 +23,7 @@ use crate::{
 };
 use crossbeam_queue::ArrayQueue;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, ThreadId};
 use vst3::Steinberg::Vst::BusDirections_::*;
@@ -39,6 +39,7 @@ use super::com_implementations::{
     clear_run_loop_owner, shutdown_run_loop, RunLoopOwner, RunLoopRegistry,
     MAX_RUN_LOOP_HANDLERS_PER_TICK, MAX_RUN_LOOP_TIMERS_PER_TICK,
 };
+pub(crate) use super::parameter_mirror::ParameterMirror;
 use super::{
     com_implementations::{
         create_event_list, create_host_application, create_host_plug_frame,
@@ -73,489 +74,7 @@ const MAX_RELEASE_OBLIGATIONS: usize = 2048;
 const MAX_PENDING_PARAM_CHANGES: usize = MAX_PARAMETER_BATCH_SIZE;
 const MIDI_CONTROLLER_COUNT: usize = ControllerNumbers_::kCtrlProgramChange as usize + 1;
 const MIDI_CHANNEL_COUNT: usize = 16;
-const DEFAULT_MIRROR_CAPACITY: usize = 512;
-const MAX_MIRROR_CAPACITY: usize = 8192;
 const MAX_PARSE_PARAMETER_UTF16: usize = 1024;
-
-const MIRROR_SLOT_EMPTY: u8 = 0;
-const MIRROR_SLOT_CLAIMING: u8 = 1;
-const MIRROR_SLOT_OCCUPIED: u8 = 2;
-
-const MIRROR_CONSUMER_CONTROLLER: u8 = 1 << 0;
-const MIRROR_CONSUMER_OBSERVER: u8 = 1 << 1;
-const MIRROR_CONSUMER_LEGACY: u8 = 1 << 2;
-const MIRROR_CONSUMER_DSP: u8 = 1 << 3;
-
-struct MirrorSlot {
-    state: AtomicU8,
-    id: AtomicU32,
-    /// Per-slot seqlock counter: odd while a writer updates fields, even when stable.
-    seq: AtomicU64,
-    value_bits: AtomicU64,
-    restore_revision: AtomicU64,
-    generation: AtomicU64,
-    dirty_mask: AtomicU8,
-}
-
-impl MirrorSlot {
-    fn new() -> Self {
-        Self {
-            state: AtomicU8::new(MIRROR_SLOT_EMPTY),
-            id: AtomicU32::new(0),
-            seq: AtomicU64::new(0),
-            value_bits: AtomicU64::new(0),
-            restore_revision: AtomicU64::new(0),
-            generation: AtomicU64::new(0),
-            dirty_mask: AtomicU8::new(0),
-        }
-    }
-
-    fn write(&self, value: f64, restore_revision: u64, generation: u64, consumers: u8) -> bool {
-        let mut s = self.seq.load(Ordering::Acquire);
-        loop {
-            if s & 1 != 0 {
-                std::hint::spin_loop();
-                s = self.seq.load(Ordering::Acquire);
-                continue;
-            }
-            match self
-                .seq
-                .compare_exchange_weak(s, s + 1, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => break,
-                Err(actual) => s = actual,
-            }
-        }
-        std::sync::atomic::fence(Ordering::Release);
-        let cur_rev = self.restore_revision.load(Ordering::Relaxed);
-        let cur_gen = self.generation.load(Ordering::Relaxed);
-        let accepted =
-            restore_revision > cur_rev || (restore_revision == cur_rev && generation >= cur_gen);
-        if accepted {
-            self.value_bits.store(value.to_bits(), Ordering::Relaxed);
-            self.restore_revision
-                .store(restore_revision, Ordering::Relaxed);
-            self.generation.store(generation, Ordering::Relaxed);
-        }
-        self.seq.store(s + 2, Ordering::Release);
-        if accepted && consumers != 0 {
-            self.dirty_mask.fetch_or(consumers, Ordering::AcqRel);
-        }
-        accepted
-    }
-
-    fn read(&self) -> Option<(u32, f64, u64, u64)> {
-        if self.state.load(Ordering::Acquire) != MIRROR_SLOT_OCCUPIED {
-            return None;
-        }
-        let id = self.id.load(Ordering::Relaxed);
-        loop {
-            let s1 = self.seq.load(Ordering::Acquire);
-            if s1 & 1 != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let value_bits = self.value_bits.load(Ordering::Relaxed);
-            let rev = self.restore_revision.load(Ordering::Relaxed);
-            let gen = self.generation.load(Ordering::Relaxed);
-            std::sync::atomic::fence(Ordering::Acquire);
-            let s2 = self.seq.load(Ordering::Relaxed);
-            if s1 == s2 {
-                if rev == 0 {
-                    return None;
-                }
-                return Some((id, f64::from_bits(value_bits), rev, gen));
-            }
-            std::hint::spin_loop();
-        }
-    }
-}
-
-/// Fixed-capacity, lock-free, allocation-free coalescing table mapping `ParamID` -> latest value.
-struct LatestValueLane {
-    slots: Box<[MirrorSlot]>,
-    overflows: AtomicU64,
-}
-
-impl LatestValueLane {
-    fn new(capacity: usize) -> Self {
-        let len = if capacity == 0 {
-            0
-        } else {
-            capacity.next_power_of_two()
-        };
-        let slots = (0..len)
-            .map(|_| MirrorSlot::new())
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        Self {
-            slots,
-            overflows: AtomicU64::new(0),
-        }
-    }
-
-    #[inline]
-    fn start_index(&self, id: u32) -> usize {
-        ((id.wrapping_mul(0x9E37_79B9)) as usize) & (self.slots.len() - 1)
-    }
-
-    fn record(
-        &self,
-        id: u32,
-        value: f64,
-        restore_revision: u64,
-        generation: u64,
-        consumers: u8,
-    ) -> bool {
-        let len = self.slots.len();
-        if len == 0 {
-            self.overflows.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        let start = self.start_index(id);
-        let mask = len - 1;
-        let mut step = 0;
-        while step < len {
-            let slot = &self.slots[(start + step) & mask];
-            match slot.state.load(Ordering::Acquire) {
-                MIRROR_SLOT_OCCUPIED => {
-                    if slot.id.load(Ordering::Relaxed) == id {
-                        return slot.write(value, restore_revision, generation, consumers);
-                    }
-                    step += 1;
-                }
-                MIRROR_SLOT_CLAIMING => {
-                    std::hint::spin_loop();
-                }
-                _ => {
-                    if slot
-                        .state
-                        .compare_exchange(
-                            MIRROR_SLOT_EMPTY,
-                            MIRROR_SLOT_CLAIMING,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_ok()
-                    {
-                        slot.id.store(id, Ordering::Relaxed);
-                        slot.state.store(MIRROR_SLOT_OCCUPIED, Ordering::Release);
-                        return slot.write(value, restore_revision, generation, consumers);
-                    }
-                }
-            }
-        }
-        self.overflows.fetch_add(1, Ordering::Relaxed);
-        false
-    }
-
-    fn read(&self, id: u32, min_revision: u64) -> Option<(f64, u64, u64)> {
-        let len = self.slots.len();
-        if len == 0 {
-            return None;
-        }
-        let start = self.start_index(id);
-        let mask = len - 1;
-        let mut step = 0;
-        while step < len {
-            let slot = &self.slots[(start + step) & mask];
-            match slot.state.load(Ordering::Acquire) {
-                MIRROR_SLOT_EMPTY => return None,
-                MIRROR_SLOT_CLAIMING => std::hint::spin_loop(),
-                _ => {
-                    if slot.id.load(Ordering::Relaxed) == id {
-                        let (_, value, rev, gen) = slot.read()?;
-                        return (rev >= min_revision).then_some((value, rev, gen));
-                    }
-                    step += 1;
-                }
-            }
-        }
-        None
-    }
-
-    fn drain_for_consumer(
-        &self,
-        consumer_bit: u8,
-        min_revision: u64,
-        mut f: impl FnMut(u32, f64, u64, u64),
-    ) -> usize {
-        let mut drained = 0;
-        for slot in self.slots.iter() {
-            if slot.state.load(Ordering::Acquire) != MIRROR_SLOT_OCCUPIED {
-                continue;
-            }
-            if slot.dirty_mask.load(Ordering::Acquire) & consumer_bit == 0 {
-                continue;
-            }
-            let prev = slot.dirty_mask.fetch_and(!consumer_bit, Ordering::AcqRel);
-            if prev & consumer_bit == 0 {
-                continue;
-            }
-            if let Some((id, value, rev, gen)) = slot.read() {
-                if rev >= min_revision {
-                    f(id, value, rev, gen);
-                    drained += 1;
-                }
-            }
-        }
-        drained
-    }
-
-    fn overflows(&self) -> u64 {
-        self.overflows.load(Ordering::Relaxed)
-    }
-}
-
-/// Bounded, lock-free latest-value parameter mirror separating editor edits, processor output
-/// feedback, and post-restore preset refreshes with revision and generation ordering.
-pub(crate) struct ParameterMirror {
-    restore_revision: AtomicU64,
-    generation: AtomicU64,
-    stale_writes_discarded: AtomicU64,
-    editor: LatestValueLane,
-    processor_output: LatestValueLane,
-    preset_refresh: LatestValueLane,
-    /// Tracks latest editor + host input generation per parameter so a stale preset refresh
-    /// cannot overwrite newer input.
-    latest_input: LatestValueLane,
-}
-
-impl Default for ParameterMirror {
-    fn default() -> Self {
-        Self::new(DEFAULT_MIRROR_CAPACITY)
-    }
-}
-
-impl ParameterMirror {
-    pub(crate) fn new(capacity: usize) -> Self {
-        Self {
-            restore_revision: AtomicU64::new(1),
-            generation: AtomicU64::new(0),
-            stale_writes_discarded: AtomicU64::new(0),
-            editor: LatestValueLane::new(capacity),
-            processor_output: LatestValueLane::new(capacity),
-            preset_refresh: LatestValueLane::new(capacity),
-            latest_input: LatestValueLane::new(capacity),
-        }
-    }
-
-    pub(crate) fn for_parameter_count(param_count: usize) -> Self {
-        let target = param_count
-            .saturating_mul(2)
-            .clamp(DEFAULT_MIRROR_CAPACITY, MAX_MIRROR_CAPACITY);
-        Self::new(target)
-    }
-
-    pub(crate) fn restore_revision(&self) -> u64 {
-        self.restore_revision.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn advance_restore_revision(&self) -> u64 {
-        self.restore_revision.fetch_add(1, Ordering::AcqRel) + 1
-    }
-
-    pub(crate) fn count_stale_discard(&self) {
-        self.stale_writes_discarded.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn next_generation(&self) -> u64 {
-        self.generation.fetch_add(1, Ordering::AcqRel) + 1
-    }
-
-    pub(crate) fn begin_refresh(&self) -> (u64, u64) {
-        let rev = self.restore_revision();
-        let gen = self.next_generation();
-        (rev, gen)
-    }
-
-    pub(crate) fn record_editor_edit(&self, id: u32, value: f64) -> bool {
-        let rev = self.restore_revision();
-        self.record_editor_edit_at_revision(id, value, rev)
-    }
-
-    pub(crate) fn record_editor_edit_at_revision(&self, id: u32, value: f64, rev: u64) -> bool {
-        if rev < self.restore_revision() {
-            self.count_stale_discard();
-            return false;
-        }
-        let gen = self.next_generation();
-        let _ = self.latest_input.record(id, value, rev, gen, 0);
-        self.editor.record(
-            id,
-            value,
-            rev,
-            gen,
-            MIRROR_CONSUMER_OBSERVER | MIRROR_CONSUMER_DSP,
-        )
-    }
-
-    pub(crate) fn record_host_input(&self, id: u32, value: f64) -> bool {
-        let rev = self.restore_revision();
-        let gen = self.next_generation();
-        self.latest_input.record(id, value, rev, gen, 0)
-    }
-
-    pub(crate) fn record_processor_output(&self, id: u32, value: f64, rev: u64) -> bool {
-        if rev < self.restore_revision() {
-            self.count_stale_discard();
-            return false;
-        }
-        let gen = self.next_generation();
-        self.processor_output.record(
-            id,
-            value,
-            rev,
-            gen,
-            MIRROR_CONSUMER_CONTROLLER | MIRROR_CONSUMER_OBSERVER | MIRROR_CONSUMER_LEGACY,
-        )
-    }
-
-    pub(crate) fn record_preset_refresh(
-        &self,
-        id: u32,
-        value: f64,
-        refresh_rev: u64,
-        refresh_gen: u64,
-    ) -> bool {
-        let current_rev = self.restore_revision();
-        if refresh_rev != current_rev {
-            self.count_stale_discard();
-            return false;
-        }
-        if let Some((_, input_rev, input_gen)) = self.latest_input.read(id, refresh_rev) {
-            if input_rev == refresh_rev && input_gen > refresh_gen {
-                self.count_stale_discard();
-                return false;
-            }
-        }
-        self.preset_refresh.record(
-            id,
-            value,
-            refresh_rev,
-            refresh_gen,
-            MIRROR_CONSUMER_OBSERVER,
-        )
-    }
-
-    pub(crate) fn drain_processor_output_for_controller(
-        &self,
-        min_revision: u64,
-        mut f: impl FnMut(u32, f64),
-    ) -> usize {
-        self.processor_output.drain_for_consumer(
-            MIRROR_CONSUMER_CONTROLLER,
-            min_revision,
-            |id, value, _, _| {
-                f(id, value);
-            },
-        )
-    }
-
-    pub(crate) fn drain_processor_output_for_observer(&self) -> Vec<(u32, f64)> {
-        let min_rev = self.restore_revision();
-        let mut out = Vec::new();
-        self.processor_output.drain_for_consumer(
-            MIRROR_CONSUMER_OBSERVER,
-            min_rev,
-            |id, value, _, _| out.push((id, value)),
-        );
-        out
-    }
-
-    pub(crate) fn drain_processor_output_for_legacy(&self) -> Vec<(u32, f64)> {
-        let min_rev = self.restore_revision();
-        let mut out = Vec::new();
-        self.processor_output.drain_for_consumer(
-            MIRROR_CONSUMER_LEGACY,
-            min_rev,
-            |id, value, _, _| out.push((id, value)),
-        );
-        out
-    }
-
-    pub(crate) fn drain_editor_for_dsp(
-        &self,
-        min_revision: u64,
-        mut f: impl FnMut(u32, f64),
-    ) -> usize {
-        self.editor
-            .drain_for_consumer(MIRROR_CONSUMER_DSP, min_revision, |id, value, _, _| {
-                f(id, value);
-            })
-    }
-
-    pub(crate) fn drain_source(
-        &self,
-        source: ParameterFeedbackSource,
-    ) -> Vec<ParameterMirrorEntry> {
-        let min_rev = self.restore_revision();
-        let lane = match source {
-            ParameterFeedbackSource::Editor => &self.editor,
-            ParameterFeedbackSource::ProcessorOutput => &self.processor_output,
-            ParameterFeedbackSource::PresetRefresh => &self.preset_refresh,
-        };
-        let mut out = Vec::new();
-        lane.drain_for_consumer(
-            MIRROR_CONSUMER_OBSERVER,
-            min_rev,
-            |id, value, restore_revision, generation| {
-                out.push(ParameterMirrorEntry {
-                    id,
-                    value,
-                    source,
-                    restore_revision,
-                    generation,
-                });
-            },
-        );
-        out
-    }
-
-    pub(crate) fn latest_for(
-        &self,
-        source: ParameterFeedbackSource,
-        id: u32,
-    ) -> Option<ParameterMirrorEntry> {
-        let min_rev = self.restore_revision();
-        let lane = match source {
-            ParameterFeedbackSource::Editor => &self.editor,
-            ParameterFeedbackSource::ProcessorOutput => &self.processor_output,
-            ParameterFeedbackSource::PresetRefresh => &self.preset_refresh,
-        };
-        let (value, restore_revision, generation) = lane.read(id, min_rev)?;
-        Some(ParameterMirrorEntry {
-            id,
-            value,
-            source,
-            restore_revision,
-            generation,
-        })
-    }
-
-    pub(crate) fn latest(&self, id: u32) -> Option<ParameterMirrorEntry> {
-        let candidates = [
-            self.latest_for(ParameterFeedbackSource::Editor, id),
-            self.latest_for(ParameterFeedbackSource::ProcessorOutput, id),
-            self.latest_for(ParameterFeedbackSource::PresetRefresh, id),
-        ];
-        candidates
-            .into_iter()
-            .flatten()
-            .max_by_key(|entry| (entry.restore_revision, entry.generation))
-    }
-
-    pub(crate) fn stats(&self) -> ParameterMirrorStats {
-        ParameterMirrorStats {
-            restore_revision: self.restore_revision(),
-            generation: self.generation.load(Ordering::Acquire),
-            editor_overflows: self.editor.overflows(),
-            processor_output_overflows: self.processor_output.overflows(),
-            preset_refresh_overflows: self.preset_refresh.overflows(),
-            stale_writes_discarded: self.stale_writes_discarded.load(Ordering::Relaxed),
-        }
-    }
-}
 
 /// Cap on the event-input buses consulted when building the MIDI-mapping table. That table is
 /// dense — `buses × MIDI_CHANNEL_COUNT × MIDI_CONTROLLER_COUNT` entries — so the bus count a
@@ -574,6 +93,9 @@ const MAX_DEFERRED_CONTROLLER_SYNC: usize = 4096;
 struct MidiMappingCache {
     buses: usize,
     assignments: Vec<Option<u32>>,
+    /// True when any MIDI 1 `(bus, channel, cc)` maps to more than one parameter (via
+    /// `IMidiMapping2`) or outside the dense table bounds, requiring a scan of `mapped`.
+    has_multi_midi1: bool,
     mapped: Vec<crate::midi::MidiControllerAssignment>,
     output: Vec<crate::midi::MidiControllerAssignment>,
 }
@@ -711,16 +233,18 @@ impl CacheRebuild {
         let mut tables = CacheTables::default();
         let shared = &self.marks.shared;
         if thread::current().id() == shared.control_thread {
-            let controller = shared
-                .controller
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            let controller = controller.as_ref();
-            if let Some(buses) = self.midi_buses {
-                tables.midi_mapping = Some(unsafe { build_midi_mapping(controller, buses) });
-            }
-            if self.marks.wanted.program_change {
-                tables.program_change = Some(unsafe { build_program_change(controller) });
+            if let Some(_call_guard) = shared.enter_com_call() {
+                let controller = shared
+                    .controller
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let controller = controller.as_ref();
+                if let Some(buses) = self.midi_buses {
+                    tables.midi_mapping = Some(unsafe { build_midi_mapping(controller, buses) });
+                }
+                if self.marks.wanted.program_change {
+                    tables.program_change = Some(unsafe { build_program_change(controller) });
+                }
             }
         }
         BuiltCaches {
@@ -767,6 +291,7 @@ unsafe fn build_midi_mapping(
     let mut cache = MidiMappingCache {
         buses,
         assignments: vec![None; buses * MIDI_CHANNEL_COUNT * MIDI_CONTROLLER_COUNT],
+        has_multi_midi1: false,
         mapped: Vec::new(),
         output: Vec::new(),
     };
@@ -778,8 +303,13 @@ unsafe fn build_midi_mapping(
             if let crate::midi::MidiController::Midi1(cc) = item.controller {
                 if let Some(index) = cache.index(item.bus, item.channel.as_index() as i16, cc) {
                     if let Some(slot) = cache.assignments.get_mut(index) {
+                        if slot.is_some() {
+                            cache.has_multi_midi1 = true;
+                        }
                         *slot = Some(item.parameter_id);
                     }
+                } else {
+                    cache.has_multi_midi1 = true;
                 }
             }
         }
@@ -1148,11 +678,8 @@ struct TypedSampleBuffers<T> {
     inputs: Vec<Vec<T>>,
     outputs: Vec<Vec<T>>,
     /// One block every channel of an inactive input bus points at, never written by the host.
-    /// Read only through those pointers, so it is held and never named.
-    #[allow(dead_code)]
     input_scratch: Vec<T>,
     /// One block every channel of an inactive output bus points at; what lands here is discarded.
-    #[allow(dead_code)]
     output_scratch: Vec<T>,
     input_channel_ptrs: SendChannelPtrs<T>,
     output_channel_ptrs: SendChannelPtrs<T>,
@@ -1432,16 +959,21 @@ impl HostSampleBuffers {
         }
     }
 
-    fn clear_outputs(&mut self) {
+    fn clear_outputs(&mut self, frames: usize) {
+        if frames == 0 {
+            return;
+        }
         match self {
             Self::F32(samples) => {
                 for channel in &mut samples.outputs {
-                    channel.fill(0.0);
+                    let n = frames.min(channel.len());
+                    channel[..n].fill(0.0);
                 }
             }
             Self::F64(samples) => {
                 for channel in &mut samples.outputs {
-                    channel.fill(0.0);
+                    let n = frames.min(channel.len());
+                    channel[..n].fill(0.0);
                 }
             }
         }
@@ -1982,12 +1514,16 @@ fn update_bus_silence_flags<T: PartialEq + Default>(
 
         let mut computed = 0u64;
         for channel in 0..channel_count {
-            if channel < 64
-                && samples
+            if channel < 64 {
+                if preserve_plugin_flags && (bus.silenceFlags & (1u64 << channel)) != 0 {
+                    continue;
+                }
+                if samples
                     .get(sample_index + channel)
                     .is_none_or(|samples| samples.iter().take(frames).all(|sample| sample == &zero))
-            {
-                computed |= 1u64 << channel;
+                {
+                    computed |= 1u64 << channel;
+                }
             }
         }
         bus.silenceFlags = if preserve_plugin_flags {
@@ -2548,7 +2084,7 @@ impl NoteReleaseTracker {
             }
         }
         if let Some(idx) = pos {
-            let voice = self.active_notes.remove(idx);
+            let voice = self.active_notes.swap_remove(idx);
             self.pending_releases.push_back(PendingRelease {
                 note_id: voice.note_id,
                 channel: voice.channel,
@@ -2981,22 +2517,6 @@ impl PluginImpl {
             .find(|mapping| mapping.unit_id == unit_id)
     }
 
-    /// Load a VST3 plugin with an explicit component↔controller connection policy and default
-    /// editor probe policy (`EditorProbePolicy::ProbeOnLoad`).
-    #[allow(dead_code)]
-    pub fn load_with_connection_policy(
-        path: &std::path::Path,
-        requested_class_id: Option<&str>,
-        connection_policy: crate::host::ConnectionPolicy,
-    ) -> Result<Self> {
-        Self::load_with_options(
-            path,
-            requested_class_id,
-            connection_policy,
-            EditorProbePolicy::ProbeOnLoad,
-        )
-    }
-
     /// Load a VST3 plugin with explicit component↔controller connection and editor-probing
     /// policies.
     pub fn load_with_options(
@@ -3356,6 +2876,7 @@ impl PluginImpl {
                 },
                 class_uid: updated_info.uid.clone(),
                 single_component,
+                call_gate: ControlCallGate::new(),
             });
 
             let mut plugin = Self {
@@ -4041,7 +3562,7 @@ impl PluginImpl {
                     CallerAudioBuffers::Flat(buffers) => {
                         data.sample_buffers
                             .copy_inputs_from(&buffers.inputs, frame_offset, frames);
-                        data.sample_buffers.clear_outputs();
+                        data.sample_buffers.clear_outputs(frames);
                         data.sample_buffers.update_input_silence_flags(
                             &mut data.input_bus_buffers,
                             &self.bus_activation.audio_inputs,
@@ -4056,7 +3577,7 @@ impl PluginImpl {
                             &data.input_bus_buffers,
                             &self.bus_activation.audio_inputs,
                         );
-                        data.sample_buffers.clear_outputs();
+                        data.sample_buffers.clear_outputs(frames);
                         data.sample_buffers.update_input_silence_flags(
                             &mut data.input_bus_buffers,
                             &self.bus_activation.audio_inputs,
@@ -4116,10 +3637,10 @@ impl PluginImpl {
                                 }
                                 direct_outputs = true;
                             } else {
-                                data.sample_buffers.clear_outputs();
+                                data.sample_buffers.clear_outputs(frames);
                             }
                         } else {
-                            data.sample_buffers.clear_outputs();
+                            data.sample_buffers.clear_outputs(0);
                         }
                     }
                     CallerAudioBuffers::PlanarInPlace(in_place) => {
@@ -4230,7 +3751,7 @@ impl PluginImpl {
                                     &data.input_bus_buffers,
                                     &self.bus_activation.audio_inputs,
                                 );
-                                data.sample_buffers.clear_outputs();
+                                data.sample_buffers.clear_outputs(frames);
                                 data.sample_buffers.update_input_silence_flags(
                                     &mut data.input_bus_buffers,
                                     &self.bus_activation.audio_inputs,
@@ -4238,7 +3759,7 @@ impl PluginImpl {
                                 );
                             }
                         } else {
-                            data.sample_buffers.clear_outputs();
+                            data.sample_buffers.clear_outputs(0);
                         }
                     }
                 }
@@ -4740,16 +4261,20 @@ impl PluginImpl {
 
         let _denormal = crate::internal::denormal::DenormalGuard::new();
         let total = buffers.frame_count(self.block_size);
-        self.input_events.take_into_slots(&mut self.chunk_events);
 
-        let result = if total == 0 {
-            stage_chunk_events(&mut self.chunk_events, &self.input_events, 0, 0, true);
-            self.process_chunk(buffers, 0, 0, true)
+        // Fast path for the common single-chunk case (`total <= self.block_size`): keep queued
+        // input events directly inside `self.input_events` and clamp offsets in place instead of
+        // draining through `self.chunk_events` and moving them back.
+        let result = if total <= self.block_size {
+            self.input_events.clamp_offsets_in_place(total);
+            self.process_chunk(buffers, 0, total, true)
         } else {
-            self.process_chunks(buffers, total)
+            self.input_events.take_into_slots(&mut self.chunk_events);
+            let res = self.process_chunks(buffers, total);
+            return_unstaged_events(&mut self.chunk_events, &self.input_events);
+            res
         };
 
-        return_unstaged_events(&mut self.chunk_events, &self.input_events);
         self.pending_param_changes.clear();
         // Flush any deferred note-offs and panic CC resets now that the block drained the
         // queues, preserving exact FIFO release order before the next block's new events arrive.
@@ -4778,6 +4303,17 @@ impl PluginInternal for PluginImpl {
         value: f64,
         offset: i32,
     ) -> Result<()> {
+        if let crate::midi::MidiController::Midi1(cc) = controller {
+            if !self.midi_mapping_cache.has_multi_midi1 {
+                if let Some(param_id) =
+                    self.midi_mapping_cache
+                        .get(bus, channel.as_index() as i16, cc)
+                {
+                    self.queue_processor_parameter_at(param_id, value, offset)?;
+                }
+                return Ok(());
+            }
+        }
         // Copy one small assignment at a time: no allocation on the audio thread.
         for i in 0..self.midi_mapping_cache.mapped.len() {
             let mapping = self.midi_mapping_cache.mapped[i];
@@ -5050,8 +4586,31 @@ impl PluginInternal for PluginImpl {
     }
 
     fn process_planar(&mut self, buffers: &mut PlanarAudioBuffers<'_, '_, '_>) -> Result<()> {
-        let layout = self.current_audio_bus_layout()?;
-        validate_planar_buffers_against_layout(&layout, buffers)?;
+        {
+            let data = self
+                .process_data
+                .as_ref()
+                .ok_or_else(|| Error::Other("Process data not initialized".to_string()))?;
+            let in_active = &self.bus_activation.audio_inputs;
+            let out_active = &self.bus_activation.audio_outputs;
+            validate_planar_buffers_against_iter(
+                data.input_bus_buffers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, bus)| AudioBusConfig {
+                        channel_count: bus.numChannels.max(0) as usize,
+                        active: in_active.get(index).copied().unwrap_or(false),
+                    }),
+                data.output_bus_buffers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, bus)| AudioBusConfig {
+                        channel_count: bus.numChannels.max(0) as usize,
+                        active: out_active.get(index).copied().unwrap_or(false),
+                    }),
+                buffers,
+            )?;
+        }
         self.process_buffer_view(&mut CallerAudioBuffers::Planar(buffers))
     }
 
@@ -5059,8 +4618,31 @@ impl PluginInternal for PluginImpl {
         &mut self,
         buffers: &mut PlanarInPlaceBuffers<'_, '_, '_>,
     ) -> Result<()> {
-        let layout = self.current_audio_bus_layout()?;
-        validate_planar_in_place_against_layout(&layout, buffers)?;
+        {
+            let data = self
+                .process_data
+                .as_ref()
+                .ok_or_else(|| Error::Other("Process data not initialized".to_string()))?;
+            let in_active = &self.bus_activation.audio_inputs;
+            let out_active = &self.bus_activation.audio_outputs;
+            validate_planar_in_place_against_iter(
+                data.input_bus_buffers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, bus)| AudioBusConfig {
+                        channel_count: bus.numChannels.max(0) as usize,
+                        active: in_active.get(index).copied().unwrap_or(false),
+                    }),
+                data.output_bus_buffers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, bus)| AudioBusConfig {
+                        channel_count: bus.numChannels.max(0) as usize,
+                        active: out_active.get(index).copied().unwrap_or(false),
+                    }),
+                buffers,
+            )?;
+        }
         self.process_buffer_view(&mut CallerAudioBuffers::PlanarInPlace(buffers))
     }
 
@@ -5108,7 +4690,12 @@ impl PluginInternal for PluginImpl {
         // VST3 requires the component to be inactive when setupProcessing is called.
         let was_active = self.is_active;
         if was_active {
-            self.set_component_active(false);
+            let result = self.set_component_active(false);
+            if result != kResultOk && result != kResultTrue {
+                return Err(Error::Other(format!(
+                    "Failed to deactivate before reconfigure: {result:#x}"
+                )));
+            }
             self.is_active = false;
         }
 
@@ -5166,7 +4753,12 @@ impl PluginInternal for PluginImpl {
         // VST3 requires the component inactive for setupProcessing; mirror reconfigure.
         let was_active = self.is_active;
         if was_active {
-            self.set_component_active(false);
+            let result = self.set_component_active(false);
+            if result != kResultOk && result != kResultTrue {
+                return Err(Error::Other(format!(
+                    "Failed to deactivate before set_process_mode: {result:#x}"
+                )));
+            }
             self.is_active = false;
         }
 
@@ -5229,7 +4821,12 @@ impl PluginInternal for PluginImpl {
             // VST3 requires the component inactive for setBusArrangements + setupProcessing.
             let was_active = self.is_active;
             if was_active {
-                self.set_component_active(false);
+                let result = self.set_component_active(false);
+                if result != kResultOk && result != kResultTrue {
+                    return Err(Error::Other(format!(
+                        "Failed to deactivate before set_bus_arrangements: {result:#x}"
+                    )));
+                }
                 self.is_active = false;
             }
 
@@ -5313,7 +4910,12 @@ impl PluginInternal for PluginImpl {
 
             let was_active = self.is_active;
             if was_active {
-                self.set_component_active(false);
+                let result = self.set_component_active(false);
+                if result != kResultOk && result != kResultTrue {
+                    return Err(Error::Other(format!(
+                        "Failed to deactivate before set_bus_active: {result:#x}"
+                    )));
+                }
                 self.is_active = false;
             }
 
@@ -5336,6 +4938,10 @@ impl PluginInternal for PluginImpl {
                         &mut self.bus_activation.event_outputs
                     }
                 };
+                let needed = count.max(0) as usize;
+                if states.len() < needed {
+                    states.resize(needed, false);
+                }
                 if let Some(state) = states.get_mut(bus_index as usize) {
                     *state = active;
                 }
@@ -5602,8 +5208,13 @@ impl PluginInternal for PluginImpl {
     }
 
     fn send_sysex_from_slice_at(&mut self, bytes: &[u8], sample_offset: i32) -> bool {
+        if !self.note_tracker.flush_releases(&self.input_events)
+            || self.note_tracker.pending_panic_cc_reset
+        {
+            return false;
+        }
         self.input_events
-            .add_data_from_slice(0, sample_offset, 0, bytes)
+            .add_data_from_slice(0, sample_offset.max(0), 0, bytes)
     }
 
     fn start_processing(&mut self) -> Result<()> {
@@ -5616,7 +5227,12 @@ impl PluginInternal for PluginImpl {
             // configuration needs no setup at all: the plugin still has it.
             if self.applied_setup != Some(self.current_setup()) {
                 if self.is_active {
-                    self.set_component_active(false);
+                    let result = self.set_component_active(false);
+                    if result != kResultOk && result != kResultTrue {
+                        return Err(Error::Other(format!(
+                            "Failed to deactivate before re-setup: {result:#x}"
+                        )));
+                    }
                     self.is_active = false;
                 }
                 self.setup_processing()?;
@@ -5651,7 +5267,12 @@ impl PluginInternal for PluginImpl {
             }
 
             if self.is_active {
-                self.set_component_active(false);
+                let result = self.set_component_active(false);
+                if result != kResultOk && result != kResultTrue {
+                    return Err(Error::Other(format!(
+                        "Failed to deactivate component in stop_processing: {result:#x}"
+                    )));
+                }
                 self.is_active = false;
             }
 
@@ -6676,7 +6297,7 @@ impl PluginInternal for PluginImpl {
             }
             if was_active {
                 let result = self.set_component_active(false);
-                if result != kResultOk {
+                if result != kResultOk && result != kResultTrue {
                     if was_processing {
                         let resumed = self.processor.setProcessing(1);
                         self.set_processing_flag(
@@ -6688,6 +6309,8 @@ impl PluginInternal for PluginImpl {
                     )));
                 }
                 self.is_active = false;
+                self.note_tracker.clear();
+                self.input_events.clear();
             }
 
             let apply_result = (|| -> Result<()> {
@@ -6746,18 +6369,20 @@ impl PluginInternal for PluginImpl {
                     }
                 }
 
-                if let (Some(controller), Some(controller_state)) =
-                    (self.controller.as_ref(), snapshot.controller.as_ref())
-                {
-                    let stream = create_state_restore_stream(controller_state.clone(), context);
-                    let stream_ptr = stream.to_com_ptr::<IBStream>().ok_or_else(|| {
-                        Error::InterfaceError("Failed to create controller state stream".into())
-                    })?;
-                    let result = controller.setState(stream_ptr.as_ptr());
-                    if result != kResultOk && result != kNotImplemented {
-                        return Err(Error::Other(format!(
-                            "Failed to restore controller state (setState: {result:#x})"
-                        )));
+                if !self.single_component {
+                    if let (Some(controller), Some(controller_state)) =
+                        (self.controller.as_ref(), snapshot.controller.as_ref())
+                    {
+                        let stream = create_state_restore_stream(controller_state.clone(), context);
+                        let stream_ptr = stream.to_com_ptr::<IBStream>().ok_or_else(|| {
+                            Error::InterfaceError("Failed to create controller state stream".into())
+                        })?;
+                        let result = controller.setState(stream_ptr.as_ptr());
+                        if result != kResultOk && result != kNotImplemented {
+                            return Err(Error::Other(format!(
+                                "Failed to restore controller state (setState: {result:#x})"
+                            )));
+                        }
                     }
                 }
 
@@ -7193,6 +6818,89 @@ pub(crate) struct ControlShared {
     // is its component.
     class_uid: String,
     single_component: bool,
+    // In-flight COM-call gate so `PluginImpl::drop` waits for every concurrent `ControlLink`
+    // COM invocation (and its cloned `ComPtr` drop) to complete before running `terminate()`
+    // and unloading the module.
+    call_gate: ControlCallGate,
+}
+
+/// Coordinates concurrent `ControlLink` COM calls with `PluginImpl::drop`.
+///
+/// Any `ControlShared` method that invokes plugin COM code acquires a [`ControlCallGuard`] first
+/// and drops all cloned `ComPtr`s before the guard drops. `PluginImpl::drop` calls
+/// [`Self::begin_shutdown_and_drain`], which blocks new callers and waits until `in_flight == 0`
+/// strictly before `terminate_component()` and module unload.
+pub(crate) struct ControlCallGate {
+    state: Mutex<ControlCallGateState>,
+    drained: std::sync::Condvar,
+}
+
+struct ControlCallGateState {
+    shutting_down: bool,
+    in_flight: usize,
+}
+
+impl ControlCallGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(ControlCallGateState {
+                shutting_down: false,
+                in_flight: 0,
+            }),
+            drained: std::sync::Condvar::new(),
+        }
+    }
+
+    fn enter(&self) -> Option<ControlCallGuard<'_>> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if state.shutting_down {
+            return None;
+        }
+        state.in_flight += 1;
+        Some(ControlCallGuard { gate: self })
+    }
+
+    fn begin_shutdown(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.shutting_down = true;
+    }
+
+    fn wait_drained(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        while state.in_flight > 0 {
+            state = self
+                .drained
+                .wait(state)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+}
+
+struct ControlCallGuard<'a> {
+    gate: &'a ControlCallGate,
+}
+
+impl Drop for ControlCallGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.in_flight = state.in_flight.saturating_sub(1);
+        if state.in_flight == 0 && state.shutting_down {
+            self.gate.drained.notify_all();
+        }
+    }
 }
 
 const EDITOR_CAP_UNSUPPORTED: u8 = 0;
@@ -7299,6 +7007,25 @@ impl EditorShared {
 }
 
 impl ControlShared {
+    fn enter_com_call(&self) -> Option<ControlCallGuard<'_>> {
+        self.call_gate.enter()
+    }
+
+    /// Block new `ControlLink` COM calls, clear shared `controller`/`component` handles, and wait
+    /// until every in-flight `ControlLink` COM call (and its cloned `ComPtr` drop) has finished.
+    fn begin_shutdown_and_drain(&self) {
+        self.call_gate.begin_shutdown();
+        *self
+            .controller
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = None;
+        *self
+            .component
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = None;
+        self.call_gate.wait_drained();
+    }
+
     /// Build the editor's view and attach it to `parent`, holding only the editor's lock.
     pub(crate) fn open_editor(&self, parent: *mut std::ffi::c_void) -> Result<()> {
         self.open_editor_fitting(parent, |_| {})
@@ -7313,6 +7040,9 @@ impl ControlShared {
         parent: *mut std::ffi::c_void,
         fit: impl FnOnce((i32, i32)),
     ) -> Result<()> {
+        let Some(_call_guard) = self.enter_com_call() else {
+            return Err(Error::Other("the plugin is gone".to_string()));
+        };
         let mut editor = self.editor.lock();
         if editor.view.is_some() {
             return Err(Error::Other("Editor already open".to_string()));
@@ -7529,6 +7259,9 @@ impl ControlShared {
     pub(crate) fn get_parameter(&self, id: u32) -> Result<f64> {
         self.ensure_control_thread("ControlLink::get_parameter")?;
         self.service();
+        let Some(_call_guard) = self.enter_com_call() else {
+            return Err(Error::InterfaceError("No controller available".to_string()));
+        };
         let controller = self.clone_controller()?;
         Ok(unsafe { controller.getParamNormalized(id) })
     }
@@ -7536,6 +7269,9 @@ impl ControlShared {
     pub(crate) fn get_parameters(&self) -> Result<Vec<Parameter>> {
         self.ensure_control_thread("ControlLink::get_parameters")?;
         self.service();
+        let Some(_call_guard) = self.enter_com_call() else {
+            return Err(Error::InterfaceError("No controller available".to_string()));
+        };
         let controller = self.clone_controller()?;
         Ok(read_controller_parameters(&controller))
     }
@@ -7543,6 +7279,9 @@ impl ControlShared {
     pub(crate) fn format_parameter(&self, id: u32, normalized: f64) -> Result<String> {
         self.ensure_control_thread("ControlLink::format_parameter")?;
         self.service();
+        let Some(_call_guard) = self.enter_com_call() else {
+            return Err(Error::InterfaceError("No controller available".to_string()));
+        };
         let controller = self.clone_controller()?;
         format_controller_parameter(&controller, id, normalized)
     }
@@ -7550,6 +7289,9 @@ impl ControlShared {
     pub(crate) fn parse_parameter(&self, id: u32, text: &str) -> Result<f64> {
         self.ensure_control_thread("ControlLink::parse_parameter")?;
         self.service();
+        let Some(_call_guard) = self.enter_com_call() else {
+            return Err(Error::InterfaceError("No controller available".to_string()));
+        };
         let controller = self.clone_controller()?;
         parse_controller_parameter(&controller, id, text)
     }
@@ -7572,6 +7314,9 @@ impl ControlShared {
             ));
         }
         self.service();
+        let Some(_call_guard) = self.enter_com_call() else {
+            return Err(Error::Other("the plugin is gone".to_string()));
+        };
         let component = self
             .component
             .lock()
@@ -7603,6 +7348,9 @@ impl ControlShared {
             return Ok(None);
         }
         self.service();
+        let Some(_call_guard) = self.enter_com_call() else {
+            return Ok(None);
+        };
         let controller = self
             .controller
             .lock()
@@ -7618,7 +7366,7 @@ impl ControlShared {
             })?;
             let result = controller.getState(stream_ptr.as_ptr());
             if result == kResultOk {
-                Ok(Some(stream.to_vec()))
+                Ok(Some(stream.take_vec()))
             } else if result == kNotImplemented || result == kResultFalse {
                 Ok(None)
             } else {
@@ -7659,6 +7407,9 @@ impl ControlShared {
     pub(crate) fn refresh_parameter_mirror(&self) -> Result<usize> {
         self.ensure_control_thread("ControlLink::refresh_parameter_mirror")?;
         self.service();
+        let Some(_call_guard) = self.enter_com_call() else {
+            return Err(Error::InterfaceError("No controller available".to_string()));
+        };
         let controller = self.clone_controller()?;
         let (refresh_rev, refresh_gen) = self.param_mirror.begin_refresh();
         let mut recorded = 0;
@@ -7689,11 +7440,14 @@ impl ControlShared {
     /// host keeps no run loop for the editor.
     pub(crate) fn service_run_loop(&self) {
         #[cfg(target_os = "linux")]
-        service_editor_run_loop(&self.editor.run_loop);
+        if let Some(_call_guard) = self.enter_com_call() {
+            service_editor_run_loop(&self.editor.run_loop);
+        }
     }
 
     /// The open view's size, or `None` when no editor is open.
     pub(crate) fn open_editor_size(&self) -> Option<Result<(i32, i32)>> {
+        let _call_guard = self.enter_com_call()?;
         self.editor.with_view(|view| unsafe {
             let mut view_rect = ViewRect {
                 left: 0,
@@ -7715,6 +7469,9 @@ impl ControlShared {
                 "editor scale factor must be finite and greater than zero".to_string(),
             ));
         }
+        let Some(_call_guard) = self.enter_com_call() else {
+            return Err(Error::Other("the plugin is gone".to_string()));
+        };
         let mut editor = self.editor.lock();
         let supported = match editor.view.as_ref() {
             Some(view) => unsafe { set_view_scale_factor(view, factor)? },
@@ -7743,6 +7500,9 @@ impl ControlShared {
         if self.editor.probe_policy == EditorProbePolicy::Lazy {
             return false;
         }
+        let Some(_call_guard) = self.enter_com_call() else {
+            return false;
+        };
         let controller = self
             .controller
             .lock()
@@ -7770,6 +7530,9 @@ impl ControlShared {
         if thread::current().id() != self.control_thread {
             return 0;
         }
+        let Some(_call_guard) = self.enter_com_call() else {
+            return 0;
+        };
         // Clone the controller handle and immediately drop the lock before invoking any COM
         // callback so neither audio locks nor the controller mutex are held during delivery.
         let controller = {
@@ -8377,17 +8140,11 @@ unsafe fn terminate_component(
 
 impl Drop for PluginImpl {
     fn drop(&mut self) {
-        // Before anything is torn down: a control link may outlive the plugin.
-        *self
-            .control
-            .controller
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = None;
-        *self
-            .control
-            .component
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = None;
+        // Before anything is torn down: block new `ControlLink` COM calls, clear its shared
+        // component/controller handles, and wait for every in-flight `ControlLink` COM call
+        // (and its cloned `ComPtr` drop) to finish strictly before `terminate_component()` and
+        // module unload.
+        self.control.begin_shutdown_and_drain();
 
         // VST3 teardown order: detach the editor, stop processing, deactivate the component,
         // disconnect the component/controller connection points, terminate the controller and the
@@ -8406,7 +8163,7 @@ impl Drop for PluginImpl {
         let _ = self.stop_processing();
 
         if self.is_active {
-            self.set_component_active(false);
+            let _ = self.set_component_active(false);
             self.is_active = false;
         }
 
@@ -8414,6 +8171,12 @@ impl Drop for PluginImpl {
         // close any queues the processor left open, and drop the plugin receiver reference BEFORE
         // terminating the component and before `_module` is dropped/unloaded.
         self._host_app.shutdown_data_exchange();
+
+        // Release any pending `IContextMenuTarget` COM pointers before terminating the
+        // component/controller so plugin targets are never released after `terminate()`.
+        if let Some(ref handler) = self.component_handler {
+            handler.clear_context_menus();
+        }
 
         unsafe {
             terminate_component(
@@ -9366,6 +9129,7 @@ mod midi_mapping_cache_tests {
             editor: EditorShared::unattached(),
             class_uid: String::new(),
             single_component: false,
+            call_gate: ControlCallGate::new(),
         })
     }
 
@@ -9930,6 +9694,7 @@ mod editor_edit_drain_tests {
             editor: EditorShared::unattached(),
             class_uid: String::new(),
             single_component: false,
+            call_gate: ControlCallGate::new(),
         }
     }
 
@@ -10685,6 +10450,7 @@ mod transport_midi_fixture_tests {
             editor: EditorShared::unattached(),
             class_uid: info.uid.clone(),
             single_component: true,
+            call_gate: ControlCallGate::new(),
         });
         let internal = PluginImpl {
             component,
@@ -11822,6 +11588,7 @@ mod transport_midi_fixture_tests {
             editor: EditorShared::unattached(),
             class_uid: info.uid.clone(),
             single_component,
+            call_gate: ControlCallGate::new(),
         });
         let internal = PluginImpl {
             component,
@@ -12997,6 +12764,7 @@ mod linux_run_loop_dispatch_tests {
                 },
                 class_uid: info.uid.clone(),
                 single_component: true,
+                call_gate: ControlCallGate::new(),
             });
             let internal = PluginImpl {
                 component,
@@ -14411,6 +14179,7 @@ mod audio_topology_fixture_tests {
             editor: EditorShared::unattached_with_policy(editor_probe_policy, editor_capability),
             class_uid: info.uid.clone(),
             single_component,
+            call_gate: ControlCallGate::new(),
         });
         let bus_activation =
             unsafe { PluginImpl::activate_default_buses(&component).expect("activate defaults") };
@@ -15495,6 +15264,325 @@ mod audio_topology_fixture_tests {
                 "component_drop",
                 "factory_drop",
                 "module_drop",
+            ]
+        );
+    }
+
+    #[test]
+    fn control_link_in_flight_com_call_delays_terminate_and_module_drop() {
+        let entered_get_param = Arc::new(std::sync::Barrier::new(2));
+        let release_get_param = Arc::new(std::sync::Barrier::new(2));
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        struct BlockingComponent {
+            entered: Arc<std::sync::Barrier>,
+            release: Arc<std::sync::Barrier>,
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl Class for BlockingComponent {
+            type Interfaces = (IComponent, IAudioProcessor, IEditController);
+        }
+
+        impl IPluginBaseTrait for BlockingComponent {
+            unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+                kResultOk
+            }
+            unsafe fn terminate(&self) -> tresult {
+                self.events.lock().unwrap().push("terminate");
+                kResultOk
+            }
+        }
+
+        impl IComponentTrait for BlockingComponent {
+            unsafe fn getControllerClassId(&self, _class_id: *mut TUID) -> tresult {
+                kNotImplemented
+            }
+            unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
+                kResultOk
+            }
+            unsafe fn getBusCount(&self, _type: MediaType, _dir: BusDirection) -> int32 {
+                0
+            }
+            unsafe fn getBusInfo(
+                &self,
+                _type: MediaType,
+                _dir: BusDirection,
+                _index: int32,
+                _bus: *mut BusInfo,
+            ) -> tresult {
+                kInvalidArgument
+            }
+            unsafe fn getRoutingInfo(
+                &self,
+                _in_info: *mut RoutingInfo,
+                _out_info: *mut RoutingInfo,
+            ) -> tresult {
+                kNotImplemented
+            }
+            unsafe fn activateBus(
+                &self,
+                _type: MediaType,
+                _dir: BusDirection,
+                _index: int32,
+                _state: TBool,
+            ) -> tresult {
+                kResultOk
+            }
+            unsafe fn setActive(&self, _state: TBool) -> tresult {
+                kResultOk
+            }
+            unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+                kNotImplemented
+            }
+            unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+                kNotImplemented
+            }
+        }
+
+        impl IAudioProcessorTrait for BlockingComponent {
+            unsafe fn setBusArrangements(
+                &self,
+                _inputs: *mut SpeakerArrangement,
+                _num_ins: int32,
+                _outputs: *mut SpeakerArrangement,
+                _num_outs: int32,
+            ) -> tresult {
+                kResultOk
+            }
+            unsafe fn getBusArrangement(
+                &self,
+                _dir: BusDirection,
+                _index: int32,
+                _arr: *mut SpeakerArrangement,
+            ) -> tresult {
+                kInvalidArgument
+            }
+            unsafe fn canProcessSampleSize(&self, symbolic_sample_size: int32) -> tresult {
+                if symbolic_sample_size == SymbolicSampleSizes_::kSample32 as int32 {
+                    kResultTrue
+                } else {
+                    kResultFalse
+                }
+            }
+            unsafe fn getLatencySamples(&self) -> uint32 {
+                0
+            }
+            unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+                kResultOk
+            }
+            unsafe fn setProcessing(&self, _state: TBool) -> tresult {
+                kResultOk
+            }
+            unsafe fn process(&self, _data: *mut ProcessData) -> tresult {
+                kResultOk
+            }
+            unsafe fn getTailSamples(&self) -> uint32 {
+                0
+            }
+        }
+
+        impl IEditControllerTrait for BlockingComponent {
+            unsafe fn setComponentState(&self, _state: *mut IBStream) -> tresult {
+                kResultOk
+            }
+            unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+                kResultOk
+            }
+            unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+                kNotImplemented
+            }
+            unsafe fn getParameterCount(&self) -> int32 {
+                1
+            }
+            unsafe fn getParameterInfo(
+                &self,
+                _param_index: int32,
+                _info: *mut ParameterInfo,
+            ) -> tresult {
+                kInvalidArgument
+            }
+            unsafe fn getParamStringByValue(
+                &self,
+                _id: ParamID,
+                _value_normalized: ParamValue,
+                _string: *mut String128,
+            ) -> tresult {
+                kNotImplemented
+            }
+            unsafe fn getParamValueByString(
+                &self,
+                _id: ParamID,
+                _string: *mut TChar,
+                _value_normalized: *mut ParamValue,
+            ) -> tresult {
+                kNotImplemented
+            }
+            unsafe fn normalizedParamToPlain(
+                &self,
+                _id: ParamID,
+                value_normalized: ParamValue,
+            ) -> ParamValue {
+                value_normalized
+            }
+            unsafe fn plainParamToNormalized(
+                &self,
+                _id: ParamID,
+                plain_value: ParamValue,
+            ) -> ParamValue {
+                plain_value
+            }
+            unsafe fn getParamNormalized(&self, _id: ParamID) -> ParamValue {
+                self.events.lock().unwrap().push("get_param_enter");
+                self.entered.wait();
+                self.release.wait();
+                self.events.lock().unwrap().push("get_param_exit");
+                0.75
+            }
+            unsafe fn setParamNormalized(&self, _id: ParamID, _value: ParamValue) -> tresult {
+                kResultOk
+            }
+            unsafe fn setComponentHandler(&self, _handler: *mut IComponentHandler) -> tresult {
+                kResultOk
+            }
+            unsafe fn createView(&self, _name: FIDString) -> *mut IPlugView {
+                ptr::null_mut()
+            }
+        }
+
+        struct BlockingFactory {
+            entered: Arc<std::sync::Barrier>,
+            release: Arc<std::sync::Barrier>,
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl Class for BlockingFactory {
+            type Interfaces = (IPluginFactory,);
+        }
+
+        impl IPluginFactoryTrait for BlockingFactory {
+            unsafe fn getFactoryInfo(&self, info: *mut PFactoryInfo) -> tresult {
+                if info.is_null() {
+                    return kInvalidArgument;
+                }
+                *info = std::mem::zeroed();
+                kResultOk
+            }
+            unsafe fn countClasses(&self) -> int32 {
+                1
+            }
+            unsafe fn getClassInfo(&self, index: int32, info: *mut PClassInfo) -> tresult {
+                if index != 0 || info.is_null() {
+                    return kInvalidArgument;
+                }
+                let info = &mut *info;
+                *info = std::mem::zeroed();
+                info.cid = [0x44 as char8; 16];
+                info.cardinality = PClassInfo_::ClassCardinality_::kManyInstances as int32;
+                for (dst, &byte) in info.category.iter_mut().zip(b"Audio Module Class\0") {
+                    *dst = byte as char8;
+                }
+                for (dst, &byte) in info.name.iter_mut().zip(b"BlockingMock\0") {
+                    *dst = byte as char8;
+                }
+                kResultOk
+            }
+            unsafe fn createInstance(
+                &self,
+                _cid: FIDString,
+                _iid: FIDString,
+                obj: *mut *mut std::ffi::c_void,
+            ) -> tresult {
+                let comp = ComWrapper::new(BlockingComponent {
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                    events: Arc::clone(&self.events),
+                });
+                *obj = comp.to_com_ptr::<IComponent>().unwrap().into_raw().cast();
+                kResultOk
+            }
+        }
+
+        struct BlockingModule {
+            path: PathBuf,
+            entered: Arc<std::sync::Barrier>,
+            release: Arc<std::sync::Barrier>,
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl VstModule for BlockingModule {
+            fn get_factory(&self) -> Result<*mut IPluginFactory> {
+                let factory = ComWrapper::new(BlockingFactory {
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                    events: Arc::clone(&self.events),
+                });
+                Ok(factory.to_com_ptr::<IPluginFactory>().unwrap().into_raw())
+            }
+            fn path(&self) -> &Path {
+                &self.path
+            }
+        }
+
+        impl Drop for BlockingModule {
+            fn drop(&mut self) {
+                self.events.lock().unwrap().push("module_drop");
+            }
+        }
+
+        let plugin = PluginImpl::load_from_module(
+            Path::new("/fake/blocking.vst3"),
+            Box::new(BlockingModule {
+                path: PathBuf::from("/fake/blocking.vst3"),
+                entered: Arc::clone(&entered_get_param),
+                release: Arc::clone(&release_get_param),
+                events: Arc::clone(&events),
+            }),
+            None,
+            None,
+            crate::host::ConnectionPolicy::Proxy,
+            EditorProbePolicy::Lazy,
+        )
+        .expect("load blocking mock");
+        let link = plugin.control_link().expect("control_link");
+
+        // Move `plugin` to another thread to simulate audio/owner thread dropping it while
+        // the control thread (this thread) is inside `link.get_parameter(0)`.
+        let entered_bg = Arc::clone(&entered_get_param);
+        let release_bg = Arc::clone(&release_get_param);
+        let events_bg = Arc::clone(&events);
+        let dropper = thread::spawn(move || {
+            entered_bg.wait();
+            // Spawn a short delay thread to release the COM call AFTER `drop(plugin)` has had a
+            // chance to run — proving `drop(plugin)` genuinely blocks on the call gate rather
+            // than racing ahead into `terminate()` / `module_drop`.
+            let releaser = thread::spawn(move || {
+                thread::sleep(std::time::Duration::from_millis(20));
+                assert!(
+                    !events_bg.lock().unwrap().contains(&"terminate"),
+                    "terminate must not run while ControlLink COM call is in flight"
+                );
+                release_bg.wait();
+            });
+            drop(plugin);
+            releaser.join().unwrap();
+        });
+
+        let val = link.get_parameter(0).expect("in-flight get_parameter");
+        assert!((val - 0.75).abs() < 1e-6);
+        dropper.join().unwrap();
+
+        // Subsequent calls after drop cleanly report gone/no controller.
+        assert!(link.get_parameter(0).is_err());
+
+        let log = events.lock().unwrap().clone();
+        assert_eq!(
+            log,
+            vec![
+                "get_param_enter",
+                "get_param_exit",
+                "terminate",
+                "module_drop"
             ]
         );
     }

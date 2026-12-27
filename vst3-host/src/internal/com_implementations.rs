@@ -631,19 +631,22 @@ impl ConnectionProxy {
         self.discard_pending(true);
     }
 
-    fn discard_pending(&self, shrink_for_reuse: bool) {
+    fn discard_pending(&self, shrink_for_reuse: bool) -> usize {
+        let mut discarded = 0usize;
         while let Some(snapshot) = self.pending.pop() {
             self.pending_bytes
                 .fetch_sub(snapshot.payload_bytes, Ordering::AcqRel);
             self.counters
                 .discarded_on_close
                 .fetch_add(1, Ordering::Relaxed);
+            discarded += 1;
             if shrink_for_reuse {
                 self.recycle_snapshot_control_thread(snapshot);
             } else {
                 self.recycle_snapshot_off_thread(snapshot);
             }
         }
+        discarded
     }
 
     fn recycle_snapshot_control_thread(&self, mut snapshot: MessageSnapshot) {
@@ -774,11 +777,11 @@ impl ConnectionProxy {
         // `discard_pending()` so a late push cannot remain stranded in `pending` after close.
         std::sync::atomic::fence(Ordering::SeqCst);
         if !self.active.load(Ordering::Acquire) {
-            self.discard_pending(false);
-            return self.record_drop(
-                &self.counters.dropped_closed,
-                "the connection closed before the queued message could be delivered",
-            );
+            // `discard_pending` already increments `discarded_on_close` for each message it
+            // drains (and `clear()` incremented `discarded_on_close` if it won the pop race),
+            // so do not double-count into `dropped_closed`.
+            let _ = self.discard_pending(false);
+            return kResultFalse;
         }
 
         self.counters.queued.fetch_add(1, Ordering::Relaxed);
@@ -936,12 +939,16 @@ impl ConnectionPair {
 
                 let component_result = component.connect(component_proxy.as_ptr());
                 if component_result != kResultOk && component_result != kResultTrue {
+                    component_to_controller.clear();
+                    controller_to_component.clear();
                     log::warn!("component refused host connection proxy: {component_result:#x}");
                     return None;
                 }
 
                 let controller_result = controller.connect(controller_proxy.as_ptr());
                 if controller_result != kResultOk && controller_result != kResultTrue {
+                    component_to_controller.clear();
+                    controller_to_component.clear();
                     component.disconnect(component_proxy.as_ptr());
                     log::warn!(
                         "controller refused host connection proxy; rolled component connection \
@@ -1184,10 +1191,13 @@ impl IAttributeListTrait for HostAttributeList {
         string: *mut u16,
         size_in_bytes: u32,
     ) -> tresult {
+        if string.is_null() || size_in_bytes < 2 {
+            return kInvalidArgument;
+        }
         match self.get_value(&attr_key(id)) {
-            Some(AttrValue::Str(v)) if !string.is_null() => {
-                // Copy up to capacity-1 chars, then null-terminate.
-                let cap_chars = (size_in_bytes as usize / 2).saturating_sub(1);
+            Some(AttrValue::Str(v)) => {
+                // Copy up to capacity-1 UTF-16 code units, then null-terminate.
+                let cap_chars = (size_in_bytes as usize / 2) - 1;
                 let n = v.len().min(cap_chars);
                 for (i, &ch) in v.iter().take(n).enumerate() {
                     *string.add(i) = ch;
@@ -1632,7 +1642,7 @@ impl IMessageTrait for HostMessage {
         // Borrowed pointer to the message's own attribute list (kept alive by `self`).
         self.data
             .attributes
-            .to_com_ptr::<IAttributeList>()
+            .as_com_ref::<IAttributeList>()
             .map(|p| p.as_ptr())
             .unwrap_or(ptr::null_mut())
     }
@@ -1813,6 +1823,17 @@ impl MemoryStream {
         self.inner
             .lock()
             .map(|b| b.data.clone())
+            .unwrap_or_default()
+    }
+
+    /// Take everything written to the stream without cloning, resetting the cursor to 0.
+    pub fn take_vec(&self) -> Vec<u8> {
+        self.inner
+            .lock()
+            .map(|mut b| {
+                b.pos = 0;
+                std::mem::take(&mut b.data)
+            })
             .unwrap_or_default()
     }
 
@@ -2744,6 +2765,19 @@ impl ContextMenuRegistry {
         }
     }
 
+    fn clear(&self) {
+        // Drain under the lock and drop `ComPtr<IContextMenuTarget>` outside it so plugin
+        // COM `Release()` cannot re-enter this mutex.
+        let drained: Vec<Vec<PendingContextMenuItem>> = {
+            let mut menus = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            menus.drain().map(|(_, items)| items).collect()
+        };
+        drop(drained);
+    }
+
     fn execute(&self, menu_id: u64, item_id: u32) -> crate::Result<()> {
         if thread::current().id() != self.owner_thread {
             return Err(crate::Error::Other(
@@ -3036,6 +3070,12 @@ impl ComponentHandler {
             context_menus: Arc::new(ContextMenuRegistry::new()),
             param_mirror: None,
         }
+    }
+
+    /// Release any pending `IContextMenuTarget` COM references before component/controller
+    /// termination so plugin targets are never released after `terminate()`.
+    pub fn clear_context_menus(&self) {
+        self.context_menus.clear();
     }
 
     /// Attach the plugin's bounded latest-value parameter mirror so editor drags coalesce
@@ -3376,6 +3416,7 @@ const MAX_QUEUED_EVENT_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct HostEventList {
     pub events: Mutex<Vec<PluginEvent>>,
+    count: AtomicUsize,
     payload_bytes: AtomicUsize,
     /// Data-event buffers reserved off the audio thread ([`Self::reserve_payloads`]). A
     /// queued data event's bytes come back here when the event leaves the list, instead of
@@ -3413,6 +3454,7 @@ impl HostEventList {
     pub fn new() -> Self {
         Self {
             events: Mutex::new(Vec::with_capacity(MAX_QUEUED_EVENTS)),
+            count: AtomicUsize::new(0),
             payload_bytes: AtomicUsize::new(0),
             spare_payloads: Mutex::new(PayloadReserve::default()),
         }
@@ -3500,11 +3542,15 @@ impl HostEventList {
     }
 
     pub fn clear(&self) {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
         match self.events.lock() {
             Ok(mut events) => {
                 for event in events.drain(..) {
                     self.recycle(event);
                 }
+                self.count.store(0, Ordering::Release);
                 self.payload_bytes.store(0, Ordering::Relaxed);
                 log::trace!("HostEventList: Cleared all events");
             }
@@ -3517,9 +3563,31 @@ impl HostEventList {
     /// Move queued events into reusable optional slots for allocation-free chunk routing.
     pub fn take_into_slots(&self, out: &mut Vec<Option<PluginEvent>>) {
         out.clear();
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
         if let Ok(mut events) = self.events.lock() {
             out.extend(events.drain(..).map(Some));
+            self.count.store(0, Ordering::Release);
             self.payload_bytes.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Clamp every queued event's sample offset in place to `0..max_offset` (or `0` when
+    /// `frames == 0`), avoiding the `chunk_events` round-trip on the common single-chunk path.
+    pub fn clamp_offsets_in_place(&self, frames: usize) {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let max_offset = if frames == 0 {
+            0
+        } else {
+            i32::try_from(frames - 1).unwrap_or(i32::MAX)
+        };
+        if let Ok(mut events) = self.events.lock() {
+            for event in events.iter_mut() {
+                event.sample_offset = event.sample_offset.clamp(0, max_offset);
+            }
         }
     }
 
@@ -3552,25 +3620,27 @@ impl HostEventList {
             payload_bytes = next_payload_bytes;
             queued.push(event);
         }
+        self.count.store(queued.len(), Ordering::Release);
         self.payload_bytes.store(payload_bytes, Ordering::Relaxed);
     }
 
     /// True if the list currently holds no events.
     pub fn is_empty(&self) -> bool {
-        self.events
-            .lock()
-            .map(|events| events.is_empty())
-            .unwrap_or(true)
+        self.count.load(Ordering::Acquire) == 0
     }
 
     /// Move each queued event into `f`, leaving the list empty while retaining its backing
     /// allocation. Pointer-backed payloads therefore cross into the output queue without a
     /// second allocation or byte copy on the audio thread.
     pub fn drain_each(&self, mut f: impl FnMut(PluginEvent)) {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
         if let Ok(mut events) = self.events.lock() {
             for event in events.drain(..) {
                 f(event);
             }
+            self.count.store(0, Ordering::Release);
             self.payload_bytes.store(0, Ordering::Relaxed);
         }
     }
@@ -3606,6 +3676,7 @@ impl HostEventList {
                     Ordering::Relaxed,
                 );
                 events.push(event);
+                self.count.store(events.len(), Ordering::Release);
                 log::trace!(
                     "HostEventList: Added event via add_event, total count: {}",
                     events.len()
@@ -3642,13 +3713,7 @@ impl Class for HostEventList {
 
 impl IEventListTrait for HostEventList {
     unsafe fn getEventCount(&self) -> i32 {
-        match self.events.lock() {
-            Ok(events) => events.len() as i32,
-            Err(_) => {
-                log::error!("HostEventList: Failed to lock events for getEventCount");
-                0
-            }
-        }
+        self.count.load(Ordering::Acquire) as i32
     }
 
     unsafe fn getEvent(&self, index: i32, event: *mut Event) -> i32 {
@@ -3726,6 +3791,7 @@ impl IEventListTrait for HostEventList {
                     Ordering::Relaxed,
                 );
                 events.push(owned);
+                self.count.store(events.len(), Ordering::Release);
                 log::trace!("HostEventList: Added event, total count: {}", events.len());
                 kResultOk
             }
@@ -4124,6 +4190,9 @@ impl ParameterChanges {
     /// allocation-free and non-blocking. This is used immediately after `process()` to copy
     /// processor-originated automation into the host's bounded feedback queue.
     pub fn for_each_active_point(&self, mut f: impl FnMut(u32, i32, f64)) {
+        if self.used.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
         let used = self.used.load(Ordering::Relaxed).min(queues.len());
         for queue in &queues[..used] {
@@ -4142,23 +4211,8 @@ impl Class for ParameterChanges {
 
 impl IParameterChangesTrait for ParameterChanges {
     unsafe fn getParameterCount(&self) -> i32 {
-        match self.queues.lock() {
-            Ok(_queues) => {
-                // Only the active slots, not the recycled pool capacity.
-                let count = self.used.load(Ordering::Relaxed) as i32;
-                log::trace!(
-                    "Internal ParameterChanges: getParameterCount returning {}",
-                    count
-                );
-                count
-            }
-            Err(_) => {
-                log::error!(
-                    "Internal ParameterChanges: Failed to lock queues for getParameterCount"
-                );
-                0
-            }
-        }
+        // Only the active slots, not the recycled pool capacity.
+        self.used.load(Ordering::Acquire) as i32
     }
 
     unsafe fn getParameterData(&self, index: i32) -> *mut IParamValueQueue {
@@ -4433,6 +4487,36 @@ mod host_attr_tests {
         assert_eq!(list.get_value("s"), Some(AttrValue::Str(vec![72, 105])));
         assert_eq!(list.get_value("b"), Some(AttrValue::Bin(vec![1, 2, 3])));
         assert_eq!(list.get_value("missing"), None);
+    }
+
+    #[test]
+    fn attribute_list_get_string_rejects_sub_code_unit_buffers_without_writing() {
+        let list = create_host_attribute_list();
+        list.put("s".into(), AttrValue::Str(vec![72, 105]));
+        let ptr = list.to_com_ptr::<IAttributeList>().unwrap();
+        let key = std::ffi::CString::new("s").unwrap();
+
+        let mut sentinel = [0xBEEFu16; 2];
+        unsafe {
+            assert_eq!(
+                ptr.getString(key.as_ptr(), sentinel.as_mut_ptr(), 0),
+                kInvalidArgument
+            );
+            assert_eq!(sentinel, [0xBEEF, 0xBEEF]);
+
+            assert_eq!(
+                ptr.getString(key.as_ptr(), sentinel.as_mut_ptr(), 1),
+                kInvalidArgument
+            );
+            assert_eq!(sentinel, [0xBEEF, 0xBEEF]);
+
+            assert_eq!(
+                ptr.getString(key.as_ptr(), sentinel.as_mut_ptr(), 2),
+                kResultOk
+            );
+            assert_eq!(sentinel[0], 0);
+            assert_eq!(sentinel[1], 0xBEEF);
+        }
     }
 }
 

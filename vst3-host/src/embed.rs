@@ -217,6 +217,9 @@ pub struct EditorFocusController {
     visible: bool,
     reserved_shortcuts: Vec<(u32, EditorKeyModifiers)>,
     held: Vec<(u32, KeyboardOwner)>,
+    /// Key codes synthetically released on focus loss, hiding, or teardown so OS auto-repeat
+    /// key-downs do not re-arm a held key until a real key-up or non-repeat press arrives.
+    suppressed_repeats: Vec<u32>,
 }
 
 impl Default for EditorFocusController {
@@ -235,6 +238,7 @@ impl EditorFocusController {
             visible: true,
             reserved_shortcuts: Vec::new(),
             held: Vec::new(),
+            suppressed_repeats: Vec::new(),
         }
     }
 
@@ -361,10 +365,20 @@ impl EditorFocusController {
     ///
     /// If `event.code` is already tracked as held (e.g. OS auto-repeat), the event stays on the
     /// original owner without duplicating the held-key entry.
+    ///
+    /// If `event.is_repeat` is `true` for a key that was synthetically released on focus loss,
+    /// hiding, or teardown (before a real key-up or non-repeat press arrives), the repeat does
+    /// not re-arm a held-key entry so it cannot leave a stuck key or note.
     pub fn on_key_down(&mut self, event: EditorKeyEvent) -> KeyRoute {
         if let Some(&(_, existing_owner)) = self.held.iter().find(|(code, _)| *code == event.code) {
             return route_for(existing_owner);
         }
+
+        if event.is_repeat && self.suppressed_repeats.contains(&event.code) {
+            return self.classify_key(event);
+        }
+
+        self.clear_suppressed_repeat(event.code);
 
         let route = self.classify_key(event);
         let owner = owner_for(route);
@@ -380,6 +394,7 @@ impl EditorFocusController {
     /// synthetically released on focus transfer, hide, or teardown), so the caller can drop stray
     /// releases instead of forwarding an unmatched key-up to the wrong recipient.
     pub fn on_key_up(&mut self, code: u32) -> Option<KeyRoute> {
+        self.clear_suppressed_repeat(code);
         let idx = self
             .held
             .iter()
@@ -394,10 +409,28 @@ impl EditorFocusController {
     pub fn teardown(&mut self) -> Vec<KeyRelease> {
         self.visible = false;
         self.owner = KeyboardOwner::Host;
-        self.held
+        let released: Vec<KeyRelease> = self
+            .held
             .drain(..)
             .map(|(code, owner)| KeyRelease { owner, code })
-            .collect()
+            .collect();
+        for release in &released {
+            self.suppress_repeat(release.code);
+        }
+        released
+    }
+
+    fn suppress_repeat(&mut self, code: u32) {
+        if !self.suppressed_repeats.contains(&code) && self.suppressed_repeats.len() < MAX_HELD_KEYS
+        {
+            self.suppressed_repeats.push(code);
+        }
+    }
+
+    fn clear_suppressed_repeat(&mut self, code: u32) {
+        if let Some(idx) = self.suppressed_repeats.iter().position(|&c| c == code) {
+            self.suppressed_repeats.swap_remove(idx);
+        }
     }
 
     fn classify_key(&self, event: EditorKeyEvent) -> KeyRoute {
@@ -430,6 +463,9 @@ impl EditorFocusController {
                 true
             }
         });
+        for release in &releases {
+            self.suppress_repeat(release.code);
+        }
         releases
     }
 }
@@ -867,10 +903,14 @@ mod macos {
                     Retained::as_ptr(&child) as *mut std::ffi::c_void
                 )
             };
-            plugin
+            let open_result = plugin
                 .lock()
-                .map_err(|_| Error::Other("plugin lock poisoned".to_string()))?
-                .open_editor(handle)?;
+                .map_err(|_| Error::Other("plugin lock poisoned".to_string()))
+                .and_then(|mut plugin| plugin.open_editor(handle));
+            if let Err(err) = open_result {
+                child.removeFromSuperview();
+                return Err(err);
+            }
 
             Ok(Self { parent, child })
         }
@@ -1697,5 +1737,42 @@ mod tests {
         }
         assert_eq!(ctrl.held_keys().len(), MAX_HELD_KEYS);
         assert_eq!(ctrl.teardown().len(), MAX_HELD_KEYS);
+    }
+
+    #[test]
+    fn auto_repeat_after_synthetic_release_does_not_rearm_held_key() {
+        let mut ctrl = EditorFocusController::new(EditorFocusPolicy::EditorWhenFocused);
+        assert_eq!(
+            ctrl.on_key_down(EditorKeyEvent::new(KEY_A, EditorKeyModifiers::NONE)),
+            KeyRoute::Host
+        );
+
+        let releases = ctrl.focus_editor();
+        assert_eq!(
+            releases,
+            vec![KeyRelease {
+                owner: KeyboardOwner::Host,
+                code: KEY_A,
+            }]
+        );
+        assert!(!ctrl.has_held_keys());
+
+        // OS auto-repeat while the user is still physically holding the key must NOT re-arm a
+        // held-key obligation on the new owner.
+        let _ = ctrl.on_key_down(EditorKeyEvent {
+            code: KEY_A,
+            modifiers: EditorKeyModifiers::NONE,
+            is_repeat: true,
+        });
+        assert!(!ctrl.has_held_keys());
+        assert!(ctrl.focus_host().is_empty());
+
+        // Once key-up arrives, a fresh non-repeat press is tracked normally again.
+        assert_eq!(ctrl.on_key_up(KEY_A), None);
+        assert_eq!(
+            ctrl.on_key_down(EditorKeyEvent::new(KEY_A, EditorKeyModifiers::NONE)),
+            KeyRoute::Host
+        );
+        assert_eq!(ctrl.held_keys(), &[(KEY_A, KeyboardOwner::Host)]);
     }
 }
