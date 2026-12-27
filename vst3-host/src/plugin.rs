@@ -10,7 +10,10 @@ use crate::{
         MidiChannel, MidiEvent, PluginEvent, PluginEventData, MAX_EVENT_PAYLOAD_BYTES,
         MAX_EVENT_TEXT_UNITS,
     },
-    parameters::{Parameter, ParameterUpdate},
+    parameters::{
+        Parameter, ParameterChange, ParameterFeedbackSource, ParameterMirrorEntry,
+        ParameterMirrorStats, ParameterUpdate, MAX_PARAMETER_BATCH_SIZE,
+    },
 };
 use crossbeam_queue::ArrayQueue;
 use std::sync::{Arc, Mutex};
@@ -716,6 +719,47 @@ pub enum ParameterEditKind {
     EndGesture,
 }
 
+/// Explicit processor/component and edit-controller state streams captured from a plugin.
+///
+/// VST3 defines two independent state streams: the processor/component stream
+/// (`IComponent::getState`) and, for split-component plugins, the edit-controller stream
+/// (`IEditController::getState`). Combined single-component plugins expose both interfaces on
+/// one object, so [`controller`](Self::controller) is always `None` when
+/// [`single_component`](Self::single_component) is `true`.
+///
+/// Returned by [`ControlLink::capture_state`]. Convert back into an opaque [`Plugin::load_state`]
+/// blob with [`Self::to_state_bytes`], or into a standard `.vstpreset` container with
+/// [`Self::to_vstpreset_bytes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginStateSnapshot {
+    /// Canonical plugin class UID ([`PluginInfo::uid`]).
+    pub class_uid: String,
+    /// Whether `IComponent` and `IEditController` are the same combined COM object.
+    pub single_component: bool,
+    /// Raw `IComponent::getState` stream bytes.
+    pub component: Vec<u8>,
+    /// Raw `IEditController::getState` stream bytes for split-component plugins, or `None` for
+    /// single-component plugins or controllers that omit separate state.
+    pub controller: Option<Vec<u8>>,
+}
+
+impl PluginStateSnapshot {
+    /// Encode both streams into the versioned opaque blob accepted by [`Plugin::load_state`] and
+    /// [`Plugin::load_state_with_context`].
+    pub fn to_state_bytes(&self) -> Result<Vec<u8>> {
+        encode_state_snapshot(&StateSnapshot {
+            component: self.component.clone(),
+            controller: self.controller.clone(),
+        })
+    }
+
+    /// Encode both streams into a standard Steinberg `.vstpreset` container tagged with
+    /// [`class_uid`](Self::class_uid).
+    pub fn to_vstpreset_bytes(&self) -> Result<Vec<u8>> {
+        vstpreset::build(&self.class_uid, &self.component, self.controller.as_deref())
+    }
+}
+
 /// What a control thread does for a loaded plugin without holding the [`Plugin`], from
 /// [`Plugin::control_link`].
 ///
@@ -738,13 +782,131 @@ impl ControlLink {
         Self { shared }
     }
 
-    /// Apply the values waiting for the edit controller and return how many, and service a
-    /// bounded batch of pending foreground VST3 Data Exchange blocks without copying diagnostic
-    /// snapshots. On the thread that loaded the plugin only; anywhere else, and once the plugin
-    /// is dropped, nothing. It never takes the `Plugin`, and the audio thread never takes the
-    /// lock it takes.
+    /// Apply the values waiting for the edit controller (both audio-thread parameter updates and
+    /// staged processor `outputParameterChanges` feedback) and return how many were delivered,
+    /// and service a bounded batch of pending foreground VST3 Data Exchange blocks without
+    /// copying diagnostic snapshots. On the thread that loaded the plugin only; anywhere else,
+    /// and once the plugin is dropped, nothing. It never takes the `Plugin`, and the audio
+    /// thread never takes the lock it takes.
     pub fn service(&self) -> usize {
         self.shared.service()
+    }
+
+    /// Whether the plugin's `IComponent` and `IEditController` are the same combined COM object.
+    ///
+    /// Combined single-component plugins do not have a separate controller state stream, and
+    /// [`Self::capture_state`] / [`Self::save_state`] / [`Self::save_vstpreset`] refuse to call
+    /// `IComponent::getState` concurrently while audio processing is active.
+    pub fn is_single_component(&self) -> bool {
+        self.shared.is_single_component()
+    }
+
+    /// Whether the plugin is currently in the processing state.
+    pub fn is_processing(&self) -> bool {
+        self.shared.is_processing()
+    }
+
+    /// Read a parameter's current normalized value (`0.0..=1.0`) directly from `IEditController`
+    /// without locking the `Plugin`. Control thread only.
+    pub fn get_parameter(&self, id: u32) -> Result<f64> {
+        self.shared.get_parameter(id)
+    }
+
+    /// Enumerate all parameters directly from `IEditController` without locking the `Plugin`.
+    /// Control thread only.
+    pub fn get_parameters(&self) -> Result<Vec<Parameter>> {
+        self.shared.get_parameters()
+    }
+
+    /// Format a normalized parameter value (`0.0..=1.0`) as the plugin's own display string via
+    /// `IEditController::getParamStringByValue`, without locking the `Plugin`. Control thread
+    /// only.
+    pub fn format_parameter(&self, id: u32, normalized: f64) -> Result<String> {
+        self.shared.format_parameter(id, normalized)
+    }
+
+    /// Parse a human-readable display string into a normalized parameter value (`0.0..=1.0`) via
+    /// `IEditController::getParamValueByString`, without locking the `Plugin`. Control thread
+    /// only. Rejects empty/invalid parse responses or values outside `0.0..=1.0`.
+    pub fn parse_parameter(&self, id: u32, text: &str) -> Result<f64> {
+        self.shared.parse_parameter(id, text)
+    }
+
+    /// Capture explicit component and controller state streams without locking the `Plugin`.
+    ///
+    /// Control thread only. For split-component plugins (`!is_single_component()`), both
+    /// `IComponent::getState` and `IEditController::getState` are captured safely alongside
+    /// processing. For combined single-component plugins (`is_single_component()`), this refuses
+    /// to call `IComponent::getState` while processing is active so audio processing is never
+    /// entered unsafely; stop processing first or save through [`Plugin::save_state`].
+    pub fn capture_state(&self) -> Result<PluginStateSnapshot> {
+        self.shared.capture_state()
+    }
+
+    /// Capture the plugin's state as an opaque blob compatible with [`Plugin::load_state`],
+    /// without locking the `Plugin`. Enforces the same control-thread and combined-component
+    /// safety rules as [`Self::capture_state`].
+    pub fn save_state(&self) -> Result<Vec<u8>> {
+        self.capture_state()?.to_state_bytes()
+    }
+
+    /// Capture only the edit controller's state (`IEditController::getState`) without touching
+    /// `IComponent` or locking the `Plugin`. Control thread only.
+    ///
+    /// Returns `Ok(None)` for combined single-component plugins (which have no separate
+    /// controller stream) and for split controllers that decline `getState`. Safe even while
+    /// audio processing is active.
+    pub fn capture_controller_state(&self) -> Result<Option<Vec<u8>>> {
+        self.shared.capture_controller_state()
+    }
+
+    /// Drain coalesced processor-originated `outputParameterChanges` feedback as
+    /// `(parameter_id, normalized_value)` pairs for host observers (meters, analyzers, UI
+    /// readouts), without locking the `Plugin`.
+    ///
+    /// Independent of controller delivery ([`Self::service`]) and independent of explicit editor
+    /// gestures ([`Plugin::take_parameter_edits`]): draining here never steals updates from the
+    /// plugin's own edit controller, and output values never become automation writes.
+    pub fn drain_output_parameter_changes(&self) -> Vec<(u32, f64)> {
+        self.shared.drain_output_parameter_changes()
+    }
+
+    /// Drain coalesced latest values for one [`ParameterFeedbackSource`] from the bounded
+    /// parameter mirror, without locking the `Plugin`.
+    pub fn drain_parameter_mirror(
+        &self,
+        source: ParameterFeedbackSource,
+    ) -> Vec<ParameterMirrorEntry> {
+        self.shared.drain_parameter_mirror(source)
+    }
+
+    /// Read the latest current-revision mirrored value for parameter `id` across all sources,
+    /// preferring the newest write generation so a stale preset refresh cannot supersede a newer
+    /// edit. Lock-free and allocation-free.
+    pub fn latest_parameter_value(&self, id: u32) -> Option<ParameterMirrorEntry> {
+        self.shared.latest_parameter_value(id)
+    }
+
+    /// Read the latest current-revision mirrored value for parameter `id` from one specific
+    /// [`ParameterFeedbackSource`]. Lock-free and allocation-free.
+    pub fn latest_parameter_value_for(
+        &self,
+        source: ParameterFeedbackSource,
+        id: u32,
+    ) -> Option<ParameterMirrorEntry> {
+        self.shared.latest_parameter_value_for(source, id)
+    }
+
+    /// Return revision, generation, and overflow statistics for the bounded parameter mirror.
+    pub fn parameter_mirror_stats(&self) -> ParameterMirrorStats {
+        self.shared.parameter_mirror_stats()
+    }
+
+    /// Snapshot all current controller parameter values into the [`ParameterFeedbackSource::PresetRefresh`]
+    /// lane on the control thread, skipping any parameter superseded by a newer edit generation
+    /// or restore revision. Returns how many entries were recorded.
+    pub fn refresh_parameter_mirror(&self) -> Result<usize> {
+        self.shared.refresh_parameter_mirror()
     }
 
     /// Whether the plugin called `IComponentHandler2::setDirty(true)` since the last call, and
@@ -850,13 +1012,11 @@ impl ControlLink {
     }
 
     /// Write the plugin's state to `path` as a `.vstpreset`, as [`Plugin::save_vstpreset`]
-    /// does, without the `Plugin`: VST 3 lets `getState` run on the UI thread beside
-    /// `process`, so an audio thread holding the `Plugin` never waits on a save. On the thread
-    /// that loaded the plugin. A load still goes through the `Plugin`, since `setState` stops
-    /// processing first.
+    /// does, without the `Plugin`. Enforces the same control-thread and combined-component
+    /// safety rules as [`Self::capture_state`]. A load still goes through the `Plugin`, since
+    /// `setState` stops processing first.
     pub fn save_vstpreset<P: AsRef<std::path::Path>>(&self, path: P) -> Result<()> {
-        let (uid, state) = self.shared.state()?;
-        let bytes = vstpreset::build(uid, &state.component, state.controller.as_deref())?;
+        let bytes = self.capture_state()?.to_vstpreset_bytes()?;
         std::fs::write(path, bytes).map_err(|e| Error::Other(format!("write vstpreset: {e}")))?;
         Ok(())
     }
@@ -1312,9 +1472,21 @@ pub(crate) trait PluginInternal: Send {
     ) -> Result<()> {
         self.set_parameter_at(id, value, sample_offset)
     }
+    /// Queue a bounded, validated batch of sample-accurate parameter changes atomically.
+    fn set_parameter_batch(&mut self, changes: &[ParameterChange]) -> Result<()> {
+        for change in changes {
+            self.set_parameter_at(change.id, change.value, change.sample_offset)?;
+        }
+        Ok(())
+    }
     fn get_parameter(&self, id: u32) -> Result<f64>;
     fn get_all_parameters(&self) -> Result<Vec<Parameter>>;
     fn format_parameter(&self, id: u32, normalized: f64) -> Result<String>;
+    fn parse_parameter(&self, _id: u32, _text: &str) -> Result<f64> {
+        Err(Error::Other(
+            "parameter text parsing is not supported for this plugin".to_string(),
+        ))
+    }
     fn process(&mut self, buffers: &mut AudioBuffers) -> Result<()>;
     /// Query the current per-bus channel counts and activation state.
     fn audio_bus_layout(&self) -> Result<AudioBusLayout> {
@@ -1602,6 +1774,19 @@ pub(crate) trait PluginInternal: Send {
     fn reserve_sysex(&mut self, _messages: usize, _bytes: usize) -> Result<()> {
         Ok(())
     }
+    /// Bound the processor's input parameter pool. Defaults to doing nothing, for
+    /// implementations whose input path does not run in this process.
+    fn reserve_input_parameters(&mut self, _queues: usize, _points: usize) -> Result<()> {
+        Ok(())
+    }
+    /// Input parameter writes refused by the bounded pool. Defaults to 0.
+    fn input_parameter_refusals(&self) -> u64 {
+        0
+    }
+    /// Pending host parameter changes dropped because the pending queue was full. Defaults to 0.
+    fn dropped_parameter_changes(&self) -> u64 {
+        0
+    }
     /// Bound the processor's output parameter pool. Defaults to doing nothing, for
     /// implementations whose output path does not run in this process.
     fn reserve_output_parameters(&mut self, _queues: usize, _points: usize) -> Result<()> {
@@ -1610,6 +1795,38 @@ pub(crate) trait PluginInternal: Send {
     /// Output parameter writes refused by the bounded pool. Defaults to 0.
     fn output_parameter_refusals(&self) -> u64 {
         0
+    }
+    /// Deliver staged processor output feedback and deferred audio-thread parameter updates to
+    /// `IEditController` on the control thread. Defaults to 0.
+    fn service_controller_feedback(&self) -> usize {
+        0
+    }
+    /// Independent host observer drain of coalesced processor-originated output parameter changes.
+    fn drain_output_parameter_changes(&self) -> Vec<(u32, f64)> {
+        Vec::new()
+    }
+    /// Drain coalesced latest values for one mirror source.
+    fn drain_parameter_mirror(
+        &self,
+        _source: ParameterFeedbackSource,
+    ) -> Vec<ParameterMirrorEntry> {
+        Vec::new()
+    }
+    /// Latest current-revision mirrored value for `id` across sources.
+    fn latest_parameter_value(&self, _id: u32) -> Option<ParameterMirrorEntry> {
+        None
+    }
+    /// Latest current-revision mirrored value for `id` in one specific source.
+    fn latest_parameter_value_for(
+        &self,
+        _source: ParameterFeedbackSource,
+        _id: u32,
+    ) -> Option<ParameterMirrorEntry> {
+        None
+    }
+    /// Overflow and revision statistics for the bounded parameter mirror.
+    fn parameter_mirror_stats(&self) -> ParameterMirrorStats {
+        ParameterMirrorStats::default()
     }
     /// Have `process` move the editor's gesture log into a buffer of `capacity`. Defaults to
     /// doing nothing, for implementations whose `process` does not run in this process; their
@@ -2446,6 +2663,53 @@ impl Plugin {
             .set_parameter_at(id, value, sample_offset)
     }
 
+    /// Queue a bounded batch of sample-accurate parameter changes for the next process block.
+    ///
+    /// Admission is **all-or-nothing**: every entry is validated before any state is mutated
+    /// (`changes.len() <= MAX_PARAMETER_BATCH_SIZE`, every `value` finite and in `0.0..=1.0`,
+    /// every `sample_offset >= 0`), and if the plugin's bounded pending queue does not have room
+    /// for the entire batch an error is returned without partially applying any change.
+    ///
+    /// Reuses the existing parameter queue and prepared processing path (no second automation
+    /// pipeline) and marshals in a single IPC roundtrip under process isolation.
+    pub fn set_parameter_batch(&mut self, changes: &[ParameterChange]) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        if changes.len() > MAX_PARAMETER_BATCH_SIZE {
+            return Err(Error::InvalidParameter(format!(
+                "parameter batch length {} exceeds maximum {MAX_PARAMETER_BATCH_SIZE}",
+                changes.len()
+            )));
+        }
+        for (index, change) in changes.iter().enumerate() {
+            if !change.value.is_finite() || !(0.0..=1.0).contains(&change.value) {
+                return Err(Error::InvalidParameter(format!(
+                    "batch entry {index} (parameter {}): value {} is out of range [0.0, 1.0]",
+                    change.id, change.value
+                )));
+            }
+            if change.sample_offset < 0 {
+                return Err(Error::InvalidParameter(format!(
+                    "batch entry {index} (parameter {}): sample_offset {} must be non-negative",
+                    change.id, change.sample_offset
+                )));
+            }
+        }
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .set_parameter_batch(changes)?;
+
+        if let Some(ref callback) = self.parameter_change_callback {
+            for change in changes {
+                callback(change.id, change.value);
+            }
+        }
+
+        Ok(())
+    }
+
     /// Audio-thread automation path: queue a processor point without invoking the controller
     /// or user callback. Values are validated on the control thread before commands enter the
     /// playback rings; this defensive check keeps direct internal callers honest.
@@ -2740,10 +3004,27 @@ impl Plugin {
     /// [`Parameter::format_value`], which can only approximate without the plugin's
     /// internal mapping.
     pub fn format_parameter(&self, id: u32, normalized: f64) -> Result<String> {
+        if !normalized.is_finite() || !(0.0..=1.0).contains(&normalized) {
+            return Err(Error::InvalidParameter(format!(
+                "Value {normalized} is out of range [0.0, 1.0]"
+            )));
+        }
         self.internal
             .as_ref()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
             .format_parameter(id, normalized)
+    }
+
+    /// Parse a human-readable display string into a normalized parameter value (`0.0..=1.0`)
+    /// using the plugin's `IEditController::getParamValueByString`.
+    ///
+    /// Rejects strings containing NUL characters, plugin parse failures, and non-finite or
+    /// out-of-range values returned by a plugin.
+    pub fn parse_parameter(&self, id: u32, text: &str) -> Result<f64> {
+        self.internal
+            .as_ref()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .parse_parameter(id, text)
     }
 
     /// Set a parameter by name
@@ -2910,6 +3191,37 @@ impl Plugin {
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
             .reserve_sysex(messages, bytes)
+    }
+
+    /// Preallocate the queues the host populates in `inputParameterChanges`, `queues` of them
+    /// with `points` points each, and stop them growing.
+    ///
+    /// Same-offset writes coalesce in place without consuming extra slots. Distinct offsets past
+    /// `points` on one parameter, or distinct parameters past `queues` in one block, are refused
+    /// without allocating and counted in [`input_parameter_refusals`](Self::input_parameter_refusals).
+    /// Call before the audio thread runs; a later call replaces the pool. An isolated plugin
+    /// reserves nothing.
+    pub fn reserve_input_parameters(&mut self, queues: usize, points: usize) -> Result<()> {
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .reserve_input_parameters(queues, points)
+    }
+
+    /// How many input parameter writes the bounded pool created by
+    /// [`reserve_input_parameters`](Self::reserve_input_parameters) has refused since load.
+    pub fn input_parameter_refusals(&self) -> u64 {
+        self.internal
+            .as_ref()
+            .map_or(0, |internal| internal.input_parameter_refusals())
+    }
+
+    /// How many pending host parameter changes were dropped because the bounded pending queue
+    /// was full before a block drained it.
+    pub fn dropped_parameter_changes(&self) -> u64 {
+        self.internal
+            .as_ref()
+            .map_or(0, |internal| internal.dropped_parameter_changes())
     }
 
     /// Preallocate the queues the processor writes `outputParameterChanges` into, `queues` of
@@ -3545,6 +3857,69 @@ impl Plugin {
         self.internal
             .as_ref()
             .map(|i| i.get_parameter_changes())
+            .unwrap_or_default()
+    }
+
+    /// Deliver staged processor `outputParameterChanges` feedback and deferred audio-thread
+    /// parameter updates to the plugin's own `IEditController::setParamNormalized` on the
+    /// control thread, returning how many updates were applied.
+    ///
+    /// No-op off the control thread. Output feedback delivered to the controller remains visible
+    /// to independent host observers via [`Self::drain_output_parameter_changes`] and never
+    /// becomes an editor automation gesture.
+    pub fn service_controller_feedback(&self) -> usize {
+        self.internal
+            .as_ref()
+            .map_or(0, |i| i.service_controller_feedback())
+    }
+
+    /// Drain coalesced processor-originated `outputParameterChanges` feedback for host
+    /// observers, independently of controller delivery ([`Self::service_controller_feedback`] /
+    /// [`ControlLink::service`]) and explicit editor gestures ([`Self::take_parameter_edits`]).
+    pub fn drain_output_parameter_changes(&self) -> Vec<(u32, f64)> {
+        self.internal
+            .as_ref()
+            .map(|i| i.drain_output_parameter_changes())
+            .unwrap_or_default()
+    }
+
+    /// Drain coalesced latest values for one [`ParameterFeedbackSource`] from the bounded
+    /// parameter mirror.
+    pub fn drain_parameter_mirror(
+        &self,
+        source: ParameterFeedbackSource,
+    ) -> Vec<ParameterMirrorEntry> {
+        self.internal
+            .as_ref()
+            .map(|i| i.drain_parameter_mirror(source))
+            .unwrap_or_default()
+    }
+
+    /// Read the latest current-revision mirrored value for parameter `id` across all sources,
+    /// preferring the newest write generation.
+    pub fn latest_parameter_value(&self, id: u32) -> Option<ParameterMirrorEntry> {
+        self.internal
+            .as_ref()
+            .and_then(|i| i.latest_parameter_value(id))
+    }
+
+    /// Read the latest current-revision mirrored value for parameter `id` from one specific
+    /// [`ParameterFeedbackSource`].
+    pub fn latest_parameter_value_for(
+        &self,
+        source: ParameterFeedbackSource,
+        id: u32,
+    ) -> Option<ParameterMirrorEntry> {
+        self.internal
+            .as_ref()
+            .and_then(|i| i.latest_parameter_value_for(source, id))
+    }
+
+    /// Return revision, generation, and overflow statistics for the bounded parameter mirror.
+    pub fn parameter_mirror_stats(&self) -> ParameterMirrorStats {
+        self.internal
+            .as_ref()
+            .map(|i| i.parameter_mirror_stats())
             .unwrap_or_default()
     }
 

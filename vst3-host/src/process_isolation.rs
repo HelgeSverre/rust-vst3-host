@@ -255,6 +255,7 @@ const MAX_WIRE_BUSES: i32 = 256;
 /// parameters and controller/editor changes. One response drains both, so its wire cap is the
 /// sum of their 4096-entry limits.
 const MAX_WIRE_PARAMETER_CHANGES: usize = 8192;
+const MAX_WIRE_PARAMETER_BATCH: usize = crate::parameters::MAX_PARAMETER_BATCH_SIZE;
 
 /// Whether a command belongs to the slow class — module load and state I/O — which gets
 /// [`DEFAULT_SLOW_COMMAND_TIMEOUT`] instead of the per-block response deadline.
@@ -623,6 +624,77 @@ mod parameter_changes_codec {
     }
 }
 
+/// Compact, lossless, bounded encoding for host-to-helper parameter batches (#55).
+mod parameter_batch_codec {
+    use super::{Deserializer, Serializer, MAX_WIRE_PARAMETER_BATCH};
+    use crate::parameters::ParameterChange;
+    use serde::de::{SeqAccess, Visitor};
+    use serde::ser::SerializeSeq;
+    use std::fmt;
+
+    pub(super) fn serialize<S: Serializer>(
+        changes: &[ParameterChange],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if changes.len() > MAX_WIRE_PARAMETER_BATCH {
+            return Err(serde::ser::Error::custom(
+                "parameter batch exceeds wire limit",
+            ));
+        }
+        let mut sequence = serializer.serialize_seq(Some(changes.len()))?;
+        for change in changes {
+            sequence.serialize_element(&(
+                change.id,
+                change.value.to_bits(),
+                change.sample_offset,
+            ))?;
+        }
+        sequence.end()
+    }
+
+    struct ParameterBatchVisitor;
+
+    impl<'de> Visitor<'de> for ParameterBatchVisitor {
+        type Value = Vec<ParameterChange>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                formatter,
+                "at most {MAX_WIRE_PARAMETER_BATCH} (id, value_bits, sample_offset) tuples"
+            )
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+            let capacity = sequence
+                .size_hint()
+                .unwrap_or(0)
+                .min(MAX_WIRE_PARAMETER_BATCH);
+            let mut changes = Vec::with_capacity(capacity);
+            while let Some((id, bits, sample_offset)) =
+                sequence.next_element::<(u32, u64, i32)>()?
+            {
+                if changes.len() >= MAX_WIRE_PARAMETER_BATCH {
+                    return Err(serde::de::Error::custom(
+                        "parameter batch exceeds wire limit",
+                    ));
+                }
+                changes.push(ParameterChange {
+                    id,
+                    value: f64::from_bits(bits),
+                    sample_offset,
+                });
+            }
+            Ok(changes)
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<ParameterChange>, D::Error> {
+        deserializer.deserialize_seq(ParameterBatchVisitor)
+    }
+}
+
 /// Clamp a wire-provided channel count into `0..=MAX_WIRE_CHANNELS`.
 fn clamped_channel_count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
     let raw = i32::deserialize(deserializer)?;
@@ -788,6 +860,12 @@ pub enum HostCommand {
         value: f64,
         /// Sample offset within the next processed block.
         offset: i32,
+    },
+    /// Queue a bounded, validated batch of sample-accurate parameter changes in one IPC roundtrip.
+    SetParameterBatch {
+        /// Ordered parameter changes for the next block.
+        #[serde(with = "parameter_batch_codec")]
+        changes: Vec<crate::parameters::ParameterChange>,
     },
     /// Set the transport tempo (BPM) advertised in the plugin's host `ProcessContext`, taking
     /// effect on the next processed block.
@@ -3084,6 +3162,14 @@ mod helper_runtime {
                     Err(e) => err("SetParameterAt", e),
                 })
             }
+            HostCommand::SetParameterBatch { changes } => {
+                with(plugin, |p| match p.set_parameter_batch(&changes) {
+                    Ok(()) => HostResponse::Success {
+                        message: "parameter batch scheduled".to_string(),
+                    },
+                    Err(e) => err("SetParameterBatch", e),
+                })
+            }
             HostCommand::SetTempo { bpm } => with(plugin, |p| match p.set_tempo(bpm) {
                 Ok(()) => HostResponse::Success {
                     message: "tempo set".to_string(),
@@ -5225,5 +5311,65 @@ mod wire_tests {
         assert!(stale.is_stale_generation());
         assert!(!stale.is_transient_overload());
         assert!(!stale.is_terminal_helper_failure());
+    }
+
+    #[test]
+    fn set_parameter_batch_command_round_trips_and_enforces_wire_limit() {
+        use crate::parameters::{Parameter, ParameterChange, MAX_PARAMETER_BATCH_SIZE};
+
+        let batch = vec![
+            ParameterChange::new(1, 0.25, 0),
+            ParameterChange::new(2, 0.75, 16),
+            ParameterChange::new(1, 1.0, 64),
+        ];
+        let cmd = HostCommand::SetParameterBatch {
+            changes: batch.clone(),
+        };
+        let json = serde_json::to_string(&cmd).expect("serialize SetParameterBatch");
+        match serde_json::from_str::<HostCommand>(&json).expect("deserialize SetParameterBatch") {
+            HostCommand::SetParameterBatch { changes } => assert_eq!(changes, batch),
+            other => panic!("unexpected command variant: {other:?}"),
+        }
+
+        // Oversized batch is rejected on both serialization and deserialization.
+        let over_limit = HostCommand::SetParameterBatch {
+            changes: vec![ParameterChange::new(1, 0.5, 0); MAX_PARAMETER_BATCH_SIZE + 1],
+        };
+        assert!(
+            serde_json::to_string(&over_limit).is_err(),
+            "oversized parameter batch must be rejected on serialization"
+        );
+        let entry = format!("[1,{},0]", 0.5_f64.to_bits());
+        let entries = (0..=MAX_PARAMETER_BATCH_SIZE)
+            .map(|_| entry.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let oversized_json = format!("{{\"SetParameterBatch\":{{\"changes\":[{entries}]}}}}");
+        assert!(
+            serde_json::from_str::<HostCommand>(&oversized_json).is_err(),
+            "oversized parameter batch must be rejected on deserialization"
+        );
+
+        // Parameter::is_list survives HostResponse::Parameters wire roundtrip and defaults to
+        // false for older wire payloads that omit the field.
+        let list_param = Parameter {
+            id: 7,
+            name: "Mode".to_string(),
+            step_count: 2,
+            is_list: true,
+            ..Default::default()
+        };
+        let resp = HostResponse::Parameters {
+            params: vec![list_param],
+        };
+        let encoded = serde_json::to_string(&resp).expect("serialize Parameters");
+        match serde_json::from_str::<HostResponse>(&encoded).expect("deserialize Parameters") {
+            HostResponse::Parameters { params } => {
+                assert_eq!(params.len(), 1);
+                assert!(params[0].is_list);
+                assert_eq!(params[0].step_count, 2);
+            }
+            other => panic!("unexpected response variant: {other:?}"),
+        }
     }
 }

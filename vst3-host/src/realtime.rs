@@ -37,6 +37,7 @@ use crate::{
     audio::AudioBuffers,
     error::Result,
     midi::{is_valid_note_tuning_cents, MidiChannel, MidiEvent},
+    parameters::ParameterChange,
     plugin::Plugin,
     transport::{TimeSignature, TransportCycle, TransportState},
 };
@@ -149,11 +150,11 @@ enum RtCommand {
     Panic,
     /// Reset DSP processing (`setProcessing(0)`/`setProcessing(1)`) without `setActive`.
     ResetProcessing,
-    /// Set a normalized parameter value on the next block.
+    /// Set a normalized parameter value at `offset` samples into the next block.
     ///
     /// Applying this only adds a point to the processor's next input-parameter queue.
     /// `IEditController::setParamNormalized` is never invoked from the audio callback.
-    Param { id: u32, value: f64 },
+    Param { id: u32, value: f64, offset: i32 },
     /// Apply a transport change (tempo / time signature / playing / full state) on the next block.
     Transport(TransportCommand),
 }
@@ -341,8 +342,8 @@ impl RealtimePluginRunner {
             RtCommand::ResetProcessing => {
                 let _ = plugin.reset_processing();
             }
-            RtCommand::Param { id, value } => {
-                let _ = plugin.queue_processor_parameter_at(id, value, 0);
+            RtCommand::Param { id, value, offset } => {
+                let _ = plugin.queue_processor_parameter_at(id, value, offset);
             }
             RtCommand::Transport(change) => {
                 change.apply(plugin);
@@ -511,11 +512,65 @@ impl RtControl {
     /// that never calls back in will see a stale editor. The queue is bounded and drops its
     /// oldest entry when full, so the newest value for a parameter always wins.
     pub fn set_parameter(&mut self, id: u32, value: f64) -> bool {
-        if !is_normalized(value) {
+        self.set_parameter_at(id, value, 0)
+    }
+
+    /// Queue a sample-accurate normalized parameter change at `sample_offset` samples into the
+    /// next block. Rejects non-finite / out-of-range values and negative sample offsets without
+    /// incrementing [`Self::dropped_command_count`]. Returns `false` if invalid or if the ring
+    /// is full.
+    pub fn set_parameter_at(&mut self, id: u32, value: f64, sample_offset: i32) -> bool {
+        if !is_normalized(value) || sample_offset < 0 {
             return false;
         }
-        let ok = self.tx.push(RtCommand::Param { id, value }).is_ok();
+        let ok = self
+            .tx
+            .push(RtCommand::Param {
+                id,
+                value,
+                offset: sample_offset,
+            })
+            .is_ok();
         self.track(ok)
+    }
+
+    /// Atomically queue a bounded batch of sample-accurate parameter changes into the lock-free
+    /// command ring.
+    ///
+    /// Validates every entry first (`0.0..=1.0` finite value and `sample_offset >= 0`); an
+    /// invalid batch returns `false` without pushing anything or incrementing
+    /// [`Self::dropped_command_count`]. If the ring does not have enough free slots for the whole
+    /// batch, nothing is pushed, [`Self::dropped_command_count`] is incremented by
+    /// `changes.len()`, and `false` is returned.
+    pub fn set_parameter_batch(&mut self, changes: &[ParameterChange]) -> bool {
+        if changes.is_empty() {
+            return true;
+        }
+        if changes
+            .iter()
+            .any(|c| !is_normalized(c.value) || c.sample_offset < 0)
+        {
+            return false;
+        }
+        if self.tx.slots() < changes.len() {
+            self.dropped += changes.len() as u64;
+            return false;
+        }
+        for change in changes {
+            let ok = self
+                .tx
+                .push(RtCommand::Param {
+                    id: change.id,
+                    value: change.value,
+                    offset: change.sample_offset,
+                })
+                .is_ok();
+            if !ok {
+                self.dropped += 1;
+                return false;
+            }
+        }
+        true
     }
 
     /// Queue a transport tempo change (BPM) for the next block. `bpm` must be finite and
@@ -975,5 +1030,50 @@ mod tests {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn parameter_batch_is_atomic_validates_inputs_and_preserves_offsets() {
+        let (tx, mut rx) = RingBuffer::<RtCommand>::new(3);
+        let mut control = test_control(tx);
+
+        // Invalid value or negative sample offset rejects the whole batch without pushing or
+        // incrementing dropped_command_count.
+        assert!(!control.set_parameter_batch(&[
+            ParameterChange::new(1, 0.25, 0),
+            ParameterChange::new(2, 1.5, 16),
+        ]));
+        assert!(!control.set_parameter_batch(&[
+            ParameterChange::new(1, 0.25, 0),
+            ParameterChange::new(2, 0.5, -1),
+        ]));
+        assert!(rx.pop().is_err());
+        assert_eq!(control.dropped_command_count(), 0);
+
+        // Batch larger than remaining ring capacity is rejected atomically and counted.
+        assert!(!control.set_parameter_batch(&[
+            ParameterChange::new(1, 0.1, 0),
+            ParameterChange::new(2, 0.2, 8),
+            ParameterChange::new(3, 0.3, 16),
+            ParameterChange::new(4, 0.4, 24),
+        ]));
+        assert!(rx.pop().is_err());
+        assert_eq!(control.dropped_command_count(), 4);
+
+        // Valid batch within capacity lands in order with exact sample offsets.
+        assert!(control.set_parameter_batch(&[
+            ParameterChange::new(1, 0.25, 4),
+            ParameterChange::new(2, 0.75, 20),
+        ]));
+        assert!(control.set_parameter_at(3, 1.0, 32));
+        // Ring is now full; another single offset push drops.
+        assert!(!control.set_parameter_at(4, 0.5, 0));
+        assert_eq!(control.dropped_command_count(), 5);
+
+        let mut seen = Vec::new();
+        while let Ok(RtCommand::Param { id, value, offset }) = rx.pop() {
+            seen.push((id, value, offset));
+        }
+        assert_eq!(seen, vec![(1, 0.25, 4), (2, 0.75, 20), (3, 1.0, 32)]);
     }
 }

@@ -3020,6 +3020,7 @@ pub struct ComponentHandler {
     // never drains makes the plugin's own requests start failing.
     notifications: Arc<Mutex<Vec<crate::plugin::HostNotification>>>,
     context_menus: Arc<ContextMenuRegistry>,
+    param_mirror: Option<Arc<crate::internal::plugin_impl::ParameterMirror>>,
 }
 
 impl ComponentHandler {
@@ -3033,7 +3034,18 @@ impl ComponentHandler {
             restart_flags: Arc::new(AtomicI32::new(0)),
             notifications: Arc::new(Mutex::new(Vec::with_capacity(MAX_HOST_NOTIFICATIONS))),
             context_menus: Arc::new(ContextMenuRegistry::new()),
+            param_mirror: None,
         }
+    }
+
+    /// Attach the plugin's bounded latest-value parameter mirror so editor drags coalesce
+    /// independently of bounded gesture/change buffers.
+    pub(crate) fn with_parameter_mirror(
+        mut self,
+        mirror: Arc<crate::internal::plugin_impl::ParameterMirror>,
+    ) -> Self {
+        self.param_mirror = Some(mirror);
+        self
     }
 
     /// Take the accumulated `restartComponent` flags, clearing them. The `Plugin` and its control
@@ -3175,6 +3187,11 @@ impl IComponentHandlerTrait for ComponentHandler {
             value_normalized
         );
         // Store the parameter change for the DSP-feeding drain...
+        if value_normalized.is_finite() {
+            if let Some(ref mirror) = self.param_mirror {
+                mirror.record_editor_edit(id, value_normalized);
+            }
+        }
         if let Ok(mut changes) = self.parameter_changes.lock() {
             if changes.len() < MAX_EDITOR_FEEDBACK {
                 changes.push((id, value_normalized));
@@ -4031,28 +4048,40 @@ impl Default for ParameterChanges {
 impl ParameterChanges {
     /// Host-side: queue a parameter change point for the next process block. The processor
     /// reads these from `inputParameterChanges` during `process()`. Points for the same id
-    /// share one queue and are kept ordered by sample offset. Reuses a pooled queue object
-    /// rather than allocating, so this is allocation-free in steady state once the pool has
-    /// grown to the per-block working set.
-    pub fn enqueue(&self, id: u32, sample_offset: i32, value: f64) {
-        if let Ok(mut queues) = self.queues.lock() {
-            let used = self.used.load(Ordering::Relaxed);
-            // Merge into an already-active queue for this id (e.g. several offsets in one block).
-            if let Some(q) = queues[..used].iter().find(|q| q.param_id() == id) {
-                q.insert_point(sample_offset, value);
-                return;
+    /// share one queue, keep sample-offset order, and coalesce repeated writes at the same
+    /// offset in place. Reuses a pooled queue object rather than allocating, so this is
+    /// allocation-free in steady state once the pool has grown (or been bounded via
+    /// [`Self::reserve_bounded`]). Returns `false` when a bounded pool or queue refused the point.
+    pub fn enqueue(&self, id: u32, sample_offset: i32, value: f64) -> bool {
+        let Ok(mut queues) = self.queues.lock() else {
+            return false;
+        };
+        let used = self.used.load(Ordering::Relaxed);
+        // Merge into an already-active queue for this id (e.g. several offsets in one block).
+        if let Some(q) = queues[..used].iter().find(|q| q.param_id() == id) {
+            return q.insert_point(sample_offset, value);
+        }
+        // Otherwise activate a slot: recycle a pooled queue if one exists, else grow once unless
+        // the pool is bounded (which refuses the parameter rather than allocating).
+        if used < queues.len() {
+            queues[used].reset(id);
+            if queues[used].insert_point(sample_offset, value) {
+                self.used.store(used + 1, Ordering::Relaxed);
+                return true;
             }
-            // Otherwise activate a slot: recycle a pooled queue if one exists, else grow once.
-            if used < queues.len() {
-                queues[used].reset(id);
-                queues[used].insert_point(sample_offset, value);
-            } else {
-                let q = ComWrapper::new(ParameterValueQueue::new(id));
-                q.insert_point(sample_offset, value);
-                queues.push(q);
-            }
+            return false;
+        }
+        if self.bounded.load(Ordering::Relaxed) {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let q = ComWrapper::new(ParameterValueQueue::new(id));
+        let inserted = q.insert_point(sample_offset, value);
+        queues.push(q);
+        if inserted {
             self.used.store(used + 1, Ordering::Relaxed);
         }
+        inserted
     }
 
     /// Forget all queued changes. Call after each `process()` block so values don't re-stick.
@@ -4289,14 +4318,50 @@ impl ParameterValueQueue {
     }
 
     /// Insert a point keeping sample-offset order (safe host-side population, mirroring the
-    /// COM `addPoint`).
-    fn insert_point(&self, sample_offset: i32, value: f64) {
-        if let Ok(mut points) = self.points.lock() {
-            let pos = points
-                .iter()
-                .position(|(off, _)| *off > sample_offset)
-                .unwrap_or(points.len());
-            points.insert(pos, (sample_offset, value));
+    /// COM `addPoint`). Repeated writes at the same `sample_offset` coalesce in place; new
+    /// distinct offsets past a bounded queue's capacity are refused and counted in `refused`.
+    fn insert_point(&self, sample_offset: i32, value: f64) -> bool {
+        let mut points = self.points.lock().unwrap_or_else(|p| p.into_inner());
+        Self::insert_point_locked(&mut points, &self.bound, sample_offset, value).is_some()
+    }
+
+    fn insert_point_locked(
+        points: &mut Vec<(i32, f64)>,
+        bound: &Option<(usize, Arc<AtomicU64>)>,
+        sample_offset: i32,
+        value: f64,
+    ) -> Option<usize> {
+        if let Some(last) = points.last_mut() {
+            if last.0 == sample_offset {
+                last.1 = value;
+                return Some(points.len() - 1);
+            }
+            if last.0 < sample_offset {
+                if let Some((capacity, refused)) = bound {
+                    if points.len() >= *capacity {
+                        refused.fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                }
+                points.push((sample_offset, value));
+                return Some(points.len() - 1);
+            }
+        }
+        match points.binary_search_by_key(&sample_offset, |&(off, _)| off) {
+            Ok(idx) => {
+                points[idx].1 = value;
+                Some(idx)
+            }
+            Err(pos) => {
+                if let Some((capacity, refused)) = bound {
+                    if points.len() >= *capacity {
+                        refused.fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                }
+                points.insert(pos, (sample_offset, value));
+                Some(pos)
+            }
         }
     }
 }
@@ -4337,20 +4402,11 @@ impl IParamValueQueueTrait for ParameterValueQueue {
 
     unsafe fn addPoint(&self, sample_offset: i32, value: f64, index: *mut i32) -> i32 {
         let mut points = self.points.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((capacity, refused)) = &self.bound {
-            if points.len() >= *capacity {
-                refused.fetch_add(1, Ordering::Relaxed);
-                return kResultFalse;
-            }
-        }
-
-        // Find insertion point
-        let insert_pos = points
-            .iter()
-            .position(|(offset, _)| *offset > sample_offset)
-            .unwrap_or(points.len());
-
-        points.insert(insert_pos, (sample_offset, value));
+        let Some(insert_pos) =
+            Self::insert_point_locked(&mut points, &self.bound, sample_offset, value)
+        else {
+            return kResultFalse;
+        };
 
         if !index.is_null() {
             *index = insert_pos as i32;
@@ -6317,6 +6373,41 @@ mod parameter_changes_tests {
         assert_eq!(points[0].1, 0.25);
         assert!(points[1].1.is_nan());
         assert!(points[2].1.is_nan());
+    }
+
+    #[test]
+    fn repeated_offsets_coalesce_in_place_and_bounded_enqueue_enforces_limits() {
+        let pc = ParameterChanges::default();
+        pc.reserve_bounded(2, 3);
+
+        // Repeated writes at the same offset coalesce without consuming extra point slots.
+        assert!(pc.enqueue(10, 0, 0.1));
+        assert!(pc.enqueue(10, 0, 0.2));
+        assert!(pc.enqueue(10, 16, 0.4));
+        assert!(pc.enqueue(10, 16, 0.5));
+        assert!(pc.enqueue(10, 8, 0.3));
+        assert!(pc.enqueue(10, 8, 0.35));
+        assert_eq!(pc.refused(), 0);
+
+        // Fourth distinct offset is past the per-queue point bound of 3 and is refused.
+        assert!(!pc.enqueue(10, 32, 0.9));
+        assert_eq!(pc.refused(), 1);
+
+        // Updating an already-present offset still succeeds even at full point capacity.
+        assert!(pc.enqueue(10, 16, 0.6));
+        assert_eq!(pc.refused(), 1);
+
+        // Second parameter fits; third parameter is refused by the queue pool bound of 2.
+        assert!(pc.enqueue(20, 0, 0.75));
+        assert!(!pc.enqueue(30, 0, 0.5));
+        assert_eq!(pc.refused(), 2);
+
+        let mut points = Vec::new();
+        pc.for_each_active_point(|id, offset, value| points.push((id, offset, value)));
+        assert_eq!(
+            points,
+            vec![(10, 0, 0.2), (10, 8, 0.35), (10, 16, 0.6), (20, 0, 0.75)]
+        );
     }
 }
 

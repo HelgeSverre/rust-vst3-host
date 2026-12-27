@@ -9,18 +9,21 @@ use crate::{
     },
     error::{Error, Result},
     midi::{MidiChannel, MidiEvent, PluginEvent},
-    parameters::{Parameter, ParameterChange},
+    parameters::{
+        Parameter, ParameterChange, ParameterFeedbackSource, ParameterMirrorEntry,
+        ParameterMirrorStats, MAX_PARAMETER_BATCH_SIZE,
+    },
     plugin::{
         audio_layout_supports_in_place, decode_state_snapshot, encode_state_snapshot,
         validate_planar_buffers_against_layout, validate_planar_in_place_against_layout,
         ControllerArchitecture, EditorCapability, EditorProbePolicy, HostingMode,
-        PluginCapabilities, PluginInfo, PluginInternal, SamplePrecision, StateContext,
-        StateSnapshot,
+        PluginCapabilities, PluginInfo, PluginInternal, PluginStateSnapshot, SamplePrecision,
+        StateContext, StateSnapshot,
     },
 };
 use crossbeam_queue::ArrayQueue;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, ThreadId};
 use vst3::Steinberg::Vst::BusDirections_::*;
@@ -67,10 +70,492 @@ const MAX_RELEASE_OBLIGATIONS: usize = 2048;
 /// before playback starts, would otherwise grow it forever and then flood a single block with the
 /// whole backlog. The sibling of `MAX_QUEUED_EVENTS` on the MIDI side: pre-reserved so the audio
 /// path never reallocates, and changes past the cap are dropped (and counted).
-const MAX_PENDING_PARAM_CHANGES: usize = 4096;
+const MAX_PENDING_PARAM_CHANGES: usize = MAX_PARAMETER_BATCH_SIZE;
 const MIDI_CONTROLLER_COUNT: usize = ControllerNumbers_::kCtrlProgramChange as usize + 1;
 const MIDI_CHANNEL_COUNT: usize = 16;
-const MAX_OUTPUT_PARAMETER_FEEDBACK: usize = 4096;
+const DEFAULT_MIRROR_CAPACITY: usize = 512;
+const MAX_MIRROR_CAPACITY: usize = 8192;
+const MAX_PARSE_PARAMETER_UTF16: usize = 1024;
+
+const MIRROR_SLOT_EMPTY: u8 = 0;
+const MIRROR_SLOT_CLAIMING: u8 = 1;
+const MIRROR_SLOT_OCCUPIED: u8 = 2;
+
+const MIRROR_CONSUMER_CONTROLLER: u8 = 1 << 0;
+const MIRROR_CONSUMER_OBSERVER: u8 = 1 << 1;
+const MIRROR_CONSUMER_LEGACY: u8 = 1 << 2;
+const MIRROR_CONSUMER_DSP: u8 = 1 << 3;
+
+struct MirrorSlot {
+    state: AtomicU8,
+    id: AtomicU32,
+    /// Per-slot seqlock counter: odd while a writer updates fields, even when stable.
+    seq: AtomicU64,
+    value_bits: AtomicU64,
+    restore_revision: AtomicU64,
+    generation: AtomicU64,
+    dirty_mask: AtomicU8,
+}
+
+impl MirrorSlot {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(MIRROR_SLOT_EMPTY),
+            id: AtomicU32::new(0),
+            seq: AtomicU64::new(0),
+            value_bits: AtomicU64::new(0),
+            restore_revision: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+            dirty_mask: AtomicU8::new(0),
+        }
+    }
+
+    fn write(&self, value: f64, restore_revision: u64, generation: u64, consumers: u8) -> bool {
+        let mut s = self.seq.load(Ordering::Acquire);
+        loop {
+            if s & 1 != 0 {
+                std::hint::spin_loop();
+                s = self.seq.load(Ordering::Acquire);
+                continue;
+            }
+            match self
+                .seq
+                .compare_exchange_weak(s, s + 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(actual) => s = actual,
+            }
+        }
+        std::sync::atomic::fence(Ordering::Release);
+        let cur_rev = self.restore_revision.load(Ordering::Relaxed);
+        let cur_gen = self.generation.load(Ordering::Relaxed);
+        let accepted =
+            restore_revision > cur_rev || (restore_revision == cur_rev && generation >= cur_gen);
+        if accepted {
+            self.value_bits.store(value.to_bits(), Ordering::Relaxed);
+            self.restore_revision
+                .store(restore_revision, Ordering::Relaxed);
+            self.generation.store(generation, Ordering::Relaxed);
+        }
+        self.seq.store(s + 2, Ordering::Release);
+        if accepted && consumers != 0 {
+            self.dirty_mask.fetch_or(consumers, Ordering::AcqRel);
+        }
+        accepted
+    }
+
+    fn read(&self) -> Option<(u32, f64, u64, u64)> {
+        if self.state.load(Ordering::Acquire) != MIRROR_SLOT_OCCUPIED {
+            return None;
+        }
+        let id = self.id.load(Ordering::Relaxed);
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let value_bits = self.value_bits.load(Ordering::Relaxed);
+            let rev = self.restore_revision.load(Ordering::Relaxed);
+            let gen = self.generation.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                if rev == 0 {
+                    return None;
+                }
+                return Some((id, f64::from_bits(value_bits), rev, gen));
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Fixed-capacity, lock-free, allocation-free coalescing table mapping `ParamID` -> latest value.
+struct LatestValueLane {
+    slots: Box<[MirrorSlot]>,
+    overflows: AtomicU64,
+}
+
+impl LatestValueLane {
+    fn new(capacity: usize) -> Self {
+        let len = if capacity == 0 {
+            0
+        } else {
+            capacity.next_power_of_two()
+        };
+        let slots = (0..len)
+            .map(|_| MirrorSlot::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            slots,
+            overflows: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn start_index(&self, id: u32) -> usize {
+        ((id.wrapping_mul(0x9E37_79B9)) as usize) & (self.slots.len() - 1)
+    }
+
+    fn record(
+        &self,
+        id: u32,
+        value: f64,
+        restore_revision: u64,
+        generation: u64,
+        consumers: u8,
+    ) -> bool {
+        let len = self.slots.len();
+        if len == 0 {
+            self.overflows.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let start = self.start_index(id);
+        let mask = len - 1;
+        let mut step = 0;
+        while step < len {
+            let slot = &self.slots[(start + step) & mask];
+            match slot.state.load(Ordering::Acquire) {
+                MIRROR_SLOT_OCCUPIED => {
+                    if slot.id.load(Ordering::Relaxed) == id {
+                        return slot.write(value, restore_revision, generation, consumers);
+                    }
+                    step += 1;
+                }
+                MIRROR_SLOT_CLAIMING => {
+                    std::hint::spin_loop();
+                }
+                _ => {
+                    if slot
+                        .state
+                        .compare_exchange(
+                            MIRROR_SLOT_EMPTY,
+                            MIRROR_SLOT_CLAIMING,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        slot.id.store(id, Ordering::Relaxed);
+                        slot.state.store(MIRROR_SLOT_OCCUPIED, Ordering::Release);
+                        return slot.write(value, restore_revision, generation, consumers);
+                    }
+                }
+            }
+        }
+        self.overflows.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+
+    fn read(&self, id: u32, min_revision: u64) -> Option<(f64, u64, u64)> {
+        let len = self.slots.len();
+        if len == 0 {
+            return None;
+        }
+        let start = self.start_index(id);
+        let mask = len - 1;
+        let mut step = 0;
+        while step < len {
+            let slot = &self.slots[(start + step) & mask];
+            match slot.state.load(Ordering::Acquire) {
+                MIRROR_SLOT_EMPTY => return None,
+                MIRROR_SLOT_CLAIMING => std::hint::spin_loop(),
+                _ => {
+                    if slot.id.load(Ordering::Relaxed) == id {
+                        let (_, value, rev, gen) = slot.read()?;
+                        return (rev >= min_revision).then_some((value, rev, gen));
+                    }
+                    step += 1;
+                }
+            }
+        }
+        None
+    }
+
+    fn drain_for_consumer(
+        &self,
+        consumer_bit: u8,
+        min_revision: u64,
+        mut f: impl FnMut(u32, f64, u64, u64),
+    ) -> usize {
+        let mut drained = 0;
+        for slot in self.slots.iter() {
+            if slot.state.load(Ordering::Acquire) != MIRROR_SLOT_OCCUPIED {
+                continue;
+            }
+            if slot.dirty_mask.load(Ordering::Acquire) & consumer_bit == 0 {
+                continue;
+            }
+            let prev = slot.dirty_mask.fetch_and(!consumer_bit, Ordering::AcqRel);
+            if prev & consumer_bit == 0 {
+                continue;
+            }
+            if let Some((id, value, rev, gen)) = slot.read() {
+                if rev >= min_revision {
+                    f(id, value, rev, gen);
+                    drained += 1;
+                }
+            }
+        }
+        drained
+    }
+
+    fn overflows(&self) -> u64 {
+        self.overflows.load(Ordering::Relaxed)
+    }
+}
+
+/// Bounded, lock-free latest-value parameter mirror separating editor edits, processor output
+/// feedback, and post-restore preset refreshes with revision and generation ordering.
+pub(crate) struct ParameterMirror {
+    restore_revision: AtomicU64,
+    generation: AtomicU64,
+    stale_writes_discarded: AtomicU64,
+    editor: LatestValueLane,
+    processor_output: LatestValueLane,
+    preset_refresh: LatestValueLane,
+    /// Tracks latest editor + host input generation per parameter so a stale preset refresh
+    /// cannot overwrite newer input.
+    latest_input: LatestValueLane,
+}
+
+impl Default for ParameterMirror {
+    fn default() -> Self {
+        Self::new(DEFAULT_MIRROR_CAPACITY)
+    }
+}
+
+impl ParameterMirror {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            restore_revision: AtomicU64::new(1),
+            generation: AtomicU64::new(0),
+            stale_writes_discarded: AtomicU64::new(0),
+            editor: LatestValueLane::new(capacity),
+            processor_output: LatestValueLane::new(capacity),
+            preset_refresh: LatestValueLane::new(capacity),
+            latest_input: LatestValueLane::new(capacity),
+        }
+    }
+
+    pub(crate) fn for_parameter_count(param_count: usize) -> Self {
+        let target = param_count
+            .saturating_mul(2)
+            .clamp(DEFAULT_MIRROR_CAPACITY, MAX_MIRROR_CAPACITY);
+        Self::new(target)
+    }
+
+    pub(crate) fn restore_revision(&self) -> u64 {
+        self.restore_revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn advance_restore_revision(&self) -> u64 {
+        self.restore_revision.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(crate) fn count_stale_discard(&self) {
+        self.stale_writes_discarded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn next_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(crate) fn begin_refresh(&self) -> (u64, u64) {
+        let rev = self.restore_revision();
+        let gen = self.next_generation();
+        (rev, gen)
+    }
+
+    pub(crate) fn record_editor_edit(&self, id: u32, value: f64) -> bool {
+        let rev = self.restore_revision();
+        self.record_editor_edit_at_revision(id, value, rev)
+    }
+
+    pub(crate) fn record_editor_edit_at_revision(&self, id: u32, value: f64, rev: u64) -> bool {
+        if rev < self.restore_revision() {
+            self.count_stale_discard();
+            return false;
+        }
+        let gen = self.next_generation();
+        let _ = self.latest_input.record(id, value, rev, gen, 0);
+        self.editor.record(
+            id,
+            value,
+            rev,
+            gen,
+            MIRROR_CONSUMER_OBSERVER | MIRROR_CONSUMER_DSP,
+        )
+    }
+
+    pub(crate) fn record_host_input(&self, id: u32, value: f64) -> bool {
+        let rev = self.restore_revision();
+        let gen = self.next_generation();
+        self.latest_input.record(id, value, rev, gen, 0)
+    }
+
+    pub(crate) fn record_processor_output(&self, id: u32, value: f64, rev: u64) -> bool {
+        if rev < self.restore_revision() {
+            self.count_stale_discard();
+            return false;
+        }
+        let gen = self.next_generation();
+        self.processor_output.record(
+            id,
+            value,
+            rev,
+            gen,
+            MIRROR_CONSUMER_CONTROLLER | MIRROR_CONSUMER_OBSERVER | MIRROR_CONSUMER_LEGACY,
+        )
+    }
+
+    pub(crate) fn record_preset_refresh(
+        &self,
+        id: u32,
+        value: f64,
+        refresh_rev: u64,
+        refresh_gen: u64,
+    ) -> bool {
+        let current_rev = self.restore_revision();
+        if refresh_rev != current_rev {
+            self.count_stale_discard();
+            return false;
+        }
+        if let Some((_, input_rev, input_gen)) = self.latest_input.read(id, refresh_rev) {
+            if input_rev == refresh_rev && input_gen > refresh_gen {
+                self.count_stale_discard();
+                return false;
+            }
+        }
+        self.preset_refresh.record(
+            id,
+            value,
+            refresh_rev,
+            refresh_gen,
+            MIRROR_CONSUMER_OBSERVER,
+        )
+    }
+
+    pub(crate) fn drain_processor_output_for_controller(
+        &self,
+        min_revision: u64,
+        mut f: impl FnMut(u32, f64),
+    ) -> usize {
+        self.processor_output.drain_for_consumer(
+            MIRROR_CONSUMER_CONTROLLER,
+            min_revision,
+            |id, value, _, _| {
+                f(id, value);
+            },
+        )
+    }
+
+    pub(crate) fn drain_processor_output_for_observer(&self) -> Vec<(u32, f64)> {
+        let min_rev = self.restore_revision();
+        let mut out = Vec::new();
+        self.processor_output.drain_for_consumer(
+            MIRROR_CONSUMER_OBSERVER,
+            min_rev,
+            |id, value, _, _| out.push((id, value)),
+        );
+        out
+    }
+
+    pub(crate) fn drain_processor_output_for_legacy(&self) -> Vec<(u32, f64)> {
+        let min_rev = self.restore_revision();
+        let mut out = Vec::new();
+        self.processor_output.drain_for_consumer(
+            MIRROR_CONSUMER_LEGACY,
+            min_rev,
+            |id, value, _, _| out.push((id, value)),
+        );
+        out
+    }
+
+    pub(crate) fn drain_editor_for_dsp(
+        &self,
+        min_revision: u64,
+        mut f: impl FnMut(u32, f64),
+    ) -> usize {
+        self.editor
+            .drain_for_consumer(MIRROR_CONSUMER_DSP, min_revision, |id, value, _, _| {
+                f(id, value);
+            })
+    }
+
+    pub(crate) fn drain_source(
+        &self,
+        source: ParameterFeedbackSource,
+    ) -> Vec<ParameterMirrorEntry> {
+        let min_rev = self.restore_revision();
+        let lane = match source {
+            ParameterFeedbackSource::Editor => &self.editor,
+            ParameterFeedbackSource::ProcessorOutput => &self.processor_output,
+            ParameterFeedbackSource::PresetRefresh => &self.preset_refresh,
+        };
+        let mut out = Vec::new();
+        lane.drain_for_consumer(
+            MIRROR_CONSUMER_OBSERVER,
+            min_rev,
+            |id, value, restore_revision, generation| {
+                out.push(ParameterMirrorEntry {
+                    id,
+                    value,
+                    source,
+                    restore_revision,
+                    generation,
+                });
+            },
+        );
+        out
+    }
+
+    pub(crate) fn latest_for(
+        &self,
+        source: ParameterFeedbackSource,
+        id: u32,
+    ) -> Option<ParameterMirrorEntry> {
+        let min_rev = self.restore_revision();
+        let lane = match source {
+            ParameterFeedbackSource::Editor => &self.editor,
+            ParameterFeedbackSource::ProcessorOutput => &self.processor_output,
+            ParameterFeedbackSource::PresetRefresh => &self.preset_refresh,
+        };
+        let (value, restore_revision, generation) = lane.read(id, min_rev)?;
+        Some(ParameterMirrorEntry {
+            id,
+            value,
+            source,
+            restore_revision,
+            generation,
+        })
+    }
+
+    pub(crate) fn latest(&self, id: u32) -> Option<ParameterMirrorEntry> {
+        let candidates = [
+            self.latest_for(ParameterFeedbackSource::Editor, id),
+            self.latest_for(ParameterFeedbackSource::ProcessorOutput, id),
+            self.latest_for(ParameterFeedbackSource::PresetRefresh, id),
+        ];
+        candidates
+            .into_iter()
+            .flatten()
+            .max_by_key(|entry| (entry.restore_revision, entry.generation))
+    }
+
+    pub(crate) fn stats(&self) -> ParameterMirrorStats {
+        ParameterMirrorStats {
+            restore_revision: self.restore_revision(),
+            generation: self.generation.load(Ordering::Acquire),
+            editor_overflows: self.editor.overflows(),
+            processor_output_overflows: self.processor_output.overflows(),
+            preset_refresh_overflows: self.preset_refresh.overflows(),
+            stale_writes_discarded: self.stale_writes_discarded.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /// Cap on the event-input buses consulted when building the MIDI-mapping table. That table is
 /// dense — `buses × MIDI_CHANNEL_COUNT × MIDI_CONTROLLER_COUNT` entries — so the bus count a
@@ -554,18 +1039,20 @@ pub struct PluginImpl {
     // its value reached the processor at, for the host to drain after the block. Empty, and
     // never filled, until `capture_parameter_edits` reserves it; never grown past that.
     heard_edits: Vec<(i32, crate::plugin::ParameterEdit)>,
-    // Processor-originated output parameter points. Bounded and lock-free: process() pushes,
-    // the host/UI drains through get_parameter_changes().
-    output_param_feedback: Arc<ArrayQueue<(u32, f64)>>,
+    // The processor's `inputParameterChanges`. Held here rather than in `HostProcessData` so
+    // a pool `reserve_input_parameters` made, and its refusal count, outlive a reconfigure.
+    input_param_changes: ComWrapper<ParameterChanges>,
     // The processor's `outputParameterChanges`. Held here rather than in the process data, which
     // is rebuilt on a reconfigure, so a pool `reserve_output_parameters` made, and its refusal
     // count, outlive a reconfigure.
     output_param_changes: ComWrapper<ParameterChanges>,
     // Parameter values that reached the processor queue from a thread that must not call
-    // `IEditController` (the audio callback, via the playback handles). Bounded, lock-free and
-    // drop-oldest; the control-thread service paths drain it into setParamNormalized so the
-    // plugin's own editor, get_parameter/format_parameter and saved state track the DSP.
-    deferred_controller_sync: Arc<ArrayQueue<(u32, f64)>>,
+    // `IEditController` (the audio callback, via the playback handles), tagged with the active
+    // restore revision so pre-restore writes are discarded after a state restore. Bounded,
+    // lock-free and drop-oldest; the control-thread service paths drain it into
+    // setParamNormalized so the plugin's own editor, get_parameter/format_parameter and saved
+    // state track the DSP.
+    deferred_controller_sync: Arc<ArrayQueue<(u32, f64, u64)>>,
     // What `Plugin::control_link` hands out: the controller, the queue above and the dirty flag,
     // for a control thread that does not hold the `Plugin`.
     control: Arc<ControlShared>,
@@ -614,7 +1101,6 @@ struct HostProcessData {
     output_bus_buffers: Vec<AudioBusBuffers>,
     process_context: ProcessContext,
     process_context_requirements: Option<u32>,
-    input_param_changes: ComWrapper<ParameterChanges>,
     // Preallocated channel-pointer arrays, built once in prepare_buffers. The audio buffers'
     // addresses are stable after allocation, so process() reuses these instead of rebuilding
     // them every block — keeping the steady-state audio path allocation-free.
@@ -2261,11 +2747,11 @@ impl PluginImpl {
     /// the DSP and the host display stay in sync. (Before processing has started, falls back to
     /// the raw performEdit sink so edits aren't lost.)
     pub fn get_parameter_changes(&self) -> Vec<(u32, f64)> {
-        self.drain_deferred_controller_sync();
-        let mut changes = Vec::new();
-        while let Some(change) = self.output_param_feedback.pop() {
-            changes.push(change);
-        }
+        self.deliver_controller_feedback();
+        let mut changes = self
+            .control
+            .param_mirror
+            .drain_processor_output_for_legacy();
         // Both drains take the elements in place rather than `mem::take`-ing the `Vec`: taking it
         // would leave a zero-capacity buffer behind, so the next block's `append` would
         // reallocate — on the audio thread, for the stash.
@@ -2284,6 +2770,44 @@ impl PluginImpl {
             }
         }
         changes
+    }
+
+    fn set_processing_flag(&mut self, processing: bool) {
+        self.is_processing = processing;
+        self.control
+            .is_processing
+            .store(processing, Ordering::Release);
+    }
+
+    fn refresh_parameter_mirror_from_controller(&self) -> usize {
+        if thread::current().id() != self.control_thread {
+            return 0;
+        }
+        let Some(ref controller) = self.controller else {
+            return 0;
+        };
+        let (refresh_rev, refresh_gen) = self.control.param_mirror.begin_refresh();
+        let mut recorded = 0;
+        unsafe {
+            let count = controller.getParameterCount();
+            for i in 0..count {
+                let mut info: ParameterInfo = std::mem::zeroed();
+                if controller.getParameterInfo(i, &mut info) == kResultOk {
+                    let value = controller.getParamNormalized(info.id);
+                    if value.is_finite()
+                        && self.control.param_mirror.record_preset_refresh(
+                            info.id,
+                            value,
+                            refresh_rev,
+                            refresh_gen,
+                        )
+                    {
+                        recorded += 1;
+                    }
+                }
+            }
+        }
+        recorded
     }
 
     /// Push a value to the edit controller, tolerating the result codes real plugins return.
@@ -2310,19 +2834,51 @@ impl PluginImpl {
         if thread::current().id() == self.control_thread {
             self.apply_controller_parameter(id, value);
         } else {
-            self.deferred_controller_sync.force_push((id, value));
+            let rev = self.control.restore_revision();
+            self.deferred_controller_sync.force_push((id, value, rev));
         }
     }
 
     /// Apply parameter values that were queued off the control thread to `IEditController`.
     /// A no-op anywhere but the control thread, so the audio path never reaches the controller.
-    fn drain_deferred_controller_sync(&self) {
+    fn drain_deferred_controller_sync(&self) -> usize {
         if thread::current().id() != self.control_thread {
-            return;
+            return 0;
         }
-        while let Some((id, value)) = self.deferred_controller_sync.pop() {
-            self.apply_controller_parameter(id, value);
+        let Some(controller) = self.controller.as_ref() else {
+            return 0;
+        };
+        let current_rev = self.control.restore_revision();
+        let mut applied = 0;
+        while let Some((id, value, rev)) = self.deferred_controller_sync.pop() {
+            if rev < current_rev {
+                self.control.param_mirror.count_stale_discard();
+                continue;
+            }
+            set_controller_parameter(controller, id, value);
+            applied += 1;
         }
+        applied
+    }
+
+    /// Deliver both deferred audio-thread parameter updates and staged processor
+    /// `outputParameterChanges` feedback to `IEditController` on the control thread.
+    fn deliver_controller_feedback(&self) -> usize {
+        if thread::current().id() != self.control_thread {
+            return 0;
+        }
+        let Some(controller) = self.controller.as_ref() else {
+            return 0;
+        };
+        let mut applied = self.drain_deferred_controller_sync();
+        let current_rev = self.control.restore_revision();
+        self.control
+            .param_mirror
+            .drain_processor_output_for_controller(current_rev, |id, value| {
+                set_controller_parameter(controller, id, value);
+                applied += 1;
+            });
+        applied
     }
 
     /// Rebuild whichever controller-derived caches were marked stale off the control thread,
@@ -2577,13 +3133,6 @@ impl PluginImpl {
             let (sample_size, supports_f32, supports_f64) = Self::select_sample_size(&processor)?;
             log::debug!("IAudioProcessor interface obtained");
 
-            // Create component handler for parameter change notifications
-            log::debug!("Step 8: Creating component handler...");
-            let parameter_changes = Arc::new(Mutex::new(Vec::with_capacity(MAX_EDITOR_FEEDBACK)));
-            let component_handler =
-                ComWrapper::new(ComponentHandler::new(parameter_changes.clone()));
-            log::debug!("Component handler created");
-
             // Get or create controller (handles both single-component and separate controller)
             log::debug!("Step 9: Getting or creating controller...");
             // A component that directly implements IEditController is a single-component
@@ -2595,6 +3144,23 @@ impl PluginImpl {
                 "Controller obtained: {} (single_component: {single_component})",
                 controller.is_some()
             );
+
+            // Create bounded latest-value parameter mirror sized to the plugin's parameter count,
+            // and attach it to the component handler so editor drags coalesce independently of
+            // bounded gesture/change queues.
+            let initial_param_count = controller
+                .as_ref()
+                .map_or(0, |ctrl| ctrl.getParameterCount().max(0) as usize);
+            let param_mirror = Arc::new(ParameterMirror::for_parameter_count(initial_param_count));
+
+            // Create component handler for parameter change notifications
+            log::debug!("Step 8: Creating component handler...");
+            let parameter_changes = Arc::new(Mutex::new(Vec::with_capacity(MAX_EDITOR_FEEDBACK)));
+            let component_handler = ComWrapper::new(
+                ComponentHandler::new(parameter_changes.clone())
+                    .with_parameter_mirror(Arc::clone(&param_mirror)),
+            );
+            log::debug!("Component handler created");
 
             // Connect component and controller if they are separate
             if let Some(ref ctrl) = controller {
@@ -2737,6 +3303,9 @@ impl PluginImpl {
             let control = Arc::new(ControlShared {
                 controller: Mutex::new(controller.clone()),
                 deferred: Arc::clone(&deferred_controller_sync),
+                param_mirror,
+                is_processing: Arc::new(AtomicBool::new(false)),
+                in_process_call: Arc::new(AtomicBool::new(false)),
                 data_exchange: host_app.data_exchange(),
                 dirty: component_handler.dirty_flag(),
                 notifications: component_handler.notification_queue(),
@@ -2800,7 +3369,7 @@ impl PluginImpl {
                     MAX_EDITOR_FEEDBACK,
                 ))),
                 heard_edits: Vec::new(),
-                output_param_feedback: Arc::new(ArrayQueue::new(MAX_OUTPUT_PARAMETER_FEEDBACK)),
+                input_param_changes: ComWrapper::new(ParameterChanges::default()),
                 output_param_changes: ComWrapper::new(ParameterChanges::default()),
                 deferred_controller_sync,
                 control,
@@ -3169,7 +3738,6 @@ impl PluginImpl {
                 output_bus_buffers: Vec::new(),
                 process_context: std::mem::zeroed(),
                 process_context_requirements: self.process_context_requirements,
-                input_param_changes: ComWrapper::new(ParameterChanges::default()),
             });
 
             // Initialize process context from unified TransportState.
@@ -3205,7 +3773,7 @@ impl PluginImpl {
                 .unwrap_or(ptr::null_mut());
 
             // Set up parameter changes
-            data.process_data.inputParameterChanges = data
+            data.process_data.inputParameterChanges = self
                 .input_param_changes
                 .as_com_ref::<IParameterChanges>()
                 .map(|ptr| ptr.as_ptr())
@@ -3400,7 +3968,7 @@ impl PluginImpl {
                 for pc in &self.pending_param_changes {
                     if let Some(off) = chunk_offset(pc.sample_offset, frame_offset, frames, is_last)
                     {
-                        data.input_param_changes.enqueue(pc.id, off, pc.value);
+                        self.input_param_changes.enqueue(pc.id, off, pc.value);
                     }
                 }
 
@@ -3411,6 +3979,7 @@ impl PluginImpl {
                 // it unconditionally; a plugin that also self-relays just gets the same value
                 // twice in the same block, which is idempotent.) Drained here at offset 0 and
                 // stashed for the host's display poll (get_parameter_changes).
+                let current_rev = self.control.restore_revision();
                 if let Some(ref handler) = self.component_handler {
                     // The gestures go with the values only when a host asked for them here;
                     // otherwise they stay in the log for `take_parameter_edits`.
@@ -3419,12 +3988,22 @@ impl PluginImpl {
                         heard: &mut self.heard_edits,
                         offset: i32::try_from(frame_offset).unwrap_or(i32::MAX),
                     });
-                    drain_editor_edits(
+                    if drain_editor_edits(
                         &handler.parameter_changes,
-                        &data.input_param_changes,
+                        &self.input_param_changes,
                         &self.gui_param_changes_for_host,
                         heard,
-                    );
+                    ) {
+                        // Also apply the coalesced latest editor value so a long drag that
+                        // saturated `handler.parameter_changes` still delivers its final resting
+                        // value to DSP at offset 0 (same-offset writes coalesce in place).
+                        let input = &self.input_param_changes;
+                        self.control
+                            .param_mirror
+                            .drain_editor_for_dsp(current_rev, |id, value| {
+                                input.enqueue(id, 0, value);
+                            });
+                    }
                 }
 
                 // Whether this chunk wired borrowed caller slices directly into `ProcessData`
@@ -3660,8 +4239,17 @@ impl PluginImpl {
                         restore_inputs: direct_inputs,
                         restore_outputs: direct_outputs,
                     };
+                    struct ProcessCallGuard<'a>(&'a AtomicBool);
+                    impl Drop for ProcessCallGuard<'_> {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::Release);
+                        }
+                    }
                     self._host_app.enter_data_exchange_process();
+                    self.control.in_process_call.store(true, Ordering::Release);
+                    let _process_call_guard = ProcessCallGuard(&self.control.in_process_call);
                     let result = self.processor.process(&mut data.process_data);
+                    drop(_process_call_guard);
                     self._host_app.leave_data_exchange_process();
                     result
                 };
@@ -3695,15 +4283,19 @@ impl PluginImpl {
                 self.input_events.clear();
                 // Clear the input parameter queue too, so this block's values don't
                 // re-stick on the next block.
-                data.input_param_changes.clear_all();
+                self.input_param_changes.clear_all();
 
-                // Processor-originated automation belongs to this block. Copy it into a
-                // bounded lock-free feedback queue, then clear it on both success and failure
-                // so stale points can never be re-reported.
-                let feedback = &self.output_param_feedback;
+                // Processor-originated automation belongs to this block. Stage coalesced latest
+                // values into the lock-free parameter mirror (for both control-thread controller
+                // delivery and independent host observers), then clear on both success and
+                // failure so stale points can never be re-reported. Never calls IEditController
+                // from the DSP thread.
+                let mirror = &self.control.param_mirror;
                 self.output_param_changes
                     .for_each_active_point(|id, _offset, value| {
-                        feedback.force_push((id, value));
+                        if value.is_finite() {
+                            mirror.record_processor_output(id, value, current_rev);
+                        }
                     });
                 self.output_param_changes.clear_all();
 
@@ -4297,6 +4889,7 @@ impl PluginInternal for PluginImpl {
         // plugin's own editor, `get_parameter`, `format_parameter` and saved state — deferred
         // to the control thread when it arrives from the audio callback.
         self.mirror_parameter_to_controller(id, value);
+        self.control.param_mirror.record_host_input(id, value);
         if self.pending_param_changes.len() >= MAX_PENDING_PARAM_CHANGES {
             // Only reachable when nothing is draining the queue (the plugin isn't
             // processing), so the dropped change would have arrived as part of a stale flood
@@ -4319,6 +4912,53 @@ impl PluginInternal for PluginImpl {
         Ok(())
     }
 
+    fn set_parameter_batch(&mut self, changes: &[ParameterChange]) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        if self.controller.is_none() {
+            return Err(Error::InterfaceError("No controller available".to_string()));
+        }
+        if changes.len() > MAX_PENDING_PARAM_CHANGES {
+            return Err(Error::InvalidParameter(format!(
+                "parameter batch length {} exceeds maximum {MAX_PENDING_PARAM_CHANGES}",
+                changes.len()
+            )));
+        }
+        for (index, change) in changes.iter().enumerate() {
+            if !change.value.is_finite() || !(0.0..=1.0).contains(&change.value) {
+                return Err(Error::InvalidParameter(format!(
+                    "batch entry {index} (parameter {}): value {} is out of range [0.0, 1.0]",
+                    change.id, change.value
+                )));
+            }
+            if change.sample_offset < 0 {
+                return Err(Error::InvalidParameter(format!(
+                    "batch entry {index} (parameter {}): sample_offset {} must be non-negative",
+                    change.id, change.sample_offset
+                )));
+            }
+        }
+        let available = MAX_PENDING_PARAM_CHANGES.saturating_sub(self.pending_param_changes.len());
+        if changes.len() > available {
+            return Err(Error::Other(format!(
+                "parameter change queue full: {} pending + {} in batch exceeds capacity \
+                 {MAX_PENDING_PARAM_CHANGES}",
+                self.pending_param_changes.len(),
+                changes.len()
+            )));
+        }
+        // Reuse the existing controller mirror and pending queue (no second automation path).
+        for change in changes {
+            self.mirror_parameter_to_controller(change.id, change.value);
+            self.control
+                .param_mirror
+                .record_host_input(change.id, change.value);
+            self.pending_param_changes.push(*change);
+        }
+        Ok(())
+    }
+
     fn set_tempo(&mut self, bpm: f64) -> Result<()> {
         self.update_tempo(bpm);
         Ok(())
@@ -4335,7 +4975,7 @@ impl PluginInternal for PluginImpl {
     }
 
     fn get_parameter(&self, id: u32) -> Result<f64> {
-        self.drain_deferred_controller_sync();
+        self.deliver_controller_feedback();
         if let Some(ref controller) = self.controller {
             unsafe { Ok(controller.getParamNormalized(id)) }
         } else {
@@ -4344,57 +4984,27 @@ impl PluginInternal for PluginImpl {
     }
 
     fn get_all_parameters(&self) -> Result<Vec<Parameter>> {
-        self.drain_deferred_controller_sync();
-        let mut params = Vec::new();
-
+        self.deliver_controller_feedback();
         if let Some(ref controller) = self.controller {
-            unsafe {
-                let count = controller.getParameterCount();
-
-                for i in 0..count {
-                    let mut info: ParameterInfo = std::mem::zeroed();
-                    if controller.getParameterInfo(i, &mut info) == kResultOk {
-                        let param = Parameter {
-                            id: info.id,
-                            name: crate::internal::utils::vst_string_to_string(&info.title),
-                            value: controller.getParamNormalized(info.id),
-                            min: 0.0,
-                            max: 1.0,
-                            default: info.defaultNormalizedValue,
-                            unit: crate::internal::utils::vst_string_to_string(&info.units),
-                            step_count: info.stepCount,
-                            can_automate: (info.flags
-                                & ParameterInfo_::ParameterFlags_::kCanAutomate)
-                                != 0,
-                            is_read_only: (info.flags
-                                & ParameterInfo_::ParameterFlags_::kIsReadOnly)
-                                != 0,
-                            is_bypass: (info.flags & ParameterInfo_::ParameterFlags_::kIsBypass)
-                                != 0,
-                            flags: info.flags as u32,
-                            unit_id: info.unitId,
-                        };
-                        params.push(param);
-                    }
-                }
-            }
+            Ok(read_controller_parameters(controller))
+        } else {
+            Ok(Vec::new())
         }
-
-        Ok(params)
     }
 
     fn format_parameter(&self, id: u32, normalized: f64) -> Result<String> {
-        self.drain_deferred_controller_sync();
+        self.deliver_controller_feedback();
         if let Some(ref controller) = self.controller {
-            unsafe {
-                let mut buf: String128 = std::mem::zeroed();
-                if controller.getParamStringByValue(id, normalized, &mut buf) == kResultOk {
-                    return Ok(crate::internal::utils::vst_string_to_string(&buf));
-                }
-            }
-            Err(Error::InvalidParameter(format!(
-                "Plugin could not format parameter {id}"
-            )))
+            format_controller_parameter(controller, id, normalized)
+        } else {
+            Err(Error::InterfaceError("No controller available".to_string()))
+        }
+    }
+
+    fn parse_parameter(&self, id: u32, text: &str) -> Result<f64> {
+        self.deliver_controller_feedback();
+        if let Some(ref controller) = self.controller {
+            parse_controller_parameter(controller, id, text)
         } else {
             Err(Error::InterfaceError("No controller available".to_string()))
         }
@@ -4886,6 +5496,19 @@ impl PluginInternal for PluginImpl {
         Ok(())
     }
 
+    fn reserve_input_parameters(&mut self, queues: usize, points: usize) -> Result<()> {
+        self.input_param_changes.reserve_bounded(queues, points);
+        Ok(())
+    }
+
+    fn input_parameter_refusals(&self) -> u64 {
+        self.input_param_changes.refused()
+    }
+
+    fn dropped_parameter_changes(&self) -> u64 {
+        self.dropped_param_changes
+    }
+
     fn reserve_output_parameters(&mut self, queues: usize, points: usize) -> Result<()> {
         self.output_param_changes.reserve_bounded(queues, points);
         Ok(())
@@ -4893,6 +5516,36 @@ impl PluginInternal for PluginImpl {
 
     fn output_parameter_refusals(&self) -> u64 {
         self.output_param_changes.refused()
+    }
+
+    fn service_controller_feedback(&self) -> usize {
+        self.deliver_controller_feedback()
+    }
+
+    fn drain_output_parameter_changes(&self) -> Vec<(u32, f64)> {
+        self.control
+            .param_mirror
+            .drain_processor_output_for_observer()
+    }
+
+    fn drain_parameter_mirror(&self, source: ParameterFeedbackSource) -> Vec<ParameterMirrorEntry> {
+        self.control.param_mirror.drain_source(source)
+    }
+
+    fn latest_parameter_value(&self, id: u32) -> Option<ParameterMirrorEntry> {
+        self.control.param_mirror.latest(id)
+    }
+
+    fn latest_parameter_value_for(
+        &self,
+        source: ParameterFeedbackSource,
+        id: u32,
+    ) -> Option<ParameterMirrorEntry> {
+        self.control.param_mirror.latest_for(source, id)
+    }
+
+    fn parameter_mirror_stats(&self) -> ParameterMirrorStats {
+        self.control.param_mirror.stats()
     }
 
     fn capture_parameter_edits(&mut self, capacity: usize) -> Result<()> {
@@ -4958,7 +5611,7 @@ impl PluginInternal for PluginImpl {
                 )));
             }
 
-            self.is_processing = true;
+            self.set_processing_flag(true);
             log::debug!("Plugin processing started successfully");
             Ok(())
         }
@@ -4968,7 +5621,7 @@ impl PluginInternal for PluginImpl {
         unsafe {
             if self.is_processing {
                 self.processor.setProcessing(0);
-                self.is_processing = false;
+                self.set_processing_flag(false);
             }
 
             if self.is_active {
@@ -4996,12 +5649,12 @@ impl PluginInternal for PluginImpl {
         unsafe {
             let stop_res = self.processor.setProcessing(0);
             if stop_res != kResultOk && stop_res != kNotImplemented {
-                self.is_processing = false;
+                self.set_processing_flag(false);
                 return Err(Error::ProcessFailed(stop_res));
             }
             let start_res = self.processor.setProcessing(1);
             if start_res != kResultOk && start_res != kNotImplemented {
-                self.is_processing = false;
+                self.set_processing_flag(false);
                 return Err(Error::ProcessFailed(start_res));
             }
         }
@@ -5233,6 +5886,7 @@ impl PluginInternal for PluginImpl {
         // diagnostic-copy overhead; delivered before reading restart flags so any restart raised
         // by a receiver callback is observed on the same tick.
         let _ = self._host_app.service_data_exchange();
+        let _ = self.deliver_controller_feedback();
 
         for _ in 0..self.live_controllers.capacity() {
             let Some((channel, controller)) = self.live_controllers.pop() else {
@@ -5264,7 +5918,7 @@ impl PluginInternal for PluginImpl {
                         "failed to suspend processing for restartComponent: {result:#x}"
                     )));
                 }
-                self.is_processing = false;
+                self.set_processing_flag(false);
             }
 
             if was_active {
@@ -5272,7 +5926,7 @@ impl PluginInternal for PluginImpl {
                 if result != kResultOk {
                     if was_processing {
                         let resume = self.processor.setProcessing(1);
-                        self.is_processing = resume == kResultOk || resume == kNotImplemented;
+                        self.set_processing_flag(resume == kResultOk || resume == kNotImplemented);
                     }
                     return Err(Error::Other(format!(
                         "failed to deactivate for restartComponent: {result:#x}"
@@ -5299,7 +5953,7 @@ impl PluginInternal for PluginImpl {
             let resume_result = if was_processing && reactivate_result.is_ok() {
                 let result = self.processor.setProcessing(1);
                 if result == kResultOk || result == kNotImplemented {
-                    self.is_processing = true;
+                    self.set_processing_flag(true);
                     Ok(())
                 } else {
                     Err(Error::Other(format!(
@@ -5970,7 +6624,7 @@ impl PluginInternal for PluginImpl {
     }
 
     fn save_state(&self) -> Result<Vec<u8>> {
-        self.drain_deferred_controller_sync();
+        self.deliver_controller_feedback();
         let controller = self.controller.as_ref().filter(|_| !self.single_component);
         let (component, controller) = unsafe { read_state(&self.component, controller)? };
         encode_state_snapshot(&StateSnapshot {
@@ -5992,14 +6646,16 @@ impl PluginInternal for PluginImpl {
                         "Failed to stop processing before state restore: {result:#x}"
                     )));
                 }
-                self.is_processing = false;
+                self.set_processing_flag(false);
             }
             if was_active {
                 let result = self.set_component_active(false);
                 if result != kResultOk {
                     if was_processing {
                         let resumed = self.processor.setProcessing(1);
-                        self.is_processing = resumed == kResultOk || resumed == kNotImplemented;
+                        self.set_processing_flag(
+                            resumed == kResultOk || resumed == kNotImplemented,
+                        );
                     }
                     return Err(Error::Other(format!(
                         "Failed to deactivate component before state restore: {result:#x}"
@@ -6009,6 +6665,31 @@ impl PluginInternal for PluginImpl {
             }
 
             let apply_result = (|| -> Result<()> {
+                // Advance the restore revision before applying state so any queued or late
+                // pre-restore writes (deferred audio sync, editor drags, processor output) are
+                // discarded instead of overwriting the restored state.
+                let new_rev = self.control.param_mirror.advance_restore_revision();
+                self.pending_param_changes.clear();
+                self.input_param_changes.clear_all();
+                self.output_param_changes.clear_all();
+                if let Some(ref handler) = self.component_handler {
+                    if let Ok(mut raw) = handler.parameter_changes.lock() {
+                        let dropped = raw.len();
+                        raw.clear();
+                        for _ in 0..dropped {
+                            self.control.param_mirror.count_stale_discard();
+                        }
+                    }
+                }
+                if let Ok(mut stash) = self.gui_param_changes_for_host.lock() {
+                    stash.clear();
+                }
+                while let Some((_, _, rev)) = self.deferred_controller_sync.pop() {
+                    if rev < new_rev {
+                        self.control.param_mirror.count_stale_discard();
+                    }
+                }
+
                 let comp_stream = create_state_restore_stream(snapshot.component.clone(), context);
                 let comp_ptr = comp_stream.to_com_ptr::<IBStream>().ok_or_else(|| {
                     Error::InterfaceError("Failed to create component state stream".into())
@@ -6055,9 +6736,8 @@ impl PluginInternal for PluginImpl {
                 }
 
                 self.pending_param_changes.clear();
-                if let Some(process_data) = self.process_data.as_ref() {
-                    process_data.input_param_changes.clear_all();
-                }
+                self.input_param_changes.clear_all();
+                let _ = self.refresh_parameter_mirror_from_controller();
                 *self
                     .unit_cache
                     .lock()
@@ -6077,7 +6757,7 @@ impl PluginInternal for PluginImpl {
                             "Failed to resume processing after state restore: {result:#x}"
                         )));
                     }
-                    self.is_processing = true;
+                    self.set_processing_flag(true);
                 }
                 Ok(())
             })();
@@ -6354,6 +7034,88 @@ fn set_controller_parameter(controller: &ComPtr<IEditController>, id: u32, value
     }
 }
 
+fn read_controller_parameters(controller: &ComPtr<IEditController>) -> Vec<Parameter> {
+    let mut params = Vec::new();
+    unsafe {
+        let count = controller.getParameterCount();
+        for i in 0..count {
+            let mut info: ParameterInfo = std::mem::zeroed();
+            if controller.getParameterInfo(i, &mut info) == kResultOk {
+                params.push(Parameter {
+                    id: info.id,
+                    name: crate::internal::utils::vst_string_to_string(&info.title),
+                    value: controller.getParamNormalized(info.id),
+                    min: 0.0,
+                    max: 1.0,
+                    default: info.defaultNormalizedValue,
+                    unit: crate::internal::utils::vst_string_to_string(&info.units),
+                    step_count: info.stepCount,
+                    can_automate: (info.flags & ParameterInfo_::ParameterFlags_::kCanAutomate) != 0,
+                    is_read_only: (info.flags & ParameterInfo_::ParameterFlags_::kIsReadOnly) != 0,
+                    is_bypass: (info.flags & ParameterInfo_::ParameterFlags_::kIsBypass) != 0,
+                    is_list: (info.flags & ParameterInfo_::ParameterFlags_::kIsList) != 0,
+                    flags: info.flags as u32,
+                    unit_id: info.unitId,
+                });
+            }
+        }
+    }
+    params
+}
+
+fn format_controller_parameter(
+    controller: &ComPtr<IEditController>,
+    id: u32,
+    normalized: f64,
+) -> Result<String> {
+    if !normalized.is_finite() || !(0.0..=1.0).contains(&normalized) {
+        return Err(Error::InvalidParameter(format!(
+            "Value {normalized} is out of range [0.0, 1.0]"
+        )));
+    }
+    unsafe {
+        let mut buf: String128 = std::mem::zeroed();
+        if controller.getParamStringByValue(id, normalized, &mut buf) == kResultOk {
+            return Ok(crate::internal::utils::vst_string_to_string(&buf));
+        }
+    }
+    Err(Error::InvalidParameter(format!(
+        "Plugin could not format parameter {id}"
+    )))
+}
+
+fn parse_controller_parameter(
+    controller: &ComPtr<IEditController>,
+    id: u32,
+    text: &str,
+) -> Result<f64> {
+    if text.contains('\0') {
+        return Err(Error::InvalidParameter(format!(
+            "Parameter {id} text must not contain NUL characters"
+        )));
+    }
+    let mut utf16: Vec<TChar> = text.encode_utf16().collect();
+    if utf16.len() > MAX_PARSE_PARAMETER_UTF16 {
+        return Err(Error::InvalidParameter(format!(
+            "Parameter {id} text exceeds maximum length ({MAX_PARSE_PARAMETER_UTF16} UTF-16 code units)"
+        )));
+    }
+    utf16.push(0);
+    let mut value: ParamValue = f64::NAN;
+    let result = unsafe { controller.getParamValueByString(id, utf16.as_mut_ptr(), &mut value) };
+    if result != kResultOk && result != kResultTrue {
+        return Err(Error::InvalidParameter(format!(
+            "Plugin rejected text '{text}' for parameter {id}"
+        )));
+    }
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(Error::InvalidParameter(format!(
+            "Plugin returned out-of-range value {value} when parsing '{text}' for parameter {id}"
+        )));
+    }
+    Ok(value)
+}
+
 /// The part of a loaded plugin a control thread reaches through [`crate::plugin::ControlLink`]
 /// while another thread holds the `Plugin`: the controller, the values the audio thread parked
 /// for it, the dirty flag, and the host-request queue.
@@ -6362,7 +7124,15 @@ pub(crate) struct ControlShared {
     // never calls a terminated controller, nor releases it after the module is unloaded. Only
     // control-thread calls and that drop take this lock; the audio thread never does.
     controller: Mutex<Option<ComPtr<IEditController>>>,
-    deferred: Arc<ArrayQueue<(u32, f64)>>,
+    deferred: Arc<ArrayQueue<(u32, f64, u64)>>,
+    // Bounded lock-free latest-value mirror shared between DSP output, editor edits, preset
+    // refresh, and control-thread controller delivery.
+    param_mirror: Arc<ParameterMirror>,
+    // Mirrored from `PluginImpl::is_processing` so ControlLink enforces combined-component state
+    // capture safety without touching the Plugin lock.
+    is_processing: Arc<AtomicBool>,
+    // Set around `IAudioProcessor::process` on the DSP thread.
+    in_process_call: Arc<AtomicBool>,
     // Shared with `HostApplication` so a control link can service foreground VST3 Data Exchange
     // queues on the UI thread without holding `Plugin` or `controller`.
     data_exchange: Arc<crate::internal::data_exchange::DataExchangeState>,
@@ -6701,10 +7471,80 @@ impl ControlShared {
         close_error.map_or(Ok(()), Err)
     }
 
-    /// The plugin's class id and its state, the component's and the controller's, read
-    /// without the `Plugin`: VST 3 lets `getState` run on the UI thread beside `process`.
-    /// Applies the controller's parked values first, as `PluginImpl::save_state` does.
-    pub(crate) fn state(&self) -> Result<(&str, StateSnapshot)> {
+    pub(crate) fn is_single_component(&self) -> bool {
+        self.single_component
+    }
+
+    pub(crate) fn is_processing(&self) -> bool {
+        self.is_processing.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn restore_revision(&self) -> u64 {
+        self.param_mirror.restore_revision()
+    }
+
+    fn ensure_control_thread(&self, op: &str) -> Result<()> {
+        if thread::current().id() != self.control_thread {
+            return Err(Error::Other(format!(
+                "{op} must be called on the plugin control thread"
+            )));
+        }
+        Ok(())
+    }
+
+    fn clone_controller(&self) -> Result<ComPtr<IEditController>> {
+        self.controller
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+            .ok_or_else(|| Error::InterfaceError("No controller available".to_string()))
+    }
+
+    pub(crate) fn get_parameter(&self, id: u32) -> Result<f64> {
+        self.ensure_control_thread("ControlLink::get_parameter")?;
+        self.service();
+        let controller = self.clone_controller()?;
+        Ok(unsafe { controller.getParamNormalized(id) })
+    }
+
+    pub(crate) fn get_parameters(&self) -> Result<Vec<Parameter>> {
+        self.ensure_control_thread("ControlLink::get_parameters")?;
+        self.service();
+        let controller = self.clone_controller()?;
+        Ok(read_controller_parameters(&controller))
+    }
+
+    pub(crate) fn format_parameter(&self, id: u32, normalized: f64) -> Result<String> {
+        self.ensure_control_thread("ControlLink::format_parameter")?;
+        self.service();
+        let controller = self.clone_controller()?;
+        format_controller_parameter(&controller, id, normalized)
+    }
+
+    pub(crate) fn parse_parameter(&self, id: u32, text: &str) -> Result<f64> {
+        self.ensure_control_thread("ControlLink::parse_parameter")?;
+        self.service();
+        let controller = self.clone_controller()?;
+        parse_controller_parameter(&controller, id, text)
+    }
+
+    /// Capture explicit component and controller state streams without locking `Plugin`.
+    ///
+    /// For combined single-component plugins (`single_component == true`), refuses to enter
+    /// `IComponent::getState` while audio processing is active so audio processing cannot be
+    /// entered unsafely.
+    pub(crate) fn capture_state(&self) -> Result<PluginStateSnapshot> {
+        self.ensure_control_thread("ControlLink::capture_state")?;
+        if self.single_component
+            && (self.is_processing.load(Ordering::Acquire)
+                || self.in_process_call.load(Ordering::Acquire))
+        {
+            return Err(Error::Other(
+                "cannot capture state via ControlLink on a combined single-component plugin \
+                 while processing; stop processing first or use Plugin::save_state"
+                    .to_string(),
+            ));
+        }
         self.service();
         let component = self
             .component
@@ -6719,13 +7559,103 @@ impl ControlShared {
             .clone()
             .filter(|_| !self.single_component);
         let (component, controller) = unsafe { read_state(&component, controller.as_ref())? };
-        Ok((
-            &self.class_uid,
-            StateSnapshot {
-                component,
-                controller,
-            },
-        ))
+        Ok(PluginStateSnapshot {
+            class_uid: self.class_uid.clone(),
+            single_component: self.single_component,
+            component,
+            controller,
+        })
+    }
+
+    /// Capture only `IEditController::getState` without touching `IComponent`.
+    ///
+    /// Returns `Ok(None)` for combined single-component plugins (no separate controller stream)
+    /// and for split controllers that decline `getState`.
+    pub(crate) fn capture_controller_state(&self) -> Result<Option<Vec<u8>>> {
+        self.ensure_control_thread("ControlLink::capture_controller_state")?;
+        if self.single_component {
+            return Ok(None);
+        }
+        self.service();
+        let controller = self
+            .controller
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        let Some(controller) = controller else {
+            return Ok(None);
+        };
+        unsafe {
+            let stream = create_memory_stream_with_metadata(None, StreamStateType::Project);
+            let stream_ptr = stream.to_com_ptr::<IBStream>().ok_or_else(|| {
+                Error::InterfaceError("Failed to create controller state stream".into())
+            })?;
+            let result = controller.getState(stream_ptr.as_ptr());
+            if result == kResultOk {
+                Ok(Some(stream.to_vec()))
+            } else if result == kNotImplemented || result == kResultFalse {
+                Ok(None)
+            } else {
+                Err(Error::Other(format!(
+                    "Failed to save controller state (getState: {result:#x})"
+                )))
+            }
+        }
+    }
+
+    pub(crate) fn drain_output_parameter_changes(&self) -> Vec<(u32, f64)> {
+        self.param_mirror.drain_processor_output_for_observer()
+    }
+
+    pub(crate) fn drain_parameter_mirror(
+        &self,
+        source: ParameterFeedbackSource,
+    ) -> Vec<ParameterMirrorEntry> {
+        self.param_mirror.drain_source(source)
+    }
+
+    pub(crate) fn latest_parameter_value(&self, id: u32) -> Option<ParameterMirrorEntry> {
+        self.param_mirror.latest(id)
+    }
+
+    pub(crate) fn latest_parameter_value_for(
+        &self,
+        source: ParameterFeedbackSource,
+        id: u32,
+    ) -> Option<ParameterMirrorEntry> {
+        self.param_mirror.latest_for(source, id)
+    }
+
+    pub(crate) fn parameter_mirror_stats(&self) -> ParameterMirrorStats {
+        self.param_mirror.stats()
+    }
+
+    pub(crate) fn refresh_parameter_mirror(&self) -> Result<usize> {
+        self.ensure_control_thread("ControlLink::refresh_parameter_mirror")?;
+        self.service();
+        let controller = self.clone_controller()?;
+        let (refresh_rev, refresh_gen) = self.param_mirror.begin_refresh();
+        let mut recorded = 0;
+        unsafe {
+            let count = controller.getParameterCount();
+            for i in 0..count {
+                let mut info: ParameterInfo = std::mem::zeroed();
+                if controller.getParameterInfo(i, &mut info) == kResultOk {
+                    let value = controller.getParamNormalized(info.id);
+                    if value.is_finite()
+                        && self.param_mirror.record_preset_refresh(
+                            info.id,
+                            value,
+                            refresh_rev,
+                            refresh_gen,
+                        )
+                    {
+                        recorded += 1;
+                    }
+                }
+            }
+        }
+        Ok(recorded)
     }
 
     /// Fire the editor's due run-loop timers and notify its ready file descriptors, as
@@ -6805,29 +7735,42 @@ impl ControlShared {
         supported
     }
 
-    /// Apply the parked values to the controller, oldest first, and return how many, then pump
-    /// bounded foreground VST3 Data Exchange blocks without holding the controller lock. Nothing
-    /// off the control thread, where an `IEditController` call does not belong, or once the
-    /// plugin is gone.
+    /// Apply the parked audio-thread values and staged processor `outputParameterChanges`
+    /// feedback to the controller, returning how many were delivered, then pump bounded
+    /// foreground VST3 Data Exchange blocks without holding the controller lock. Nothing off
+    /// the control thread, where an `IEditController` call does not belong, or once the plugin
+    /// is gone.
     pub(crate) fn service(&self) -> usize {
         if thread::current().id() != self.control_thread {
             return 0;
         }
-        let applied = {
-            let controller = self
+        // Clone the controller handle and immediately drop the lock before invoking any COM
+        // callback so neither audio locks nor the controller mutex are held during delivery.
+        let controller = {
+            let guard = self
                 .controller
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let Some(controller) = controller.as_ref() else {
-                return 0;
-            };
-            let mut applied = 0;
-            while let Some((id, value)) = self.deferred.pop() {
-                set_controller_parameter(controller, id, value);
-                applied += 1;
-            }
-            applied
+            guard.clone()
         };
+        let Some(controller) = controller else {
+            return 0;
+        };
+        let current_rev = self.restore_revision();
+        let mut applied = 0;
+        while let Some((id, value, rev)) = self.deferred.pop() {
+            if rev < current_rev {
+                self.param_mirror.count_stale_discard();
+                continue;
+            }
+            set_controller_parameter(&controller, id, value);
+            applied += 1;
+        }
+        self.param_mirror
+            .drain_processor_output_for_controller(current_rev, |id, value| {
+                set_controller_parameter(&controller, id, value);
+                applied += 1;
+            });
         let _ = self.data_exchange.service_foreground();
         applied
     }
@@ -8380,6 +9323,9 @@ mod midi_mapping_cache_tests {
         Arc::new(ControlShared {
             controller: Mutex::new(None),
             deferred: Arc::new(ArrayQueue::new(4)),
+            param_mirror: Arc::new(ParameterMirror::default()),
+            is_processing: Arc::new(AtomicBool::new(false)),
+            in_process_call: Arc::new(AtomicBool::new(false)),
             data_exchange: crate::internal::data_exchange::DataExchangeState::new(),
             dirty: Arc::new(AtomicBool::new(false)),
             notifications: Arc::new(Mutex::new(Vec::new())),
@@ -8941,6 +9887,9 @@ mod editor_edit_drain_tests {
         ControlShared {
             controller: Mutex::new(controller),
             deferred: Arc::new(ArrayQueue::new(4)),
+            param_mirror: Arc::new(ParameterMirror::default()),
+            is_processing: Arc::new(AtomicBool::new(false)),
+            in_process_call: Arc::new(AtomicBool::new(false)),
             data_exchange: crate::internal::data_exchange::DataExchangeState::new(),
             dirty: Arc::new(AtomicBool::new(false)),
             notifications: Arc::new(Mutex::new(Vec::new())),
@@ -8964,7 +9913,7 @@ mod editor_edit_drain_tests {
     #[test]
     fn a_link_applies_nothing_off_the_control_thread_or_after_the_plugin() {
         let shared = control(None);
-        shared.deferred.force_push((1, 0.5));
+        shared.deferred.force_push((1, 0.5, 1));
         let off_thread = thread::scope(|s| s.spawn(|| shared.service()).join().unwrap());
         assert_eq!(off_thread, 0);
         assert_eq!(shared.service(), 0, "a dropped controller was called");
@@ -9693,6 +10642,9 @@ mod transport_midi_fixture_tests {
         let control = Arc::new(ControlShared {
             controller: Mutex::new(None),
             deferred: Arc::clone(&deferred_controller_sync),
+            param_mirror: Arc::new(ParameterMirror::default()),
+            is_processing: Arc::new(AtomicBool::new(false)),
+            in_process_call: Arc::new(AtomicBool::new(false)),
             data_exchange: host_app.data_exchange(),
             dirty: Arc::new(AtomicBool::new(false)),
             notifications: Arc::new(Mutex::new(Vec::new())),
@@ -9751,10 +10703,10 @@ mod transport_midi_fixture_tests {
             dropped_param_changes: 0,
             gui_param_changes_for_host: Arc::new(Mutex::new(Vec::new())),
             heard_edits: Vec::new(),
-            output_param_feedback: Arc::new(ArrayQueue::new(16)),
+            input_param_changes: ComWrapper::new(ParameterChanges::default()),
             output_param_changes: ComWrapper::new(ParameterChanges::default()),
             deferred_controller_sync,
-            control,
+            control: Arc::clone(&control),
             input_events: create_event_list(),
             output_events: create_event_list(),
             chunk_events: Vec::with_capacity(MAX_QUEUED_EVENTS),
@@ -10337,6 +11289,1014 @@ mod transport_midi_fixture_tests {
         runner.stop().unwrap();
         drop(runner);
         assert!(control.service_teardown());
+    }
+
+    #[derive(Default)]
+    struct ParamControlFixtureState {
+        values: std::collections::HashMap<u32, f64>,
+        controller_set_calls: Vec<(u32, f64, ThreadId)>,
+        component_state: Vec<u8>,
+        controller_state: Vec<u8>,
+        component_get_state_calls: usize,
+        controller_get_state_calls: usize,
+        component_set_state_calls: usize,
+        controller_set_component_state_calls: usize,
+        controller_set_state_calls: usize,
+        input_points_per_block: Vec<Vec<(u32, i32, f64)>>,
+        scripted_output_points: Vec<(u32, i32, f64)>,
+    }
+
+    fn write_string128(dest: &mut String128, text: &str) {
+        dest.fill(0);
+        for (slot, unit) in dest.iter_mut().take(127).zip(text.encode_utf16()) {
+            *slot = unit;
+        }
+    }
+
+    unsafe fn read_utf16_ptr(ptr: *const TChar) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut units = Vec::new();
+        let mut i = 0usize;
+        while i < 1024 {
+            let ch = *ptr.add(i);
+            if ch == 0 {
+                break;
+            }
+            units.push(ch);
+            i += 1;
+        }
+        String::from_utf16_lossy(&units)
+    }
+
+    unsafe fn write_ibstream(stream: *mut IBStream, bytes: &[u8]) -> tresult {
+        if stream.is_null() {
+            return kInvalidArgument;
+        }
+        let Some(stream_ref) = ComRef::<IBStream>::from_raw(stream) else {
+            return kInvalidArgument;
+        };
+        let mut written: int32 = 0;
+        stream_ref.write(
+            bytes.as_ptr() as *mut std::ffi::c_void,
+            bytes.len() as int32,
+            &mut written,
+        )
+    }
+
+    unsafe fn read_ibstream(stream: *mut IBStream) -> Vec<u8> {
+        let Some(stream_ref) = ComRef::<IBStream>::from_raw(stream) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let mut read: int32 = 0;
+            let res = stream_ref.read(
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                buf.len() as int32,
+                &mut read,
+            );
+            if res != kResultOk || read <= 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..read as usize]);
+        }
+        out
+    }
+
+    struct SplitProcessorFixture {
+        state: Arc<Mutex<ParamControlFixtureState>>,
+    }
+
+    impl vst3::Class for SplitProcessorFixture {
+        type Interfaces = (IPluginBase, IComponent, IAudioProcessor);
+    }
+
+    impl IPluginBaseTrait for SplitProcessorFixture {
+        unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+            kResultOk
+        }
+        unsafe fn terminate(&self) -> tresult {
+            kResultOk
+        }
+    }
+
+    impl IComponentTrait for SplitProcessorFixture {
+        unsafe fn getControllerClassId(&self, _class_id: *mut TUID) -> tresult {
+            kNotImplemented
+        }
+        unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
+            kResultOk
+        }
+        unsafe fn getBusCount(&self, media_type: MediaType, dir: BusDirection) -> int32 {
+            let m = media_type as u32;
+            let d = dir as u32;
+            if (m == kAudio && d == kOutput) || (m == kEvent && d == kInput) {
+                1
+            } else {
+                0
+            }
+        }
+        unsafe fn getBusInfo(
+            &self,
+            media_type: MediaType,
+            dir: BusDirection,
+            index: int32,
+            bus: *mut BusInfo,
+        ) -> tresult {
+            if index != 0 {
+                return kInvalidArgument;
+            }
+            let b = &mut *bus;
+            b.mediaType = media_type;
+            b.direction = dir;
+            b.channelCount = if media_type as u32 == kAudio { 2 } else { 1 };
+            b.busType = BusTypes_::kMain as i32;
+            b.flags = BusInfo_::BusFlags_::kDefaultActive;
+            kResultOk
+        }
+        unsafe fn getRoutingInfo(
+            &self,
+            _in_info: *mut RoutingInfo,
+            _out_info: *mut RoutingInfo,
+        ) -> tresult {
+            kNotImplemented
+        }
+        unsafe fn activateBus(
+            &self,
+            _t: MediaType,
+            _d: BusDirection,
+            _i: int32,
+            _s: TBool,
+        ) -> tresult {
+            kResultOk
+        }
+        unsafe fn setActive(&self, _state: TBool) -> tresult {
+            kResultOk
+        }
+        unsafe fn setState(&self, state: *mut IBStream) -> tresult {
+            let bytes = read_ibstream(state);
+            let mut s = self.state.lock().unwrap();
+            s.component_state = bytes;
+            s.component_set_state_calls += 1;
+            kResultOk
+        }
+        unsafe fn getState(&self, state: *mut IBStream) -> tresult {
+            let bytes = {
+                let mut s = self.state.lock().unwrap();
+                s.component_get_state_calls += 1;
+                s.component_state.clone()
+            };
+            write_ibstream(state, &bytes)
+        }
+    }
+
+    impl IAudioProcessorTrait for SplitProcessorFixture {
+        unsafe fn setBusArrangements(
+            &self,
+            _inputs: *mut SpeakerArrangement,
+            _num_ins: int32,
+            _outputs: *mut SpeakerArrangement,
+            _num_outs: int32,
+        ) -> tresult {
+            kResultOk
+        }
+        unsafe fn getBusArrangement(
+            &self,
+            dir: BusDirection,
+            index: int32,
+            arr: *mut SpeakerArrangement,
+        ) -> tresult {
+            if dir as u32 == kOutput && index == 0 {
+                *arr = 3; // stereo
+                kResultOk
+            } else {
+                kInvalidArgument
+            }
+        }
+        unsafe fn canProcessSampleSize(&self, symbolic_sample_size: int32) -> tresult {
+            if symbolic_sample_size == SymbolicSampleSizes_::kSample32 as i32 {
+                kResultOk
+            } else {
+                kResultFalse
+            }
+        }
+        unsafe fn getLatencySamples(&self) -> uint32 {
+            0
+        }
+        unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+            kResultOk
+        }
+        unsafe fn setProcessing(&self, _state: TBool) -> tresult {
+            kResultOk
+        }
+        unsafe fn process(&self, data: *mut ProcessData) -> tresult {
+            let data = &*data;
+            let mut received = Vec::new();
+            if let Some(inputs) = ComRef::<IParameterChanges>::from_raw(data.inputParameterChanges)
+            {
+                let count = inputs.getParameterCount();
+                for q_idx in 0..count {
+                    if let Some(q) =
+                        ComRef::<IParamValueQueue>::from_raw(inputs.getParameterData(q_idx))
+                    {
+                        let id = q.getParameterId();
+                        let pcount = q.getPointCount();
+                        for p_idx in 0..pcount {
+                            let mut offset = 0;
+                            let mut val = 0.0;
+                            if q.getPoint(p_idx, &mut offset, &mut val) == kResultOk {
+                                received.push((id, offset, val));
+                            }
+                        }
+                    }
+                }
+            }
+            let scripted = {
+                let mut s = self.state.lock().unwrap();
+                s.input_points_per_block.push(received);
+                std::mem::take(&mut s.scripted_output_points)
+            };
+            if let Some(outputs) =
+                ComRef::<IParameterChanges>::from_raw(data.outputParameterChanges)
+            {
+                for (id, offset, value) in scripted {
+                    let mut q_idx = -1;
+                    let q_ptr = outputs.addParameterData(&id, &mut q_idx);
+                    if let Some(q) = ComRef::<IParamValueQueue>::from_raw(q_ptr) {
+                        let mut p_idx = -1;
+                        let _ = q.addPoint(offset, value, &mut p_idx);
+                    }
+                }
+            }
+            kResultOk
+        }
+        unsafe fn getTailSamples(&self) -> uint32 {
+            0
+        }
+    }
+
+    struct SplitControllerFixture {
+        state: Arc<Mutex<ParamControlFixtureState>>,
+    }
+
+    impl vst3::Class for SplitControllerFixture {
+        type Interfaces = (IPluginBase, IEditController);
+    }
+
+    impl IPluginBaseTrait for SplitControllerFixture {
+        unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+            kResultOk
+        }
+        unsafe fn terminate(&self) -> tresult {
+            kResultOk
+        }
+    }
+
+    impl IEditControllerTrait for SplitControllerFixture {
+        unsafe fn setComponentState(&self, state: *mut IBStream) -> tresult {
+            let bytes = read_ibstream(state);
+            let mut s = self.state.lock().unwrap();
+            s.controller_set_component_state_calls += 1;
+            // Sync param 1 from component state byte 0 if present (0..=100 -> 0.0..=1.0).
+            if let Some(&b) = bytes.first() {
+                s.values.insert(1, f64::from(b.min(100)) / 100.0);
+            }
+            kResultOk
+        }
+        unsafe fn setState(&self, state: *mut IBStream) -> tresult {
+            let bytes = read_ibstream(state);
+            let mut s = self.state.lock().unwrap();
+            s.controller_state = bytes;
+            s.controller_set_state_calls += 1;
+            kResultOk
+        }
+        unsafe fn getState(&self, state: *mut IBStream) -> tresult {
+            let bytes = {
+                let mut s = self.state.lock().unwrap();
+                s.controller_get_state_calls += 1;
+                s.controller_state.clone()
+            };
+            write_ibstream(state, &bytes)
+        }
+        unsafe fn getParameterCount(&self) -> int32 {
+            4
+        }
+        unsafe fn getParameterInfo(&self, index: int32, info: *mut ParameterInfo) -> tresult {
+            let info = &mut *info;
+            *info = std::mem::zeroed();
+            match index {
+                0 => {
+                    info.id = 1;
+                    write_string128(&mut info.title, "Gain");
+                    write_string128(&mut info.units, "%");
+                    info.stepCount = 0;
+                    info.defaultNormalizedValue = 0.5;
+                    info.flags = ParameterInfo_::ParameterFlags_::kCanAutomate;
+                }
+                1 => {
+                    info.id = 2;
+                    write_string128(&mut info.title, "Octave");
+                    info.stepCount = 4;
+                    info.defaultNormalizedValue = 0.5;
+                    info.flags = ParameterInfo_::ParameterFlags_::kCanAutomate;
+                }
+                2 => {
+                    info.id = 3;
+                    write_string128(&mut info.title, "Waveform");
+                    info.stepCount = 2;
+                    info.defaultNormalizedValue = 0.0;
+                    info.flags = ParameterInfo_::ParameterFlags_::kCanAutomate
+                        | ParameterInfo_::ParameterFlags_::kIsList;
+                }
+                3 => {
+                    info.id = 100;
+                    write_string128(&mut info.title, "GainReduction");
+                    write_string128(&mut info.units, "dB");
+                    info.stepCount = 0;
+                    info.defaultNormalizedValue = 0.0;
+                    info.flags = ParameterInfo_::ParameterFlags_::kIsReadOnly;
+                }
+                _ => return kInvalidArgument,
+            }
+            kResultOk
+        }
+        unsafe fn getParamStringByValue(
+            &self,
+            id: ParamID,
+            value: ParamValue,
+            string: *mut String128,
+        ) -> tresult {
+            let formatted = match id {
+                1 => format!("{:.1}%", value * 100.0),
+                2 => format!("Oct {}", (value * 4.0).round() as i32),
+                3 => match (value * 2.0).round() as i32 {
+                    0 => "Sine".to_string(),
+                    1 => "Saw".to_string(),
+                    _ => "Square".to_string(),
+                },
+                100 => format!("-{:.1} dB", value * 24.0),
+                _ => return kInvalidArgument,
+            };
+            write_string128(&mut *string, &formatted);
+            kResultOk
+        }
+        unsafe fn getParamValueByString(
+            &self,
+            id: ParamID,
+            string: *mut TChar,
+            value: *mut ParamValue,
+        ) -> tresult {
+            let text = read_utf16_ptr(string);
+            if text == "out-of-range" {
+                *value = 1.5;
+                return kResultOk;
+            }
+            if text == "nan" {
+                *value = f64::NAN;
+                return kResultOk;
+            }
+            let parsed = match id {
+                1 => text
+                    .trim()
+                    .strip_suffix('%')
+                    .unwrap_or(text.trim())
+                    .parse::<f64>()
+                    .ok()
+                    .map(|pct| pct / 100.0),
+                3 => match text.trim() {
+                    "Sine" => Some(0.0),
+                    "Saw" => Some(0.5),
+                    "Square" => Some(1.0),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match parsed {
+                Some(v) => {
+                    *value = v;
+                    kResultOk
+                }
+                None => kResultFalse,
+            }
+        }
+        unsafe fn normalizedParamToPlain(&self, _id: ParamID, value: ParamValue) -> ParamValue {
+            value
+        }
+        unsafe fn plainParamToNormalized(&self, _id: ParamID, value: ParamValue) -> ParamValue {
+            value
+        }
+        unsafe fn getParamNormalized(&self, id: ParamID) -> ParamValue {
+            self.state
+                .lock()
+                .unwrap()
+                .values
+                .get(&id)
+                .copied()
+                .unwrap_or(0.0)
+        }
+        unsafe fn setParamNormalized(&self, id: ParamID, value: ParamValue) -> tresult {
+            let mut s = self.state.lock().unwrap();
+            s.values.insert(id, value);
+            s.controller_set_calls
+                .push((id, value, thread::current().id()));
+            kResultOk
+        }
+        unsafe fn setComponentHandler(&self, _handler: *mut IComponentHandler) -> tresult {
+            kResultOk
+        }
+        unsafe fn createView(&self, _name: FIDString) -> *mut IPlugView {
+            ptr::null_mut()
+        }
+    }
+
+    fn build_param_control_fixture(
+        single_component: bool,
+    ) -> (
+        Plugin,
+        Arc<Mutex<ParamControlFixtureState>>,
+        ComPtr<IComponentHandler>,
+        Arc<ControlShared>,
+    ) {
+        let mut init_state = ParamControlFixtureState::default();
+        init_state.values.insert(1, 0.5);
+        init_state.values.insert(2, 0.5);
+        init_state.values.insert(3, 0.0);
+        init_state.values.insert(100, 0.0);
+        init_state.component_state = vec![50, 1, 2, 3];
+        init_state.controller_state = vec![9, 8, 7];
+        let state = Arc::new(Mutex::new(init_state));
+
+        let proc_obj = ComWrapper::new(SplitProcessorFixture {
+            state: Arc::clone(&state),
+        });
+        let ctrl_obj = ComWrapper::new(SplitControllerFixture {
+            state: Arc::clone(&state),
+        });
+        let component = proc_obj.to_com_ptr::<IComponent>().expect("IComponent");
+        let processor = proc_obj
+            .to_com_ptr::<IAudioProcessor>()
+            .expect("IAudioProcessor");
+        let controller = ctrl_obj
+            .to_com_ptr::<IEditController>()
+            .expect("IEditController");
+
+        let host_app = create_host_application();
+        let param_mirror = Arc::new(ParameterMirror::default());
+        let raw_changes = Arc::new(Mutex::new(Vec::with_capacity(MAX_EDITOR_FEEDBACK)));
+        let component_handler = ComWrapper::new(
+            ComponentHandler::new(raw_changes).with_parameter_mirror(Arc::clone(&param_mirror)),
+        );
+        let handler_com = component_handler
+            .to_com_ptr::<IComponentHandler>()
+            .expect("IComponentHandler");
+        let deferred_controller_sync = Arc::new(ArrayQueue::new(MAX_DEFERRED_CONTROLLER_SYNC));
+        let info = PluginInfo {
+            path: PathBuf::from("/fake/param_control.vst3"),
+            name: "ParamControlFixture".into(),
+            vendor: "Test".into(),
+            version: "1.0".into(),
+            category: "Fx".into(),
+            uid: "ABCDEF0123456789ABCDEF0123456789".into(),
+            audio_inputs: 0,
+            audio_outputs: 1,
+            has_midi_input: true,
+            has_midi_output: false,
+            has_gui: false,
+        };
+        let control = Arc::new(ControlShared {
+            controller: Mutex::new(Some(controller.clone())),
+            deferred: Arc::clone(&deferred_controller_sync),
+            param_mirror,
+            is_processing: Arc::new(AtomicBool::new(false)),
+            in_process_call: Arc::new(AtomicBool::new(false)),
+            data_exchange: host_app.data_exchange(),
+            dirty: component_handler.dirty_flag(),
+            notifications: component_handler.notification_queue(),
+            spare: Mutex::new(Vec::with_capacity(MAX_HOST_NOTIFICATIONS)),
+            units_stale: AtomicBool::new(false),
+            component: Mutex::new(Some(component.clone())),
+            restart: component_handler.restart_word(),
+            lifecycle: AtomicI32::new(0),
+            stale: AtomicU8::new(0),
+            generation: AtomicU64::new(0),
+            control_thread: thread::current().id(),
+            editor: EditorShared::unattached(),
+            class_uid: info.uid.clone(),
+            single_component,
+        });
+        let internal = PluginImpl {
+            component,
+            processor,
+            controller: Some(controller),
+            single_component,
+            info: info.clone(),
+            compatibility: Vec::new(),
+            transport: TransportState::default(),
+            continuous_samples: 0,
+            latency: 0,
+            tail: 0,
+            is_active: false,
+            is_processing: false,
+            sample_rate: 48_000.0,
+            block_size: 128,
+            applied_setup: None,
+            process_mode: crate::plugin::ProcessMode::Realtime,
+            process_context_requirements: None,
+            prefetchable_support: None,
+            sample_size: ProcessingSampleSize::F32,
+            supports_f32: true,
+            supports_f64: false,
+            editor_probe_policy: EditorProbePolicy::ProbeOnLoad,
+            bus_activation: BusActivationState {
+                audio_inputs: Vec::new(),
+                audio_outputs: vec![true],
+                event_inputs: vec![true],
+                event_outputs: Vec::new(),
+            },
+            note_tracker: NoteReleaseTracker::new(),
+            midi_mapping_cache: MidiMappingCache::default(),
+            program_change_cache: Vec::new(),
+            live_controllers: ArrayQueue::new(16),
+            cache_generations: CacheGenerations::default(),
+            defer_cache_rebuilds: false,
+            unit_cache: Mutex::new(None),
+            process_data: None,
+            component_handler: Some(component_handler),
+            connection: None,
+            pending_param_changes: Vec::with_capacity(MAX_PENDING_PARAM_CHANGES),
+            dropped_param_changes: 0,
+            gui_param_changes_for_host: Arc::new(Mutex::new(Vec::with_capacity(
+                MAX_EDITOR_FEEDBACK,
+            ))),
+            heard_edits: Vec::new(),
+            input_param_changes: ComWrapper::new(ParameterChanges::default()),
+            output_param_changes: ComWrapper::new(ParameterChanges::default()),
+            deferred_controller_sync,
+            control: Arc::clone(&control),
+            input_events: create_event_list(),
+            output_events: create_event_list(),
+            chunk_events: Vec::with_capacity(MAX_QUEUED_EVENTS),
+            output_events_owned: Arc::new(ArrayQueue::new(16)),
+            #[cfg(target_os = "linux")]
+            run_loop: Arc::new(Mutex::new(RunLoopRegistry::default())),
+            _module: Box::new(StubModule(PathBuf::from("/fake/param_control.vst3"))),
+            _host_app: host_app,
+            control_thread: thread::current().id(),
+        };
+        let plugin = Plugin {
+            info,
+            compatibility: Vec::new(),
+            is_processing: false,
+            sample_rate: 48_000.0,
+            block_size: 128,
+            audio_levels: Arc::new(Mutex::new(crate::audio::AudioLevels::new(2))),
+            parameter_change_callback: None,
+            audio_callback: None,
+            internal: Some(Box::new(internal)),
+        };
+        (plugin, state, handler_com, control)
+    }
+
+    /// Issue #31: processor-originated `outputParameterChanges` must be staged from DSP without
+    /// invoking `IEditController::setParamNormalized` on the DSP thread, delivered to the
+    /// controller on the control thread without holding audio locks, kept visible to independent
+    /// host observers regardless of drain order, and never turned into editor gestures or
+    /// processor input automation.
+    #[test]
+    fn param_control_issue_31_processor_output_reaches_controller_and_host_observers_independently()
+    {
+        let control_tid = thread::current().id();
+        let (mut plugin, state, _handler, _shared) = build_param_control_fixture(false);
+        let link = plugin.control_link().expect("control_link");
+        plugin.start_processing().expect("start_processing");
+
+        // Block 1: processor emits two points for meter param 100 (coalesced to 0.72) and one
+        // point for param 1 (0.6).
+        state.lock().unwrap().scripted_output_points =
+            vec![(100, 0, 0.35), (100, 32, 0.72), (1, 16, 0.6)];
+        let mut buffers = AudioBuffers::new(0, 2, 64, 48_000.0);
+        plugin.process_audio(&mut buffers).expect("process block 1");
+
+        // Immediately after DSP: controller has NOT been called from process().
+        assert!(
+            state.lock().unwrap().controller_set_calls.is_empty(),
+            "DSP thread must never invoke IEditController::setParamNormalized"
+        );
+        // Meter output must never appear as explicit editor gestures.
+        assert!(plugin.take_parameter_edits().is_empty());
+
+        // Host observer drains independently first.
+        let mut observed = link.drain_output_parameter_changes();
+        observed.sort_by_key(|&(id, _)| id);
+        assert_eq!(observed, vec![(1, 0.6), (100, 0.72)]);
+        assert!(link.drain_output_parameter_changes().is_empty());
+
+        // Off-control-thread service() must not touch IEditController and must leave data staged.
+        let off_thread = thread::scope(|s| s.spawn(|| link.service()).join().unwrap());
+        assert_eq!(off_thread, 0);
+        assert!(state.lock().unwrap().controller_set_calls.is_empty());
+
+        // Deliver to controller on the control thread while ANOTHER thread holds Mutex<Plugin>
+        // (proving delivery does not hold or contend on any audio/Plugin lock).
+        let plugin = Arc::new(Mutex::new(plugin));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let delivered = thread::scope(|s| {
+            let p = Arc::clone(&plugin);
+            s.spawn(move || {
+                let _guard = p.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            locked_rx.recv().unwrap();
+            let count = link.service();
+            release_tx.send(()).unwrap();
+            count
+        });
+        assert_eq!(delivered, 2);
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(s.controller_set_calls.len(), 2);
+            assert!(s
+                .controller_set_calls
+                .iter()
+                .all(|&(_, _, tid)| tid == control_tid));
+            assert_eq!(s.values.get(&100), Some(&0.72));
+            assert_eq!(s.values.get(&1), Some(&0.6));
+        }
+
+        // Reverse order on block 2: service controller FIRST, then host observer STILL sees it.
+        state.lock().unwrap().controller_set_calls.clear();
+        state.lock().unwrap().scripted_output_points = vec![(100, 8, 0.91)];
+        plugin
+            .lock()
+            .unwrap()
+            .process_audio(&mut buffers)
+            .expect("process block 2");
+        assert_eq!(link.service(), 1);
+        assert_eq!(state.lock().unwrap().values.get(&100), Some(&0.91));
+        assert_eq!(link.drain_output_parameter_changes(), vec![(100, 0.91)]);
+        assert!(plugin.lock().unwrap().take_parameter_edits().is_empty());
+
+        // Block 3 with no host inputs: output meter feedback must never loop back into processor
+        // inputParameterChanges as automation writes.
+        plugin
+            .lock()
+            .unwrap()
+            .process_audio(&mut buffers)
+            .expect("process block 3");
+        assert!(
+            state.lock().unwrap().input_points_per_block[2].is_empty(),
+            "output parameter feedback must never become processor input automation"
+        );
+    }
+
+    /// Issue #43: independent control-thread text formatting/parsing and state capture on
+    /// `ControlLink` while another thread holds `Mutex<Plugin>`, parse rejection, preset/state
+    /// round trips, and explicit combined-component safety rules during processing.
+    #[test]
+    fn param_control_issue_43_control_link_text_conversion_state_roundtrip_and_combined_safety() {
+        // --- Part 1: Split-component plugin ---
+        let (mut plugin, state, _handler, _shared) = build_param_control_fixture(false);
+        let link = plugin.control_link().expect("control_link");
+        assert!(!link.is_single_component());
+        plugin.start_processing().expect("start_processing");
+        assert!(link.is_processing());
+
+        let plugin = Arc::new(Mutex::new(plugin));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let (snapshot, saved_blob, preset_path) = thread::scope(|s| {
+            let p = Arc::clone(&plugin);
+            s.spawn(move || {
+                let _guard = p.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            locked_rx.recv().unwrap();
+
+            // Controller text conversion & reads without taking Plugin lock.
+            assert_eq!(link.format_parameter(1, 0.5).unwrap(), "50.0%");
+            assert!((link.parse_parameter(1, "50.0%").unwrap() - 0.5).abs() < 1e-9);
+            assert_eq!(link.format_parameter(3, 0.5).unwrap(), "Saw");
+            assert!((link.parse_parameter(3, "Saw").unwrap() - 0.5).abs() < 1e-9);
+            assert!((link.get_parameter(1).unwrap() - 0.5).abs() < 1e-9);
+            let params = link.get_parameters().unwrap();
+            assert_eq!(params.len(), 4);
+            assert!(params.iter().find(|p| p.id == 3).unwrap().is_list);
+
+            // Parse and format rejection cases.
+            assert!(link.parse_parameter(1, "not-a-value").is_err());
+            assert!(link.parse_parameter(1, "out-of-range").is_err());
+            assert!(link.parse_parameter(1, "nan").is_err());
+            assert!(link.parse_parameter(1, "50\0%").is_err());
+            assert!(link.format_parameter(1, 1.5).is_err());
+            assert!(link.format_parameter(1, f64::NAN).is_err());
+
+            // Controller-only state capture touches only IEditController, never IComponent.
+            let comp_reads_before = state.lock().unwrap().component_get_state_calls;
+            let ctrl_only = link.capture_controller_state().unwrap();
+            assert_eq!(ctrl_only, Some(vec![9, 8, 7]));
+            assert_eq!(
+                state.lock().unwrap().component_get_state_calls,
+                comp_reads_before
+            );
+
+            // Split-component full state capture & vstpreset save while processing.
+            let snapshot = link.capture_state().unwrap();
+            assert!(!snapshot.single_component);
+            assert_eq!(snapshot.component, vec![50, 1, 2, 3]);
+            assert_eq!(snapshot.controller, Some(vec![9, 8, 7]));
+            let saved_blob = link.save_state().unwrap();
+            let preset_path = std::env::temp_dir().join(format!(
+                "vst3_host_issue43_{}.vstpreset",
+                std::process::id()
+            ));
+            link.save_vstpreset(&preset_path).unwrap();
+
+            release_tx.send(()).unwrap();
+            (snapshot, saved_blob, preset_path)
+        });
+
+        // Off-control-thread calls must be rejected cleanly.
+        thread::scope(|s| {
+            s.spawn(|| {
+                assert!(link.format_parameter(1, 0.5).is_err());
+                assert!(link.parse_parameter(1, "50.0%").is_err());
+                assert!(link.capture_state().is_err());
+                assert!(link.capture_controller_state().is_err());
+            })
+            .join()
+            .unwrap();
+        });
+
+        // Mutate state then round-trip through Plugin::load_state and Plugin::load_vstpreset.
+        {
+            let mut s = state.lock().unwrap();
+            s.component_state = vec![0];
+            s.controller_state = vec![0];
+        }
+        plugin
+            .lock()
+            .unwrap()
+            .load_state(&saved_blob)
+            .expect("load_state roundtrip");
+        assert_eq!(state.lock().unwrap().component_state, snapshot.component);
+        assert_eq!(
+            Some(state.lock().unwrap().controller_state.clone()),
+            snapshot.controller
+        );
+        {
+            let mut s = state.lock().unwrap();
+            s.component_state = vec![1];
+            s.controller_state = vec![2];
+        }
+        plugin
+            .lock()
+            .unwrap()
+            .load_vstpreset(&preset_path)
+            .expect("load_vstpreset roundtrip");
+        let _ = std::fs::remove_file(&preset_path);
+        assert_eq!(state.lock().unwrap().component_state, snapshot.component);
+        assert_eq!(
+            Some(state.lock().unwrap().controller_state.clone()),
+            snapshot.controller
+        );
+
+        // --- Part 2: Combined single-component plugin safety rules ---
+        let (mut combined, combined_state, _, _) = build_param_control_fixture(true);
+        let combined_link = combined.control_link().expect("combined link");
+        assert!(combined_link.is_single_component());
+        assert!(!combined_link.is_processing());
+
+        // While stopped: capture_state succeeds with controller == None; capture_controller_state
+        // returns Ok(None) without calling IComponent::getState.
+        assert_eq!(combined_link.capture_controller_state().unwrap(), None);
+        assert_eq!(combined_state.lock().unwrap().component_get_state_calls, 0);
+        let stopped_snap = combined_link.capture_state().unwrap();
+        assert!(stopped_snap.single_component);
+        assert_eq!(stopped_snap.controller, None);
+        assert_eq!(stopped_snap.component, vec![50, 1, 2, 3]);
+
+        // While processing: combined component refuses IComponent::getState via ControlLink,
+        // while controller-only state safely returns Ok(None) and text conversion stays usable.
+        combined.start_processing().expect("start combined");
+        assert!(combined_link.is_processing());
+        let calls_before = combined_state.lock().unwrap().component_get_state_calls;
+        assert!(combined_link.capture_state().is_err());
+        assert!(combined_link.save_state().is_err());
+        assert_eq!(
+            combined_state.lock().unwrap().component_get_state_calls,
+            calls_before,
+            "combined-component safety guard must refuse before entering IComponent::getState"
+        );
+        assert_eq!(combined_link.capture_controller_state().unwrap(), None);
+        assert_eq!(combined_link.format_parameter(3, 1.0).unwrap(), "Square");
+        assert!((combined_link.parse_parameter(3, "Square").unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    /// Issue #51: bounded input point queue overflow tracking with same-offset coalescing,
+    /// saturated long-drag latest-value preservation, independent mirror lanes/consumers,
+    /// mirror saturation counting, and state-restore revision / preset-refresh generation ordering.
+    #[test]
+    fn param_control_issue_51_bounded_point_queues_coalescing_long_drags_and_revision_ordering() {
+        let (mut plugin, state, handler, shared) = build_param_control_fixture(false);
+        let link = plugin.control_link().expect("control_link");
+        plugin.reserve_input_parameters(2, 3).unwrap();
+        plugin.start_processing().expect("start_processing");
+        let mut buffers = AudioBuffers::new(0, 2, 64, 48_000.0);
+
+        // 1) Dense automation with repeated offsets + bounded pool overflow:
+        // Repeated offsets (0, 10, 20) coalesce in place; 4th offset (30) and 3rd param (3)
+        // are refused and counted.
+        plugin
+            .set_parameter_batch(&[
+                ParameterChange::new(1, 0.1, 0),
+                ParameterChange::new(1, 0.2, 0),
+                ParameterChange::new(1, 0.4, 10),
+                ParameterChange::new(1, 0.5, 10),
+                ParameterChange::new(1, 0.9, 20),
+                ParameterChange::new(1, 1.0, 30), // refused: 4th distinct offset on param 1
+                ParameterChange::new(2, 0.3, 0),
+                ParameterChange::new(3, 0.7, 0), // refused: 3rd distinct param queue
+            ])
+            .unwrap();
+        plugin.process_audio(&mut buffers).unwrap();
+        assert_eq!(plugin.input_parameter_refusals(), 2);
+        assert_eq!(
+            state.lock().unwrap().input_points_per_block[0],
+            vec![(1, 0, 0.2), (1, 10, 0.5), (1, 20, 0.9), (2, 0, 0.3)]
+        );
+
+        // 2) Long editor drag saturating raw MAX_EDITOR_FEEDBACK queue:
+        // Coalesced mirror retains exact final resting value AND DSP receives it at offset 0.
+        unsafe {
+            handler.beginEdit(1);
+            for i in 0..(MAX_EDITOR_FEEDBACK * 2) {
+                let v = i as f64 / (MAX_EDITOR_FEEDBACK * 2) as f64;
+                handler.performEdit(1, v);
+            }
+            handler.performEdit(1, 0.987_654);
+            handler.endEdit(1);
+        }
+        let editor_latest = link
+            .latest_parameter_value_for(ParameterFeedbackSource::Editor, 1)
+            .expect("editor mirror has coalesced value");
+        assert!((editor_latest.value - 0.987_654).abs() < 1e-12);
+        plugin.process_audio(&mut buffers).unwrap();
+        assert_eq!(
+            state.lock().unwrap().input_points_per_block[1],
+            vec![(1, 0, 0.987_654)]
+        );
+        // Draining Editor mirror lane does not touch ProcessorOutput or PresetRefresh lanes.
+        let drained_editor = link.drain_parameter_mirror(ParameterFeedbackSource::Editor);
+        assert_eq!(drained_editor.len(), 1);
+        assert!((drained_editor[0].value - 0.987_654).abs() < 1e-12);
+
+        // 3) State restore revision discards stale pre-restore writes.
+        let saved = plugin.save_state().unwrap();
+        let rev_before = link.parameter_mirror_stats().restore_revision;
+        // Stage pre-restore editor edit, pending host change, and processor output.
+        unsafe {
+            handler.performEdit(2, 0.11);
+        }
+        plugin.set_parameter(2, 0.22).unwrap();
+        state.lock().unwrap().scripted_output_points = vec![(100, 0, 0.44)];
+        plugin.process_audio(&mut buffers).unwrap();
+        // Queue another pending change + pre-restore editor edit that haven't been processed yet.
+        unsafe {
+            handler.performEdit(2, 0.33);
+        }
+        plugin.set_parameter(2, 0.44).unwrap();
+        // Also simulate a late audio-thread deferred sync tagged with the pre-restore revision.
+        shared.deferred.force_push((2, 0.99, rev_before));
+
+        // Restore state -> advances restore_revision and discards pre-restore writes.
+        plugin.load_state(&saved).expect("load_state");
+        let stats_after = link.parameter_mirror_stats();
+        assert_eq!(stats_after.restore_revision, rev_before + 1);
+        assert!(stats_after.stale_writes_discarded > 0);
+        // Pre-restore processor output and editor edits must not surface after restore.
+        assert!(link.drain_output_parameter_changes().is_empty());
+        assert_eq!(
+            link.latest_parameter_value_for(ParameterFeedbackSource::Editor, 2),
+            None
+        );
+        // Post-restore PresetRefresh lane was populated with the restored controller values.
+        assert!(link
+            .latest_parameter_value_for(ParameterFeedbackSource::PresetRefresh, 1)
+            .is_some());
+        // Pre-restore pending changes must NOT reach DSP on the next block.
+        let block_idx = state.lock().unwrap().input_points_per_block.len();
+        plugin.process_audio(&mut buffers).unwrap();
+        assert!(state.lock().unwrap().input_points_per_block[block_idx].is_empty());
+
+        // 4) Stale preset refresh generation cannot overwrite a newer edit, and small mirror
+        // lanes track saturation overflows explicitly.
+        let mirror = ParameterMirror::new(4);
+        let (refresh_rev, refresh_gen) = mirror.begin_refresh();
+        // Newer editor edit on param 1 and host input on param 2 arrive after refresh started.
+        assert!(mirror.record_editor_edit(1, 0.88));
+        assert!(mirror.record_host_input(2, 0.77));
+        // Stale refresh attempts for params 1 & 2 are rejected; untouched param 3 is accepted.
+        assert!(!mirror.record_preset_refresh(1, 0.11, refresh_rev, refresh_gen));
+        assert!(!mirror.record_preset_refresh(2, 0.22, refresh_rev, refresh_gen));
+        assert!(mirror.record_preset_refresh(3, 0.33, refresh_rev, refresh_gen));
+        assert_eq!(mirror.latest(1).unwrap().value, 0.88);
+        assert_eq!(mirror.latest(3).unwrap().value, 0.33);
+        assert_eq!(mirror.stats().stale_writes_discarded, 2);
+
+        // Saturate the 4-slot processor_output lane with 5 distinct IDs -> 5th overflows.
+        let cur_rev = mirror.restore_revision();
+        for id in 10..14 {
+            assert!(mirror.record_processor_output(id, 0.5, cur_rev));
+        }
+        assert!(!mirror.record_processor_output(14, 0.5, cur_rev));
+        assert_eq!(mirror.stats().processor_output_overflows, 1);
+        // Updating an already-tracked parameter still succeeds without overflowing.
+        assert!(mirror.record_processor_output(10, 0.9, cur_rev));
+        assert_eq!(mirror.stats().processor_output_overflows, 1);
+        assert_eq!(
+            mirror
+                .latest_for(ParameterFeedbackSource::ProcessorOutput, 10)
+                .unwrap()
+                .value,
+            0.9
+        );
+    }
+
+    /// Issue #55: `Parameter::is_list` reflects VST3 `kIsList` without altering normalization,
+    /// and `Plugin::set_parameter_batch` provides atomic bounded admission with sample offsets.
+    #[test]
+    fn param_control_issue_55_is_list_metadata_and_bounded_atomic_batch_admission() {
+        let (mut plugin, state, _handler, _shared) = build_param_control_fixture(false);
+        let params = plugin.get_parameters().expect("get_parameters");
+        let gain = params.iter().find(|p| p.id == 1).unwrap();
+        let octave = params.iter().find(|p| p.id == 2).unwrap();
+        let waveform = params.iter().find(|p| p.id == 3).unwrap();
+
+        assert!(!gain.is_list && !gain.is_discrete());
+        assert!(!octave.is_list && octave.is_discrete());
+        assert!(waveform.is_list && waveform.is_discrete());
+        assert_eq!(waveform.step_count, 2);
+        assert_eq!(waveform.step_index(0.0), Some(0));
+        assert_eq!(waveform.step_index(0.5), Some(1));
+        assert_eq!(waveform.step_index(1.0), Some(2));
+
+        plugin.start_processing().expect("start_processing");
+        let mut buffers = AudioBuffers::new(0, 2, 64, 48_000.0);
+
+        // Valid batch lands in order with sample offsets on both processor and controller.
+        plugin
+            .set_parameter_batch(&[
+                ParameterChange::new(1, 0.25, 0),
+                ParameterChange::new(1, 0.75, 16),
+                ParameterChange::new(3, 0.5, 32),
+            ])
+            .expect("valid batch");
+        assert_eq!(plugin.get_parameter(1).unwrap(), 0.75);
+        assert_eq!(plugin.get_parameter(3).unwrap(), 0.5);
+        plugin.process_audio(&mut buffers).unwrap();
+        assert_eq!(
+            state.lock().unwrap().input_points_per_block[0],
+            vec![(1, 0, 0.25), (1, 16, 0.75), (3, 32, 0.5)]
+        );
+
+        // Invalid entry rejects the entire batch atomically (first entry does NOT apply).
+        assert!(plugin
+            .set_parameter_batch(&[
+                ParameterChange::new(1, 0.1, 0),
+                ParameterChange::new(2, 1.5, 8),
+            ])
+            .is_err());
+        assert!(plugin
+            .set_parameter_batch(&[
+                ParameterChange::new(1, 0.1, 0),
+                ParameterChange::new(2, 0.5, -1),
+            ])
+            .is_err());
+        assert_eq!(plugin.get_parameter(1).unwrap(), 0.75);
+
+        // Oversized batch (> MAX_PARAMETER_BATCH_SIZE) is rejected cleanly.
+        let oversized = vec![ParameterChange::new(1, 0.5, 0); MAX_PARAMETER_BATCH_SIZE + 1];
+        assert!(plugin.set_parameter_batch(&oversized).is_err());
+
+        // Full-queue overflow rejects the batch atomically without partial writes.
+        let fill = vec![ParameterChange::new(2, 0.25, 0); MAX_PARAMETER_BATCH_SIZE - 1];
+        plugin.set_parameter_batch(&fill).expect("fill to cap - 1");
+        assert!(plugin
+            .set_parameter_batch(&[
+                ParameterChange::new(1, 0.99, 0),
+                ParameterChange::new(3, 1.0, 4),
+            ])
+            .is_err());
+        // Neither entry from the overflowed batch touched the controller.
+        assert_eq!(plugin.get_parameter(1).unwrap(), 0.75);
+        assert_eq!(plugin.get_parameter(3).unwrap(), 0.5);
     }
 }
 
@@ -10971,6 +12931,9 @@ mod linux_run_loop_dispatch_tests {
             let control = Arc::new(ControlShared {
                 controller: Mutex::new(Some(controller.clone())),
                 deferred: Arc::clone(&deferred_controller_sync),
+                param_mirror: Arc::new(ParameterMirror::new(64)),
+                is_processing: Arc::new(AtomicBool::new(false)),
+                in_process_call: Arc::new(AtomicBool::new(false)),
                 data_exchange: host_app.data_exchange(),
                 dirty: Arc::new(AtomicBool::new(false)),
                 notifications: Arc::new(Mutex::new(Vec::new())),
@@ -11036,7 +12999,7 @@ mod linux_run_loop_dispatch_tests {
                 dropped_param_changes: 0,
                 gui_param_changes_for_host: Arc::new(Mutex::new(Vec::new())),
                 heard_edits: Vec::new(),
-                output_param_feedback: Arc::new(ArrayQueue::new(16)),
+                input_param_changes: ComWrapper::new(ParameterChanges::default()),
                 output_param_changes: ComWrapper::new(ParameterChanges::default()),
                 deferred_controller_sync,
                 control,
@@ -12393,6 +14356,9 @@ mod audio_topology_fixture_tests {
         let control = Arc::new(ControlShared {
             controller: Mutex::new(controller.clone()),
             deferred: Arc::clone(&deferred_controller_sync),
+            param_mirror: Arc::new(ParameterMirror::new(64)),
+            is_processing: Arc::new(AtomicBool::new(false)),
+            in_process_call: Arc::new(AtomicBool::new(false)),
             data_exchange: host_app.data_exchange(),
             dirty: component_handler.dirty_flag(),
             notifications: component_handler.notification_queue(),
@@ -12448,7 +14414,7 @@ mod audio_topology_fixture_tests {
             dropped_param_changes: 0,
             gui_param_changes_for_host: Arc::new(Mutex::new(Vec::new())),
             heard_edits: Vec::new(),
-            output_param_feedback: Arc::new(ArrayQueue::new(16)),
+            input_param_changes: ComWrapper::new(ParameterChanges::default()),
             output_param_changes: ComWrapper::new(ParameterChanges::default()),
             deferred_controller_sync,
             control,
