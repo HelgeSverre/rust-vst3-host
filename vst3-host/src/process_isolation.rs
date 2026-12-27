@@ -47,13 +47,35 @@ pub const PROCESS_ISOLATION_CAP_HANDSHAKE: u32 = 1 << 0;
 /// generic `Error` and terminal helper failures.
 pub const PROCESS_ISOLATION_CAP_TYPED_ERRORS: u32 = 1 << 1;
 
+/// Helper supports bounded shared-memory realtime audio transport
+/// (`AttachRealtimeTransport` / `DetachRealtimeTransport`).
+pub const PROCESS_ISOLATION_CAP_REALTIME_IPC: u32 = 1 << 2;
+
+/// Helper supports native plugin editor window management on this platform
+/// (macOS AppKit, Windows Win32, or Linux X11/XCB).
+pub const PROCESS_ISOLATION_CAP_NATIVE_GUI: u32 = 1 << 3;
+
 /// Minimum capability mask this host requires from any helper speaking
 /// [`PROCESS_ISOLATION_PROTOCOL_VERSION`].
 pub const PROCESS_ISOLATION_REQUIRED_CAPABILITIES: u32 =
     PROCESS_ISOLATION_CAP_HANDSHAKE | PROCESS_ISOLATION_CAP_TYPED_ERRORS;
 
 /// Capability mask advertised by the built-in helper runtime in this release.
-pub const PROCESS_ISOLATION_CAPABILITIES: u32 = PROCESS_ISOLATION_REQUIRED_CAPABILITIES;
+pub const PROCESS_ISOLATION_CAPABILITIES: u32 = PROCESS_ISOLATION_REQUIRED_CAPABILITIES
+    | if cfg!(all(feature = "process-isolation", any(unix, windows))) {
+        PROCESS_ISOLATION_CAP_REALTIME_IPC
+    } else {
+        0
+    }
+    | if cfg!(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux"
+    )) {
+        PROCESS_ISOLATION_CAP_NATIVE_GUI
+    } else {
+        0
+    };
 
 /// Default fixed private CLI argument used when a packaged host re-executes its own signed
 /// binary as an isolated VST3 helper process.
@@ -824,6 +846,33 @@ pub enum HostCommand {
     CreateGui,
     /// Close plugin GUI
     CloseGui,
+    /// Ask the open isolated editor window to resize to `(width, height)`.
+    ResizeGui {
+        /// Desired client width in pixels.
+        width: i32,
+        /// Desired client height in pixels.
+        height: i32,
+    },
+    /// Bring the open isolated editor window to the foreground and focus it.
+    FocusGui,
+    /// Query the helper's editor window state (open, user-closed, size, resizability).
+    QueryGuiState,
+    /// Trigger an immediate helper GUI/run-loop service pass and return the updated GUI state.
+    ServiceGui,
+    /// Attach the helper's dedicated realtime audio worker to a host-created bounded
+    /// shared-memory audio mapping bound to `generation`.
+    #[cfg(feature = "process-isolation")]
+    AttachRealtimeTransport {
+        /// Platform shared-memory mapping descriptor.
+        descriptor: crate::realtime_ipc::RealtimeTransportDescriptor,
+        /// Fixed-shape capacity configuration validated by both peers.
+        config: crate::realtime_ipc::RealtimeTransportConfig,
+        /// Monotonic helper generation bound to this transport.
+        generation: u64,
+    },
+    /// Detach and stop the helper's shared-memory realtime audio worker cleanly.
+    #[cfg(feature = "process-isolation")]
+    DetachRealtimeTransport,
     /// Start the plugin's audio processing.
     StartProcessing,
     /// Stop the plugin's audio processing.
@@ -1288,6 +1337,33 @@ pub enum HostResponse {
         width: i32,
         /// Editor height in pixels.
         height: i32,
+    },
+    /// The isolated editor accepted a resize request (reply to `ResizeGui`).
+    GuiResized {
+        /// Resulting client width in pixels after plugin constraint adjustment.
+        width: i32,
+        /// Resulting client height in pixels after plugin constraint adjustment.
+        height: i32,
+    },
+    /// Current state of the helper-owned editor window (reply to `QueryGuiState` / `ServiceGui`).
+    GuiState {
+        /// Whether the editor window is currently open in the helper.
+        is_open: bool,
+        /// Whether the user closed the editor window via the OS title-bar close affordance
+        /// (`WM_CLOSE` on Windows, `WM_DELETE_WINDOW` on Linux/X11, close button on macOS).
+        closed_by_user: bool,
+        /// Current editor client width in pixels (`0` when closed).
+        width: i32,
+        /// Current editor client height in pixels (`0` when closed).
+        height: i32,
+        /// Whether the attached editor supports host-driven resizing.
+        can_resize: bool,
+    },
+    /// Helper attached its realtime audio worker to the host-created shared-memory mapping.
+    #[cfg(feature = "process-isolation")]
+    RealtimeTransportAttached {
+        /// Generation bound to the attached transport.
+        generation: u64,
     },
     /// Plugin information
     PluginInfo {
@@ -2062,6 +2138,26 @@ impl PluginHostProcess {
         self.negotiated_capabilities
     }
 
+    /// Returns `true` when the helper advertised bounded shared-memory realtime audio transport
+    /// support during the `Hello` handshake.
+    pub fn supports_realtime_ipc(&self) -> bool {
+        self.negotiated_capabilities & PROCESS_ISOLATION_CAP_REALTIME_IPC != 0
+    }
+
+    /// Returns `true` when the helper advertised native plugin editor window support on this
+    /// platform during the `Hello` handshake.
+    pub fn supports_native_gui(&self) -> bool {
+        self.negotiated_capabilities & PROCESS_ISOLATION_CAP_NATIVE_GUI != 0
+    }
+
+    /// Lock-free indicator that flips to `true` as soon as the helper's stdout pipe hits EOF
+    /// (i.e. helper exited or crashed). Used by the realtime shared-memory transport to abort
+    /// in-flight blocks immediately without waiting on the full deadline.
+    #[cfg(feature = "process-isolation")]
+    pub(crate) fn liveness_eof_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.reader_finished)
+    }
+
     /// Return the bounded `stderr` diagnostic tail captured from the helper when
     /// [`HelperStderrMode::CaptureBounded`] is enabled (empty otherwise).
     pub fn diagnostic_stderr(&self) -> String {
@@ -2707,8 +2803,12 @@ mod helper_runtime {
     use std::io::{self, BufRead, Write};
     use std::sync::{Arc, Mutex};
 
-    /// Loaded plugin shared between the command worker and (on macOS) the UI main thread.
-    type SharedPlugin = Arc<Mutex<Option<Plugin>>>;
+    /// Active loaded plugin handle shared with [`crate::PluginWindow`] and audio workers.
+    type ActivePlugin = Arc<Mutex<Plugin>>;
+
+    /// Loaded plugin slot shared between the control/GUI main thread, stdin worker, and
+    /// optional shared-memory realtime audio worker.
+    type SharedPlugin = Arc<Mutex<Option<ActivePlugin>>>;
 
     pub(super) fn run() {
         // Before anything else — certainly before a plugin binary is loaded and can run its own
@@ -2722,18 +2822,21 @@ mod helper_runtime {
 
         let plugin: SharedPlugin = Arc::new(Mutex::new(None));
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
-            macos::run(plugin, protocol);
+            desktop::run(plugin, protocol);
         }
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
-            // No UI run loop needed: process commands on this (main) thread directly.
+            // No desktop UI run loop available: process commands on this thread directly.
             let mut protocol = protocol;
             let stdin = io::stdin();
             let mut sample_rate = 44100.0;
             let mut negotiated = false;
+            #[cfg(feature = "process-isolation")]
+            let mut rt_worker: Option<RealtimeWorkerHandle> = None;
+
             for line in stdin.lock().lines() {
                 let command = match parse_line(line, negotiated, &mut protocol) {
                     ParseLineOutcome::Command(cmd) => cmd,
@@ -2749,9 +2852,49 @@ mod helper_runtime {
                     eprintln!("Shutting down helper process");
                     break;
                 }
+                #[cfg(feature = "process-isolation")]
+                let response = match command {
+                    HostCommand::AttachRealtimeTransport {
+                        descriptor,
+                        config,
+                        generation,
+                    } => {
+                        rt_worker = None;
+                        match RealtimeWorkerHandle::attach(
+                            Arc::clone(&plugin),
+                            descriptor,
+                            config,
+                            generation,
+                        ) {
+                            Ok(worker) => {
+                                rt_worker = Some(worker);
+                                HostResponse::RealtimeTransportAttached { generation }
+                            }
+                            Err(message) => HostResponse::Error { message },
+                        }
+                    }
+                    HostCommand::DetachRealtimeTransport => {
+                        rt_worker = None;
+                        HostResponse::Success {
+                            message: "realtime transport detached".to_string(),
+                        }
+                    }
+                    other => {
+                        if matches!(
+                            other,
+                            HostCommand::LoadPlugin { .. } | HostCommand::UnloadPlugin
+                        ) {
+                            rt_worker = None;
+                        }
+                        handle(other, &plugin, &mut sample_rate)
+                    }
+                };
+                #[cfg(not(feature = "process-isolation"))]
                 let response = handle(command, &plugin, &mut sample_rate);
                 respond(&mut protocol, &response);
             }
+            #[cfg(feature = "process-isolation")]
+            drop(rt_worker);
         }
     }
 
@@ -2908,18 +3051,31 @@ mod helper_runtime {
         }
     }
 
-    /// A controller/lifecycle request to execute on the UI thread.
-    #[cfg(target_os = "macos")]
+    /// A controller/lifecycle request to execute on the main/UI thread.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     struct MainRequest {
         command: HostCommand,
         reply: std::sync::mpsc::Sender<HostResponse>,
     }
 
-    /// Handle non-GUI commands against the shared plugin. The macOS main loop handles GUI commands.
+    fn active_plugin(p: &SharedPlugin) -> Result<ActivePlugin, String> {
+        let guard = p.lock().map_err(|_| "plugin lock poisoned".to_string())?;
+        guard
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| "No plugin loaded".to_string())
+    }
+
+    /// Handle non-GUI commands against the shared plugin. Desktop main loops handle GUI and
+    /// realtime-transport lifecycle commands.
     fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) -> HostResponse {
         // Convenience: run a closure against the loaded plugin or report "no plugin".
         fn with<F: FnOnce(&mut Plugin) -> HostResponse>(p: &SharedPlugin, f: F) -> HostResponse {
-            let mut guard = match p.lock() {
+            let active = match active_plugin(p) {
+                Ok(a) => a,
+                Err(message) => return HostResponse::Error { message },
+            };
+            let mut guard = match active.lock() {
                 Ok(g) => g,
                 Err(_) => {
                     return HostResponse::Error {
@@ -2927,12 +3083,7 @@ mod helper_runtime {
                     }
                 }
             };
-            match guard.as_mut() {
-                Some(pl) => f(pl),
-                None => HostResponse::Error {
-                    message: "No plugin loaded".to_string(),
-                },
-            }
+            f(&mut guard)
         }
 
         match command {
@@ -3078,7 +3229,7 @@ mod helper_runtime {
                                 }
                             }
                         };
-                        *guard = Some(p);
+                        *guard = Some(Arc::new(Mutex::new(p)));
                         HostResponse::PluginInfo {
                             vendor: info.vendor,
                             name: info.name,
@@ -3579,11 +3730,37 @@ mod helper_runtime {
             }),
             HostCommand::CreateGui => HostResponse::UnsupportedCommand {
                 command: "CreateGui".to_string(),
-                message: "GUI commands require the macOS main-thread dispatcher".to_string(),
+                message: "GUI commands are not supported on this platform".to_string(),
             },
             HostCommand::CloseGui => HostResponse::UnsupportedCommand {
                 command: "CloseGui".to_string(),
-                message: "GUI commands require the macOS main-thread dispatcher".to_string(),
+                message: "GUI commands are not supported on this platform".to_string(),
+            },
+            HostCommand::ResizeGui { .. } => HostResponse::UnsupportedCommand {
+                command: "ResizeGui".to_string(),
+                message: "GUI commands are not supported on this platform".to_string(),
+            },
+            HostCommand::FocusGui => HostResponse::UnsupportedCommand {
+                command: "FocusGui".to_string(),
+                message: "GUI commands are not supported on this platform".to_string(),
+            },
+            HostCommand::QueryGuiState => HostResponse::UnsupportedCommand {
+                command: "QueryGuiState".to_string(),
+                message: "GUI commands are not supported on this platform".to_string(),
+            },
+            HostCommand::ServiceGui => HostResponse::UnsupportedCommand {
+                command: "ServiceGui".to_string(),
+                message: "GUI commands are not supported on this platform".to_string(),
+            },
+            #[cfg(feature = "process-isolation")]
+            HostCommand::AttachRealtimeTransport { .. } => HostResponse::UnsupportedCommand {
+                command: "AttachRealtimeTransport".to_string(),
+                message: "Realtime shared-memory transport requires helper dispatcher".to_string(),
+            },
+            #[cfg(feature = "process-isolation")]
+            HostCommand::DetachRealtimeTransport => HostResponse::UnsupportedCommand {
+                command: "DetachRealtimeTransport".to_string(),
+                message: "Realtime shared-memory transport requires helper dispatcher".to_string(),
             },
             HostCommand::Shutdown => HostResponse::Success {
                 message: "shutting down".to_string(),
@@ -3591,224 +3768,895 @@ mod helper_runtime {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    mod macos {
+    /// Dedicated helper audio worker driving the bounded shared-memory realtime transport.
+    #[cfg(feature = "process-isolation")]
+    struct RealtimeWorkerHandle {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(feature = "process-isolation")]
+    impl RealtimeWorkerHandle {
+        fn attach(
+            plugin: SharedPlugin,
+            descriptor: crate::realtime_ipc::RealtimeTransportDescriptor,
+            config: crate::realtime_ipc::RealtimeTransportConfig,
+            generation: u64,
+        ) -> Result<Self, String> {
+            use crate::realtime_ipc::{
+                RealtimeAudioServer, RealtimeIpcError, ServerPollOutcome, SharedMidiEvent,
+                SharedParamChange, RT_FLAG_DRAIN_OUTPUT_PARAMS,
+            };
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let mut server = RealtimeAudioServer::attach(&descriptor, config, generation)
+                .map_err(|e| e.to_string())?;
+            let max_out_midi = server.layout().config.max_output_midi as usize;
+            let max_out_params = server.layout().config.max_output_params as usize;
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker_stop = Arc::clone(&stop);
+
+            let thread = std::thread::Builder::new()
+                .name("vst3-helper-rt-ipc".to_string())
+                .spawn(move || {
+                    while !worker_stop.load(Ordering::Acquire) {
+                        match server.poll_and_process(|req, flat, buses, resp| {
+                            let active = {
+                                let guard = plugin
+                                    .lock()
+                                    .map_err(|_| RealtimeIpcError::HelperInternalError(-2))?;
+                                guard.as_ref().cloned()
+                            };
+                            let Some(active) = active else {
+                                return Err(RealtimeIpcError::NotProcessing);
+                            };
+                            let mut pl = active
+                                .lock()
+                                .map_err(|_| RealtimeIpcError::HelperInternalError(-3))?;
+
+                            // Deliver timestamped input MIDI events for this block.
+                            for ev in req.input_midi {
+                                if ev.is_tuned_note_on() {
+                                    if let Some(ch) = crate::MidiChannel::from_index(ev.channel) {
+                                        let _ = pl.send_midi_note_tuned_at(
+                                            ev.data1,
+                                            ev.data2,
+                                            ch,
+                                            ev.tuning_cents,
+                                            ev.sample_offset,
+                                        );
+                                    }
+                                } else if let Some(midi) = ev.to_midi_event() {
+                                    let _ = pl.send_midi_event_at(midi, ev.sample_offset);
+                                }
+                            }
+
+                            // Deliver sample-accurate input parameter changes for this block.
+                            for param in req.input_params {
+                                let _ =
+                                    pl.set_parameter_at(param.id, param.value, param.sample_offset);
+                            }
+
+                            // Execute audio processing in-place on pre-allocated buffers.
+                            let process_res = if req.is_bus_mode {
+                                pl.process_bus_audio(buses)
+                            } else {
+                                pl.process_audio(flat)
+                            };
+                            if let Err(error) = process_res {
+                                return Err(match error {
+                                    crate::Error::NotProcessing => RealtimeIpcError::NotProcessing,
+                                    crate::Error::ProcessFailed(code) => {
+                                        RealtimeIpcError::ProcessFailed(code)
+                                    }
+                                    _ => RealtimeIpcError::HelperInternalError(-1),
+                                });
+                            }
+
+                            // Collect emitted MIDI events without unbounded growth.
+                            for ev in pl.take_output_events() {
+                                if let Some(encoded) = SharedMidiEvent::from_plugin_event(&ev) {
+                                    if resp.output_midi.len() < max_out_midi {
+                                        resp.output_midi.push(encoded);
+                                    } else {
+                                        resp.dropped_output_midi =
+                                            resp.dropped_output_midi.saturating_add(1);
+                                    }
+                                } else {
+                                    resp.dropped_output_midi =
+                                        resp.dropped_output_midi.saturating_add(1);
+                                }
+                            }
+
+                            // Optionally drain output parameter changes when requested.
+                            if req.flags & RT_FLAG_DRAIN_OUTPUT_PARAMS != 0 {
+                                for (id, value) in pl.get_parameter_changes() {
+                                    if resp.output_params.len() < max_out_params {
+                                        resp.output_params.push(SharedParamChange {
+                                            id,
+                                            sample_offset: 0,
+                                            value,
+                                        });
+                                    } else {
+                                        resp.dropped_output_params =
+                                            resp.dropped_output_params.saturating_add(1);
+                                    }
+                                }
+                            }
+
+                            Ok(())
+                        }) {
+                            ServerPollOutcome::Idle => server.wait_step(),
+                            ServerPollOutcome::Processed => {}
+                            ServerPollOutcome::Shutdown => break,
+                        }
+                    }
+                    server.detach();
+                })
+                .map_err(|e| format!("failed to spawn realtime IPC worker: {e}"))?;
+
+            Ok(Self {
+                stop,
+                thread: Some(thread),
+            })
+        }
+    }
+
+    #[cfg(feature = "process-isolation")]
+    impl Drop for RealtimeWorkerHandle {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Unified desktop helper control/GUI loop shared by macOS (AppKit), Windows (Win32),
+    /// and Linux (X11/XCB).
+    ///
+    /// Thread ownership invariants:
+    /// - **Main thread** owns platform UI initialization/event pumping, `Plugin` load/unload,
+    ///   `ControlLink`, `PluginWindow`, and realtime-transport worker lifecycle.
+    /// - **Stdin worker thread** reads JSON commands and owns `ProtocolChannel`. JSON audio
+    ///   commands (`Process`, `ProcessBuses`) execute directly on the stdin worker without
+    ///   waiting on the UI thread; all other commands forward to the main thread.
+    /// - **Realtime IPC worker thread** (optional, when attached) serves shared-memory audio
+    ///   blocks concurrently with the UI thread.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    mod desktop {
         use super::*;
-        use objc2::rc::Retained;
-        use objc2::{MainThreadMarker, MainThreadOnly};
-        use objc2_app_kit::{
-            NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEventMask, NSView,
-            NSWindow, NSWindowStyleMask,
-        };
-        use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
+        use crate::{ControlLink, PluginWindow};
         use std::sync::mpsc;
 
-        /// Entry point on macOS: spawn the stdin/command worker, then run the UI event pump on
-        /// this (main) thread. The already-claimed protocol channel moves to the worker, which
-        /// is the only thread that writes responses.
-        pub fn run(plugin: SharedPlugin, mut protocol: ProtocolChannel) {
-            let (control_tx, control_rx) = mpsc::sync_channel::<MainRequest>(1);
-            let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+        /// Editor window and control-link state owned exclusively by the helper's main/UI thread.
+        pub(super) struct HelperGuiState {
+            window: Option<PluginWindow>,
+            control_link: Option<ControlLink>,
+            plugin_name: String,
+            closed_by_user: bool,
+            last_size: (i32, i32),
+            can_resize: bool,
+        }
 
-            let worker = {
-                let plugin = plugin.clone();
-                std::thread::spawn(move || {
-                    let stdin = io::stdin();
-                    let mut sample_rate = 44100.0;
-                    let mut negotiated = false;
-                    for line in stdin.lock().lines() {
-                        let command = match parse_line(line, negotiated, &mut protocol) {
-                            ParseLineOutcome::Command(cmd) => cmd,
-                            ParseLineOutcome::Skip => continue,
-                            ParseLineOutcome::Exit => {
-                                let _ = shutdown_tx.send(());
-                                break;
-                            }
-                        };
-                        let command = match gate_command(command, &mut negotiated, &mut protocol) {
-                            GateAction::Proceed(cmd) => cmd,
-                            GateAction::Handled => continue,
-                            GateAction::Exit => {
-                                let _ = shutdown_tx.send(());
-                                break;
-                            }
-                        };
-                        if matches!(command, HostCommand::Shutdown) {
-                            eprintln!("Shutting down helper process");
+        impl HelperGuiState {
+            pub(super) fn new() -> Self {
+                Self {
+                    window: None,
+                    control_link: None,
+                    plugin_name: String::new(),
+                    closed_by_user: false,
+                    last_size: (800, 600),
+                    can_resize: false,
+                }
+            }
+
+            pub(super) fn is_open(&self) -> bool {
+                self.window.as_ref().is_some_and(PluginWindow::is_open)
+            }
+
+            pub(super) fn on_plugin_loaded(&mut self, plugin: &SharedPlugin) {
+                self.close();
+                self.control_link = None;
+                self.plugin_name.clear();
+                self.closed_by_user = false;
+                self.last_size = (800, 600);
+                self.can_resize = false;
+
+                if let Ok(active) = active_plugin(plugin) {
+                    if let Ok(guard) = active.lock() {
+                        self.control_link = guard.control_link();
+                        self.plugin_name = guard.info().name.clone();
+                    }
+                }
+            }
+
+            pub(super) fn on_plugin_unloaded(&mut self) {
+                self.close();
+                self.control_link = None;
+                self.plugin_name.clear();
+                self.closed_by_user = false;
+                self.can_resize = false;
+            }
+
+            pub(super) fn open(
+                &mut self,
+                plugin: &SharedPlugin,
+            ) -> std::result::Result<(i32, i32), String> {
+                let active = active_plugin(plugin)?;
+
+                // Close any existing window cleanly before opening a new one.
+                self.close();
+                self.closed_by_user = false;
+
+                let link_pair = self
+                    .control_link
+                    .clone()
+                    .map(|link| (link, self.plugin_name.clone()));
+                let mut window = PluginWindow::with_link(Arc::clone(&active), link_pair);
+                window.open().map_err(|e| e.to_string())?;
+
+                // Query the attached view's actual size and resizability without constructing
+                // a throwaway view.
+                let size = self
+                    .control_link
+                    .as_ref()
+                    .and_then(ControlLink::editor_size)
+                    .and_then(std::result::Result::ok)
+                    .or_else(|| {
+                        active
+                            .lock()
+                            .ok()
+                            .and_then(|p| p.attached_editor_size().ok().flatten())
+                    })
+                    .unwrap_or((800, 600));
+                let can_resize = active
+                    .lock()
+                    .ok()
+                    .and_then(|p| p.attached_editor_can_resize())
+                    .unwrap_or(false);
+
+                self.last_size = size;
+                self.can_resize = can_resize;
+                self.window = Some(window);
+                Ok(size)
+            }
+
+            pub(super) fn close(&mut self) {
+                if let Some(mut window) = self.window.take() {
+                    window.close();
+                }
+                self.closed_by_user = false;
+                self.can_resize = false;
+            }
+
+            pub(super) fn resize(
+                &mut self,
+                plugin: &SharedPlugin,
+                width: i32,
+                height: i32,
+            ) -> std::result::Result<(i32, i32), String> {
+                if !self.is_open() {
+                    return Err("Plugin editor is not open".to_string());
+                }
+                let active = active_plugin(plugin)?;
+                let mut guard = active
+                    .lock()
+                    .map_err(|_| "plugin lock poisoned".to_string())?;
+                let new_size = guard
+                    .resize_editor(width, height)
+                    .map_err(|e| e.to_string())?;
+                drop(guard);
+                self.last_size = new_size;
+                self.service();
+                Ok(new_size)
+            }
+
+            /// Service platform window events, Linux `IRunLoop` timers/fds, `ControlLink`
+            /// controller updates, and user-initiated close signaling (`WM_CLOSE` /
+            /// `WM_DELETE_WINDOW` / macOS close button) — all without holding the `Plugin`
+            /// audio lock.
+            pub(super) fn service(&mut self) {
+                if let Some(window) = self.window.as_ref() {
+                    let _ = window.service_platform_events();
+                }
+                if let Some(link) = self.control_link.as_ref() {
+                    link.service_run_loop();
+                    let _ = link.service();
+                    if self.window.is_some() {
+                        if let Some(Ok(size)) = link.editor_size() {
+                            self.last_size = size;
+                        }
+                    }
+                }
+                if self
+                    .window
+                    .as_ref()
+                    .is_some_and(PluginWindow::closed_by_user)
+                {
+                    if let Some(mut window) = self.window.take() {
+                        window.close();
+                    }
+                    self.closed_by_user = true;
+                    self.can_resize = false;
+                }
+            }
+
+            pub(super) fn query_state(&mut self) -> HostResponse {
+                self.service();
+                let is_open = self.is_open();
+                let (width, height) = if is_open { self.last_size } else { (0, 0) };
+                HostResponse::GuiState {
+                    is_open,
+                    closed_by_user: self.closed_by_user,
+                    width,
+                    height,
+                    can_resize: is_open && self.can_resize,
+                }
+            }
+        }
+
+        /// Platform hook called by the shared control dispatcher when an editor opens or is
+        /// focused on the main thread.
+        pub(super) trait PlatformUiHooks {
+            fn on_editor_opened(&mut self) {}
+            fn on_editor_focused(&mut self) {}
+        }
+
+        /// Dispatch one control/GUI request on the main thread.
+        pub(super) fn dispatch_control_request(
+            command: HostCommand,
+            plugin: &SharedPlugin,
+            gui: &mut HelperGuiState,
+            #[cfg(feature = "process-isolation")] rt_worker: &mut Option<RealtimeWorkerHandle>,
+            sample_rate: &mut f64,
+            hooks: &mut impl PlatformUiHooks,
+        ) -> HostResponse {
+            match command {
+                HostCommand::CreateGui => match gui.open(plugin) {
+                    Ok((width, height)) => {
+                        hooks.on_editor_opened();
+                        HostResponse::GuiCreated { width, height }
+                    }
+                    Err(message) => HostResponse::Error { message },
+                },
+                HostCommand::CloseGui => {
+                    gui.close();
+                    HostResponse::Success {
+                        message: "editor closed".to_string(),
+                    }
+                }
+                HostCommand::ResizeGui { width, height } => {
+                    match gui.resize(plugin, width, height) {
+                        Ok((width, height)) => HostResponse::GuiResized { width, height },
+                        Err(message) => HostResponse::Error { message },
+                    }
+                }
+                HostCommand::FocusGui => {
+                    if !gui.is_open() {
+                        HostResponse::Error {
+                            message: "Plugin editor is not open".to_string(),
+                        }
+                    } else {
+                        hooks.on_editor_focused();
+                        gui.service();
+                        HostResponse::Success {
+                            message: "editor focused".to_string(),
+                        }
+                    }
+                }
+                HostCommand::QueryGuiState | HostCommand::ServiceGui => gui.query_state(),
+                #[cfg(feature = "process-isolation")]
+                HostCommand::AttachRealtimeTransport {
+                    descriptor,
+                    config,
+                    generation,
+                } => {
+                    *rt_worker = None;
+                    match RealtimeWorkerHandle::attach(
+                        Arc::clone(plugin),
+                        descriptor,
+                        config,
+                        generation,
+                    ) {
+                        Ok(worker) => {
+                            *rt_worker = Some(worker);
+                            HostResponse::RealtimeTransportAttached { generation }
+                        }
+                        Err(message) => HostResponse::Error { message },
+                    }
+                }
+                #[cfg(feature = "process-isolation")]
+                HostCommand::DetachRealtimeTransport => {
+                    *rt_worker = None;
+                    HostResponse::Success {
+                        message: "realtime transport detached".to_string(),
+                    }
+                }
+                other => {
+                    let is_load = matches!(other, HostCommand::LoadPlugin { .. });
+                    let is_unload = matches!(other, HostCommand::UnloadPlugin);
+                    if is_load || is_unload {
+                        #[cfg(feature = "process-isolation")]
+                        {
+                            *rt_worker = None;
+                        }
+                        gui.on_plugin_unloaded();
+                    }
+                    let response = handle(other, plugin, sample_rate);
+                    if is_load && matches!(response, HostResponse::PluginInfo { .. }) {
+                        gui.on_plugin_loaded(plugin);
+                    }
+                    response
+                }
+            }
+        }
+
+        /// Spawn the stdin/protocol worker thread. JSON audio commands execute directly on this
+        /// thread; all other commands forward to `control_tx` on the main/UI thread.
+        pub(super) fn spawn_stdin_worker<F>(
+            plugin: SharedPlugin,
+            mut protocol: ProtocolChannel,
+            control_tx: mpsc::SyncSender<MainRequest>,
+            shutdown_tx: mpsc::Sender<()>,
+            wake_ui: F,
+        ) -> std::thread::JoinHandle<()>
+        where
+            F: Fn() + Send + 'static,
+        {
+            std::thread::spawn(move || {
+                let stdin = io::stdin();
+                let mut sample_rate = 44100.0;
+                let mut negotiated = false;
+                for line in stdin.lock().lines() {
+                    let command = match parse_line(line, negotiated, &mut protocol) {
+                        ParseLineOutcome::Command(cmd) => cmd,
+                        ParseLineOutcome::Skip => continue,
+                        ParseLineOutcome::Exit => {
                             let _ = shutdown_tx.send(());
+                            wake_ui();
                             break;
                         }
-                        let requested_sample_rate = match &command {
-                            HostCommand::LoadPlugin { sample_rate, .. }
-                            | HostCommand::Reconfigure { sample_rate, .. } => Some(*sample_rate),
-                            _ => None,
-                        };
-                        let response = if matches!(
-                            command,
-                            HostCommand::Process { .. } | HostCommand::ProcessBuses { .. }
-                        ) {
-                            handle(command, &plugin, &mut sample_rate)
-                        } else {
-                            let (reply, response) = mpsc::channel();
-                            if control_tx.send(MainRequest { command, reply }).is_err() {
-                                break;
-                            }
-                            match response.recv() {
-                                Ok(response) => response,
-                                Err(_) => break,
-                            }
-                        };
-                        if !matches!(response, HostResponse::Error { .. }) {
-                            if let Some(sr) = requested_sample_rate {
-                                sample_rate = sr;
-                            }
+                    };
+                    let command = match gate_command(command, &mut negotiated, &mut protocol) {
+                        GateAction::Proceed(cmd) => cmd,
+                        GateAction::Handled => continue,
+                        GateAction::Exit => {
+                            let _ = shutdown_tx.send(());
+                            wake_ui();
+                            break;
                         }
-                        respond(&mut protocol, &response);
-                    }
-                    let _ = shutdown_tx.send(());
-                })
-            };
-
-            run_event_loop(&plugin, &control_rx, &shutdown_rx);
-            let _ = worker.join();
-        }
-
-        fn run_event_loop(
-            plugin: &SharedPlugin,
-            control_rx: &mpsc::Receiver<MainRequest>,
-            shutdown_rx: &mpsc::Receiver<()>,
-        ) {
-            let mtm = MainThreadMarker::new().expect("helper UI loop must run on the main thread");
-            let app = NSApplication::sharedApplication(mtm);
-            app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-            app.finishLaunching();
-
-            let mut window: Option<Retained<NSWindow>> = None;
-            let mut sample_rate = 44100.0;
-
-            loop {
-                if shutdown_rx.try_recv().is_ok() {
-                    break;
-                }
-
-                for _ in 0..32 {
-                    let Ok(req) = control_rx.try_recv() else {
+                    };
+                    if matches!(command, HostCommand::Shutdown) {
+                        eprintln!("Shutting down helper process");
+                        let _ = shutdown_tx.send(());
+                        wake_ui();
                         break;
+                    }
+                    let requested_sample_rate = match &command {
+                        HostCommand::LoadPlugin { sample_rate, .. }
+                        | HostCommand::Reconfigure { sample_rate, .. } => Some(*sample_rate),
+                        _ => None,
                     };
-                    let response = match req.command {
-                        HostCommand::CreateGui => match open_editor_window(plugin, mtm, &app) {
-                            Ok((w, width, height)) => {
-                                window = Some(w);
-                                HostResponse::GuiCreated { width, height }
-                            }
-                            Err(e) => HostResponse::Error { message: e },
-                        },
-                        HostCommand::CloseGui => {
-                            close_editor_window(plugin, window.take());
-                            HostResponse::Success {
-                                message: "editor closed".into(),
-                            }
+                    let response = if matches!(
+                        command,
+                        HostCommand::Process { .. } | HostCommand::ProcessBuses { .. }
+                    ) {
+                        handle(command, &plugin, &mut sample_rate)
+                    } else {
+                        let (reply, response) = mpsc::channel();
+                        if control_tx.send(MainRequest { command, reply }).is_err() {
+                            break;
                         }
-                        command => {
-                            if matches!(command, HostCommand::LoadPlugin { .. }) {
-                                close_editor_window(plugin, window.take());
-                            }
-                            handle(command, plugin, &mut sample_rate)
+                        wake_ui();
+                        match response.recv() {
+                            Ok(response) => response,
+                            Err(_) => break,
                         }
                     };
-                    let _ = req.reply.send(response);
+                    if !matches!(response, HostResponse::Error { .. }) {
+                        if let Some(sr) = requested_sample_rate {
+                            sample_rate = sr;
+                        }
+                    }
+                    respond(&mut protocol, &response);
                 }
-
-                let until = NSDate::dateWithTimeIntervalSinceNow(0.02);
-                // SAFETY: called on the main thread (guaranteed by `MainThreadMarker`) against
-                // the initialized shared `NSApplication`.
-                while let Some(event) = unsafe {
-                    app.nextEventMatchingMask_untilDate_inMode_dequeue(
-                        NSEventMask::Any,
-                        Some(&until),
-                        NSDefaultRunLoopMode,
-                        true,
-                    )
-                } {
-                    app.sendEvent(&event);
-                }
-            }
-
-            close_editor_window(plugin, window.take());
+                let _ = shutdown_tx.send(());
+                wake_ui();
+            })
         }
 
-        fn open_editor_window(
-            plugin: &SharedPlugin,
-            mtm: MainThreadMarker,
-            app: &NSApplication,
-        ) -> std::result::Result<(Retained<NSWindow>, i32, i32), String> {
-            let mut guard = plugin
-                .lock()
-                .map_err(|_| "plugin lock poisoned".to_string())?;
-            let p = guard
-                .as_mut()
-                .ok_or_else(|| "No plugin loaded".to_string())?;
-            if !p.has_editor() {
-                return Err("Plugin does not have a GUI editor".to_string());
-            }
+        pub(super) fn run(plugin: SharedPlugin, protocol: ProtocolChannel) {
+            #[cfg(target_os = "macos")]
+            macos::run(plugin, protocol);
 
-            let (width, height) = p.get_editor_size().unwrap_or((800, 600));
-            let title = format!("{} - VST3", p.info().name);
+            #[cfg(target_os = "windows")]
+            windows::run(plugin, protocol);
 
-            let frame = NSRect::new(
-                NSPoint::new(120.0, 120.0),
-                NSSize::new(width as f64, height as f64),
-            );
-            let style = NSWindowStyleMask::Titled
-                | NSWindowStyleMask::Closable
-                | NSWindowStyleMask::Miniaturizable;
-            // SAFETY: standard AppKit window/view construction on the main thread.
-            let window = unsafe {
-                NSWindow::initWithContentRect_styleMask_backing_defer(
-                    NSWindow::alloc(mtm),
-                    frame,
-                    style,
-                    NSBackingStoreType::Buffered,
-                    false,
-                )
-            };
-            // SAFETY: standard AppKit setter on the main thread.
-            unsafe { window.setReleasedWhenClosed(false) };
-            window.setTitle(&NSString::from_str(&title));
-
-            let container = NSView::initWithFrame(
-                NSView::alloc(mtm),
-                NSRect::new(NSPoint::new(0.0, 0.0), frame.size),
-            );
-            if let Some(content) = window.contentView() {
-                content.addSubview(&container);
-            }
-
-            // SAFETY: `container` is a live NSView held by the window this function returns,
-            // which the helper keeps alive until it closes the editor.
-            let handle = unsafe {
-                crate::WindowHandle::from_nsview(
-                    Retained::as_ptr(&container) as *mut std::ffi::c_void
-                )
-            };
-            p.open_editor(handle).map_err(|e| e.to_string())?;
-
-            window.setContentSize(frame.size);
-            window.center();
-            window.makeKeyAndOrderFront(None);
-            app.activate();
-
-            Ok((window, width, height))
+            #[cfg(target_os = "linux")]
+            linux::run(plugin, protocol);
         }
 
-        fn close_editor_window(plugin: &SharedPlugin, window: Option<Retained<NSWindow>>) {
-            if let Ok(mut guard) = plugin.lock() {
-                if let Some(p) = guard.as_mut() {
-                    let _ = p.close_editor();
+        #[cfg(target_os = "macos")]
+        mod macos {
+            use super::*;
+            use objc2::MainThreadMarker;
+            use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEventMask};
+            use objc2_foundation::{NSDate, NSDefaultRunLoopMode};
+
+            struct MacHooks<'a> {
+                app: &'a NSApplication,
+            }
+
+            impl PlatformUiHooks for MacHooks<'_> {
+                fn on_editor_opened(&mut self) {
+                    self.app.activate();
+                }
+
+                fn on_editor_focused(&mut self) {
+                    self.app.activate();
                 }
             }
-            if let Some(w) = window {
-                w.close();
+
+            pub(super) fn run(plugin: SharedPlugin, protocol: ProtocolChannel) {
+                let (control_tx, control_rx) = mpsc::sync_channel::<MainRequest>(1);
+                let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+
+                let worker = spawn_stdin_worker(
+                    Arc::clone(&plugin),
+                    protocol,
+                    control_tx,
+                    shutdown_tx,
+                    || {},
+                );
+
+                let mtm =
+                    MainThreadMarker::new().expect("helper UI loop must run on the main thread");
+                let app = NSApplication::sharedApplication(mtm);
+                app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+                app.finishLaunching();
+
+                let mut gui = HelperGuiState::new();
+                #[cfg(feature = "process-isolation")]
+                let mut rt_worker: Option<RealtimeWorkerHandle> = None;
+                let mut sample_rate = 44100.0;
+                let mut hooks = MacHooks { app: &app };
+
+                loop {
+                    if shutdown_rx.try_recv().is_ok() {
+                        break;
+                    }
+
+                    for _ in 0..32 {
+                        let Ok(req) = control_rx.try_recv() else {
+                            break;
+                        };
+                        let response = dispatch_control_request(
+                            req.command,
+                            &plugin,
+                            &mut gui,
+                            #[cfg(feature = "process-isolation")]
+                            &mut rt_worker,
+                            &mut sample_rate,
+                            &mut hooks,
+                        );
+                        let _ = req.reply.send(response);
+                    }
+
+                    gui.service();
+
+                    let until = NSDate::dateWithTimeIntervalSinceNow(0.012);
+                    // SAFETY: called on the main thread (guaranteed by `MainThreadMarker`) against
+                    // the initialized shared `NSApplication`.
+                    while let Some(event) = unsafe {
+                        app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                            NSEventMask::Any,
+                            Some(&until),
+                            NSDefaultRunLoopMode,
+                            true,
+                        )
+                    } {
+                        app.sendEvent(&event);
+                    }
+                }
+
+                #[cfg(feature = "process-isolation")]
+                drop(rt_worker);
+                gui.on_plugin_unloaded();
+                if let Ok(mut guard) = plugin.lock() {
+                    *guard = None;
+                }
+                let _ = worker.join();
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        mod windows {
+            use super::*;
+            use winapi::shared::minwindef::{BOOL, LPARAM};
+            use winapi::shared::windef::HWND;
+            use winapi::shared::winerror::{S_FALSE, S_OK};
+            use winapi::um::handleapi::CloseHandle;
+            use winapi::um::ole2::OleInitialize;
+            use winapi::um::processthreadsapi::GetCurrentThreadId;
+            use winapi::um::synchapi::{CreateEventW, SetEvent};
+            use winapi::um::winnt::HANDLE;
+            use winapi::um::winuser::{
+                DispatchMessageW, EnumThreadWindows, IsWindowVisible, MsgWaitForMultipleObjects,
+                PeekMessageW, SetForegroundWindow, ShowWindow, TranslateMessage, MSG, PM_REMOVE,
+                QS_ALLINPUT, SW_SHOW,
+            };
+
+            #[link(name = "ole32")]
+            extern "system" {
+                fn OleUninitialize();
+            }
+
+            struct OleGuard {
+                initialized: bool,
+            }
+
+            impl OleGuard {
+                fn init() -> Self {
+                    // SAFETY: called once on the helper's main UI thread to initialize STA COM
+                    // and OLE drag-and-drop required by Windows VST3 plugin editors.
+                    let hr = unsafe { OleInitialize(std::ptr::null_mut()) };
+                    Self {
+                        initialized: hr == S_OK || hr == S_FALSE,
+                    }
+                }
+            }
+
+            impl Drop for OleGuard {
+                fn drop(&mut self) {
+                    if self.initialized {
+                        // SAFETY: pairs with the successful `OleInitialize` on this same thread.
+                        unsafe {
+                            OleUninitialize();
+                        }
+                    }
+                }
+            }
+
+            /// Wrapper around a Win32 auto-reset event handle used by the stdin worker to wake
+            /// `MsgWaitForMultipleObjects` immediately when a control request or shutdown arrives.
+            struct WinWakeEvent(HANDLE);
+
+            // SAFETY: Win32 event handles can be signaled from any thread via `SetEvent`.
+            unsafe impl Send for WinWakeEvent {}
+            unsafe impl Sync for WinWakeEvent {}
+
+            impl WinWakeEvent {
+                fn create() -> Option<Self> {
+                    // SAFETY: creates an unnamed auto-reset Win32 event owned by this process.
+                    let handle =
+                        unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null()) };
+                    (!handle.is_null()).then_some(Self(handle))
+                }
+
+                fn signal(&self) {
+                    // SAFETY: `self.0` is a live event handle kept alive until the worker joins.
+                    unsafe {
+                        let _ = SetEvent(self.0);
+                    }
+                }
+
+                fn raw(&self) -> HANDLE {
+                    self.0
+                }
+            }
+
+            impl Drop for WinWakeEvent {
+                fn drop(&mut self) {
+                    // SAFETY: closes the Win32 event handle created in `create()`.
+                    unsafe {
+                        let _ = CloseHandle(self.0);
+                    }
+                }
+            }
+
+            unsafe extern "system" fn focus_first_visible_window(
+                hwnd: HWND,
+                _lparam: LPARAM,
+            ) -> BOOL {
+                if IsWindowVisible(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_SHOW);
+                    SetForegroundWindow(hwnd);
+                    return 0; // Stop enumerating once focused.
+                }
+                1
+            }
+
+            struct WinHooks;
+
+            impl PlatformUiHooks for WinHooks {
+                fn on_editor_focused(&mut self) {
+                    // SAFETY: enumerates only windows owned by the helper's own UI thread;
+                    // holds no `Plugin` mutex across Win32 focus calls.
+                    unsafe {
+                        let tid = GetCurrentThreadId();
+                        EnumThreadWindows(tid, Some(focus_first_visible_window), 0);
+                    }
+                }
+            }
+
+            /// Pump a bounded batch of Win32 messages on the UI thread without holding any
+            /// `Plugin` lock, ensuring `TranslateMessage` routes keyboard input (`WM_CHAR`)
+            /// properly to hosted VST3 editors.
+            fn pump_win32_messages() {
+                // SAFETY: called on the UI thread with no `Plugin` lock held.
+                unsafe {
+                    let mut msg: MSG = std::mem::zeroed();
+                    for _ in 0..64 {
+                        if PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) == 0 {
+                            break;
+                        }
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+            }
+
+            pub(super) fn run(plugin: SharedPlugin, protocol: ProtocolChannel) {
+                let _ole = OleGuard::init();
+                let wake_event = WinWakeEvent::create().map(Arc::new);
+
+                let (control_tx, control_rx) = mpsc::sync_channel::<MainRequest>(1);
+                let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+
+                let worker_wake = wake_event.clone();
+                let worker = spawn_stdin_worker(
+                    Arc::clone(&plugin),
+                    protocol,
+                    control_tx,
+                    shutdown_tx,
+                    move || {
+                        if let Some(ref ev) = worker_wake {
+                            ev.signal();
+                        }
+                    },
+                );
+
+                let mut gui = HelperGuiState::new();
+                #[cfg(feature = "process-isolation")]
+                let mut rt_worker: Option<RealtimeWorkerHandle> = None;
+                let mut sample_rate = 44100.0;
+                let mut hooks = WinHooks;
+
+                loop {
+                    if shutdown_rx.try_recv().is_ok() {
+                        break;
+                    }
+
+                    for _ in 0..32 {
+                        let Ok(req) = control_rx.try_recv() else {
+                            break;
+                        };
+                        let response = dispatch_control_request(
+                            req.command,
+                            &plugin,
+                            &mut gui,
+                            #[cfg(feature = "process-isolation")]
+                            &mut rt_worker,
+                            &mut sample_rate,
+                            &mut hooks,
+                        );
+                        let _ = req.reply.send(response);
+                    }
+
+                    pump_win32_messages();
+                    gui.service();
+
+                    let wait_ms = if gui.is_open() { 10 } else { 25 };
+                    if let Some(ref ev) = wake_event {
+                        let handles = [ev.raw()];
+                        // SAFETY: `handles` holds one valid Win32 event handle owned by this thread.
+                        unsafe {
+                            MsgWaitForMultipleObjects(1, handles.as_ptr(), 0, wait_ms, QS_ALLINPUT);
+                        }
+                    } else {
+                        // SAFETY: waiting with 0 handles for `QS_ALLINPUT` is documented Win32 API.
+                        unsafe {
+                            MsgWaitForMultipleObjects(0, std::ptr::null(), 0, wait_ms, QS_ALLINPUT);
+                        }
+                    }
+                }
+
+                #[cfg(feature = "process-isolation")]
+                drop(rt_worker);
+                gui.on_plugin_unloaded();
+                pump_win32_messages();
+                if let Ok(mut guard) = plugin.lock() {
+                    *guard = None;
+                }
+                let _ = worker.join();
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        mod linux {
+            use super::*;
+            use std::time::Duration;
+
+            struct LinuxHooks;
+
+            impl PlatformUiHooks for LinuxHooks {}
+
+            pub(super) fn run(plugin: SharedPlugin, protocol: ProtocolChannel) {
+                let (control_tx, control_rx) = mpsc::sync_channel::<MainRequest>(1);
+                let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+
+                let worker = spawn_stdin_worker(
+                    Arc::clone(&plugin),
+                    protocol,
+                    control_tx,
+                    shutdown_tx,
+                    || {},
+                );
+
+                let mut gui = HelperGuiState::new();
+                #[cfg(feature = "process-isolation")]
+                let mut rt_worker: Option<RealtimeWorkerHandle> = None;
+                let mut sample_rate = 44100.0;
+                let mut hooks = LinuxHooks;
+
+                loop {
+                    if shutdown_rx.try_recv().is_ok() {
+                        break;
+                    }
+
+                    let tick = if gui.is_open() {
+                        Duration::from_millis(8)
+                    } else {
+                        Duration::from_millis(25)
+                    };
+
+                    match control_rx.recv_timeout(tick) {
+                        Ok(req) => {
+                            let response = dispatch_control_request(
+                                req.command,
+                                &plugin,
+                                &mut gui,
+                                #[cfg(feature = "process-isolation")]
+                                &mut rt_worker,
+                                &mut sample_rate,
+                                &mut hooks,
+                            );
+                            let _ = req.reply.send(response);
+
+                            // Drain any additional immediately queued control requests.
+                            for _ in 0..31 {
+                                let Ok(next_req) = control_rx.try_recv() else {
+                                    break;
+                                };
+                                let response = dispatch_control_request(
+                                    next_req.command,
+                                    &plugin,
+                                    &mut gui,
+                                    #[cfg(feature = "process-isolation")]
+                                    &mut rt_worker,
+                                    &mut sample_rate,
+                                    &mut hooks,
+                                );
+                                let _ = next_req.reply.send(response);
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+
+                    // Service X11/XCB events (WM_DELETE_WINDOW, XEmbed, resize), VST3 IRunLoop
+                    // timers/fds, and ControlLink updates without holding the audio plugin lock.
+                    gui.service();
+                }
+
+                #[cfg(feature = "process-isolation")]
+                drop(rt_worker);
+                gui.on_plugin_unloaded();
+                if let Ok(mut guard) = plugin.lock() {
+                    *guard = None;
+                }
+                let _ = worker.join();
             }
         }
     }
@@ -5370,6 +6218,99 @@ mod wire_tests {
                 assert_eq!(params[0].step_count, 2);
             }
             other => panic!("unexpected response variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gui_lifecycle_and_realtime_ipc_commands_round_trip_across_the_wire() {
+        let resize = HostCommand::ResizeGui {
+            width: 1024,
+            height: 768,
+        };
+        let json = serde_json::to_string(&resize).expect("serialize ResizeGui");
+        match serde_json::from_str::<HostCommand>(&json).expect("deserialize ResizeGui") {
+            HostCommand::ResizeGui { width, height } => assert_eq!((width, height), (1024, 768)),
+            other => panic!("ResizeGui changed variant: {other:?}"),
+        }
+
+        for cmd in [
+            HostCommand::FocusGui,
+            HostCommand::QueryGuiState,
+            HostCommand::ServiceGui,
+        ] {
+            let json = serde_json::to_string(&cmd).expect("serialize GUI cmd");
+            let decoded: HostCommand = serde_json::from_str(&json).expect("deserialize GUI cmd");
+            assert_eq!(
+                std::mem::discriminant(&decoded),
+                std::mem::discriminant(&cmd)
+            );
+        }
+
+        let gui_state = HostResponse::GuiState {
+            is_open: true,
+            closed_by_user: false,
+            width: 800,
+            height: 600,
+            can_resize: true,
+        };
+        let json = serde_json::to_string(&gui_state).expect("serialize GuiState");
+        match serde_json::from_str::<HostResponse>(&json).expect("deserialize GuiState") {
+            HostResponse::GuiState {
+                is_open,
+                closed_by_user,
+                width,
+                height,
+                can_resize,
+            } => {
+                assert!(is_open);
+                assert!(!closed_by_user);
+                assert_eq!((width, height), (800, 600));
+                assert!(can_resize);
+            }
+            other => panic!("GuiState changed variant: {other:?}"),
+        }
+
+        #[cfg(feature = "process-isolation")]
+        {
+            let attach = HostCommand::AttachRealtimeTransport {
+                descriptor: crate::realtime_ipc::RealtimeTransportDescriptor {
+                    mapping_name: "/tmp/vst3_rt_test.shm".to_string(),
+                    request_event_name: None,
+                    response_event_name: None,
+                    total_bytes: 4096,
+                },
+                config: crate::realtime_ipc::RealtimeTransportConfig::default(),
+                generation: 9,
+            };
+            let json = serde_json::to_string(&attach).expect("serialize AttachRealtimeTransport");
+            match serde_json::from_str::<HostCommand>(&json)
+                .expect("deserialize AttachRealtimeTransport")
+            {
+                HostCommand::AttachRealtimeTransport {
+                    descriptor,
+                    config,
+                    generation,
+                } => {
+                    assert_eq!(descriptor.mapping_name, "/tmp/vst3_rt_test.shm");
+                    assert_eq!(descriptor.total_bytes, 4096);
+                    assert_eq!(
+                        config,
+                        crate::realtime_ipc::RealtimeTransportConfig::default()
+                    );
+                    assert_eq!(generation, 9);
+                }
+                other => panic!("AttachRealtimeTransport changed variant: {other:?}"),
+            }
+
+            let attached = HostResponse::RealtimeTransportAttached { generation: 9 };
+            let json =
+                serde_json::to_string(&attached).expect("serialize RealtimeTransportAttached");
+            match serde_json::from_str::<HostResponse>(&json)
+                .expect("deserialize RealtimeTransportAttached")
+            {
+                HostResponse::RealtimeTransportAttached { generation } => assert_eq!(generation, 9),
+                other => panic!("RealtimeTransportAttached changed variant: {other:?}"),
+            }
         }
     }
 }

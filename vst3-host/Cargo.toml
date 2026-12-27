@@ -67,7 +67,19 @@ objc2-app-kit = { version = "0.3.2", features = [
 ] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-winapi = { version = "0.3", features = ["winuser", "windef", "libloaderapi", "processthreadsapi"] }
+winapi = { version = "0.3", features = [
+    "winuser",
+    "windef",
+    "libloaderapi",
+    "processthreadsapi",
+    "memoryapi",
+    "handleapi",
+    "winnt",
+    "synchapi",
+    "winbase",
+    "ole2",
+    "winerror",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # X11 plugin-editor window support (ported from the khremeviuc1004 fork). Requires

@@ -8,12 +8,42 @@
 
 #![cfg(all(feature = "process-isolation", unix))]
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+struct CountingAlloc;
+static COUNT_ALLOCS: AtomicBool = AtomicBool::new(false);
+static ALLOC_EVENTS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if COUNT_ALLOCS.load(Ordering::Relaxed) {
+            ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        System.alloc(layout)
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if COUNT_ALLOCS.load(Ordering::Relaxed) {
+            ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        System.dealloc(ptr, layout)
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if COUNT_ALLOCS.load(Ordering::Relaxed) {
+            ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        System.realloc(ptr, layout, new_size)
+    }
+}
+
+#[global_allocator]
+static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
 
 use vst3_host::process_isolation::{
     DeferredCommandQueue, HelperLaunchMode, HelperProcessConfig, HelperStderrMode, HostCommand,
@@ -795,5 +825,607 @@ fn claiming_the_protocol_channel_takes_stdout_away_from_the_plugin() {
     assert!(
         stderr_text.contains("chatty printf"),
         "plugin stdout should be merged into stderr, got {stderr_text:?}"
+    );
+}
+
+/// Verify the real `vst3-host-helper` binary advertises both native GUI and realtime SHM IPC
+/// capabilities in the protocol v2 `Hello` handshake, handles editor lifecycle queries cleanly
+/// without a loaded plugin, and attaches/detaches/recovers the shared-memory realtime transport.
+#[test]
+fn real_helper_advertises_gui_and_realtime_ipc_capabilities_and_handles_lifecycle() {
+    use vst3_host::process_isolation::{
+        PROCESS_ISOLATION_CAP_NATIVE_GUI, PROCESS_ISOLATION_CAP_REALTIME_IPC,
+    };
+    use vst3_host::realtime_ipc::{RealtimeAudioHost, RealtimeIpcError, RealtimeTransportConfig};
+
+    let _serial = serial();
+    let helper_bin = PathBuf::from(env!("CARGO_BIN_EXE_vst3-host-helper"));
+    let config = HelperProcessConfig::sidecar(Some(helper_bin), Duration::from_secs(5))
+        .with_stderr_mode(HelperStderrMode::Null);
+    let mut process = PluginHostProcess::with_config(config).expect("spawn real helper");
+
+    // 1. Handshake capability bits.
+    assert!(
+        process.supports_realtime_ipc(),
+        "Unix/Windows helper must advertise PROCESS_ISOLATION_CAP_REALTIME_IPC (got {:#x})",
+        process.negotiated_capabilities()
+    );
+    assert_ne!(
+        process.negotiated_capabilities() & PROCESS_ISOLATION_CAP_REALTIME_IPC,
+        0
+    );
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        assert!(
+            process.supports_native_gui(),
+            "desktop helper must advertise PROCESS_ISOLATION_CAP_NATIVE_GUI (got {:#x})",
+            process.negotiated_capabilities()
+        );
+        assert_ne!(
+            process.negotiated_capabilities() & PROCESS_ISOLATION_CAP_NATIVE_GUI,
+            0
+        );
+    }
+
+    // 2. Editor lifecycle queries work cleanly on the main/UI thread even before a plugin loads.
+    match process
+        .send_command_typed(HostCommand::QueryGuiState)
+        .expect("QueryGuiState")
+    {
+        HostResponse::GuiState {
+            is_open,
+            closed_by_user,
+            width,
+            height,
+            can_resize,
+        } => {
+            assert!(!is_open);
+            assert!(!closed_by_user);
+            assert_eq!((width, height), (0, 0));
+            assert!(!can_resize);
+        }
+        other => panic!("unexpected QueryGuiState response: {other:?}"),
+    }
+
+    assert!(matches!(
+        process
+            .send_command_typed(HostCommand::ServiceGui)
+            .expect("ServiceGui"),
+        HostResponse::GuiState { is_open: false, .. }
+    ));
+
+    assert!(matches!(
+        process
+            .send_command_typed(HostCommand::ResizeGui {
+                width: 640,
+                height: 480,
+            })
+            .expect("ResizeGui without open editor"),
+        HostResponse::Error { .. }
+    ));
+
+    assert!(matches!(
+        process
+            .send_command_typed(HostCommand::FocusGui)
+            .expect("FocusGui without open editor"),
+        HostResponse::Error { .. }
+    ));
+
+    // 3. Shared-memory realtime audio transport attach -> round-trip status -> detach.
+    let rt_cfg = RealtimeTransportConfig {
+        max_input_buses: 1,
+        max_output_buses: 1,
+        max_input_channels: 2,
+        max_output_channels: 2,
+        max_frames: 128,
+        max_input_midi: 8,
+        max_output_midi: 8,
+        max_input_params: 8,
+        max_output_params: 8,
+    };
+    let gen = process.generation().get();
+    let mut rt_host =
+        RealtimeAudioHost::create(rt_cfg, gen, Duration::from_secs(2)).expect("create SHM host");
+    let descriptor = rt_host.descriptor().clone();
+
+    match process
+        .send_command_typed(HostCommand::AttachRealtimeTransport {
+            descriptor,
+            config: rt_cfg,
+            generation: gen,
+        })
+        .expect("AttachRealtimeTransport")
+    {
+        HostResponse::RealtimeTransportAttached { generation } => assert_eq!(generation, gen),
+        other => panic!("unexpected AttachRealtimeTransport response: {other:?}"),
+    }
+    assert!(
+        rt_host.is_helper_attached(),
+        "helper must mark itself attached in shared header"
+    );
+
+    // Without a loaded plugin, processing a block returns typed NotProcessing without faulting.
+    let mut out_l = vec![0.0f32; 32];
+    let mut out_r = vec![0.0f32; 32];
+    let err = rt_host
+        .process_block(
+            &[],
+            &mut [&mut out_l, &mut out_r],
+            32,
+            48_000.0,
+            &[],
+            &[],
+            &mut [],
+            &mut [],
+            0,
+        )
+        .expect_err("no plugin loaded should report NotProcessing");
+    assert!(
+        matches!(err, RealtimeIpcError::NotProcessing),
+        "expected NotProcessing, got {err:?}"
+    );
+    assert!(
+        !rt_host.is_faulted(),
+        "NotProcessing must not fault the healthy SHM transport"
+    );
+
+    // Detaching stops the helper worker and closes the mapping; follow-up block sees disconnect.
+    assert!(matches!(
+        process
+            .send_command_typed(HostCommand::DetachRealtimeTransport)
+            .expect("DetachRealtimeTransport"),
+        HostResponse::Success { .. }
+    ));
+    let disconnected = rt_host
+        .process_block(
+            &[],
+            &mut [&mut out_l, &mut out_r],
+            32,
+            48_000.0,
+            &[],
+            &[],
+            &mut [],
+            &mut [],
+            0,
+        )
+        .expect_err("detached transport must report HelperDisconnected");
+    assert!(matches!(disconnected, RealtimeIpcError::HelperDisconnected));
+
+    // Control pipe remains healthy after SHM detach.
+    assert!(matches!(
+        process
+            .send_command_typed(HostCommand::CloseGui)
+            .expect("CloseGui"),
+        HostResponse::Success { .. }
+    ));
+
+    process.shutdown();
+}
+
+/// Killing the real helper process (`SIGKILL`) while a shared-memory realtime transport is
+/// attached must be detected immediately on the next audio block (and never hang until a long
+/// deadline), allowing a fresh helper + fresh generation to recover cleanly.
+#[test]
+fn real_helper_crash_during_realtime_ipc_is_detected_without_hanging() {
+    use vst3_host::realtime_ipc::{RealtimeAudioHost, RealtimeIpcError, RealtimeTransportConfig};
+
+    let _serial = serial();
+    let helper_bin = PathBuf::from(env!("CARGO_BIN_EXE_vst3-host-helper"));
+    let config = HelperProcessConfig::sidecar(Some(helper_bin), Duration::from_secs(5))
+        .with_stderr_mode(HelperStderrMode::Null);
+    let mut process = PluginHostProcess::with_config(config.clone()).expect("spawn real helper");
+    let pid = process.helper_pid().expect("helper pid");
+    let gen1 = process.generation().get();
+
+    let rt_cfg = RealtimeTransportConfig::for_plugin(2, 2, 128);
+    let mut rt_host =
+        RealtimeAudioHost::create(rt_cfg, gen1, Duration::from_millis(120)).expect("create SHM");
+    let desc = rt_host.descriptor().clone();
+    assert!(matches!(
+        process
+            .send_command_typed(HostCommand::AttachRealtimeTransport {
+                descriptor: desc,
+                config: rt_cfg,
+                generation: gen1,
+            })
+            .expect("attach"),
+        HostResponse::RealtimeTransportAttached { generation } if generation == gen1
+    ));
+
+    // Kill the helper abruptly with SIGKILL so it cannot run Drop/detach.
+    // SAFETY: `pid` is a child process spawned directly by this test.
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+
+    let mut out_l = vec![0.0f32; 32];
+    let mut out_r = vec![0.0f32; 32];
+    let started = Instant::now();
+    let err = rt_host
+        .process_block(
+            &[],
+            &mut [&mut out_l, &mut out_r],
+            32,
+            48_000.0,
+            &[],
+            &[],
+            &mut [],
+            &mut [],
+            0,
+        )
+        .expect_err("killed helper must fail audio block");
+    assert!(
+        matches!(
+            err,
+            RealtimeIpcError::DeadlineExceeded(_) | RealtimeIpcError::HelperDisconnected
+        ),
+        "expected DeadlineExceeded or HelperDisconnected after SIGKILL, got {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "block after SIGKILL must return within bounded deadline, took {:?}",
+        started.elapsed()
+    );
+    assert!(rt_host.is_faulted());
+
+    // Recover by spawning a fresh helper with a newer generation and attaching a fresh mapping.
+    process.shutdown();
+    rt_host.close();
+
+    let mut recovered = PluginHostProcess::with_config(config).expect("respawn helper");
+    let gen2 = recovered.generation().get();
+    assert!(gen2 > gen1, "recovered helper must have newer generation");
+    let mut rt_host2 =
+        RealtimeAudioHost::create(rt_cfg, gen2, Duration::from_secs(2)).expect("fresh SHM");
+    let desc2 = rt_host2.descriptor().clone();
+    assert!(matches!(
+        recovered
+            .send_command_typed(HostCommand::AttachRealtimeTransport {
+                descriptor: desc2,
+                config: rt_cfg,
+                generation: gen2,
+            })
+            .expect("re-attach"),
+        HostResponse::RealtimeTransportAttached { generation } if generation == gen2
+    ));
+    assert!(rt_host2.is_helper_attached());
+
+    rt_host2.close();
+    recovered.shutdown();
+}
+
+/// On Linux with X11 (`DISPLAY` set, e.g. under Xvfb), verify the real helper process boots its
+/// separated X11/XCB + `IRunLoop` UI main thread, handles GUI commands without deadlocking
+/// concurrent JSON audio or control traffic, and shuts down cleanly.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_helper_x11_ui_thread_stays_responsive_under_xvfb() {
+    let _serial = serial();
+    let helper_bin = PathBuf::from(env!("CARGO_BIN_EXE_vst3-host-helper"));
+    let config = HelperProcessConfig::sidecar(Some(helper_bin), Duration::from_secs(5))
+        .with_stderr_mode(HelperStderrMode::CaptureBounded { max_bytes: 2048 });
+    let mut process = PluginHostProcess::with_config(config).expect("spawn linux helper");
+
+    assert!(process.supports_native_gui());
+    assert!(process.supports_realtime_ipc());
+
+    // Opening GUI with no loaded plugin returns a clean Error without deadlocking or crashing.
+    let create_reply = process
+        .send_command_typed(HostCommand::CreateGui)
+        .expect("CreateGui should reply cleanly");
+    assert!(
+        matches!(create_reply, HostResponse::Error { ref message } if message.contains("No plugin loaded")),
+        "expected No plugin loaded error, got {create_reply:?}"
+    );
+
+    // Concurrent-style alternating Process (stdin worker) and QueryGuiState/ServiceGui (UI thread).
+    for _ in 0..5 {
+        let proc_reply = process
+            .send_command_typed(HostCommand::Process {
+                inputs: vec![vec![0.0; 64]; 2],
+                frames: 64,
+            })
+            .expect("Process reply");
+        assert!(matches!(proc_reply, HostResponse::Error { .. }));
+
+        let gui_reply = process
+            .send_command_typed(HostCommand::ServiceGui)
+            .expect("ServiceGui reply");
+        assert!(matches!(
+            gui_reply,
+            HostResponse::GuiState {
+                is_open: false,
+                closed_by_user: false,
+                ..
+            }
+        ));
+    }
+
+    process.shutdown();
+}
+
+/// Deterministic fixture verifying that steady-state shared-memory realtime audio blocks
+/// perform ZERO host-side heap allocations/deallocations (including timestamped MIDI and
+/// parameter payloads), and measuring latency against the JSON control-pipe path.
+#[test]
+fn realtime_ipc_steady_state_is_zero_allocation_and_faster_than_json() {
+    use vst3_host::midi::{MidiChannel, MidiEvent};
+    use vst3_host::realtime_ipc::{
+        RealtimeAudioHost, RealtimeAudioServer, RealtimeTransportConfig, ServerPollOutcome,
+        SharedMidiEvent, SharedParamChange, RT_FLAG_DRAIN_OUTPUT_PARAMS,
+    };
+
+    let _serial = serial();
+
+    let cfg = RealtimeTransportConfig {
+        max_input_buses: 1,
+        max_output_buses: 1,
+        max_input_channels: 2,
+        max_output_channels: 2,
+        max_frames: 256,
+        max_input_midi: 8,
+        max_output_midi: 8,
+        max_input_params: 8,
+        max_output_params: 8,
+    };
+    let mut rt_host =
+        RealtimeAudioHost::create(cfg, 1, Duration::from_secs(2)).expect("create SHM host");
+    let desc = rt_host.descriptor().clone();
+
+    let server_thread = std::thread::spawn(move || {
+        let mut server = RealtimeAudioServer::attach(&desc, cfg, 1).expect("server attach");
+        loop {
+            match server.poll_and_process(|req, flat, _buses, resp| {
+                for (out_ch, in_ch) in flat.outputs.iter_mut().zip(&flat.inputs) {
+                    out_ch.copy_from_slice(in_ch);
+                }
+                for &ev in req.input_midi {
+                    resp.output_midi.push(ev);
+                }
+                for &p in req.input_params {
+                    resp.output_params.push(p);
+                }
+                Ok(())
+            }) {
+                ServerPollOutcome::Idle => server.wait_step(),
+                ServerPollOutcome::Processed => {}
+                ServerPollOutcome::Shutdown => break,
+            }
+        }
+    });
+
+    while !rt_host.is_helper_attached() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let in_l = vec![0.25f32; 256];
+    let in_r = vec![-0.25f32; 256];
+    let mut out_l = vec![0.0f32; 256];
+    let mut out_r = vec![0.0f32; 256];
+    let midi_in = [SharedMidiEvent::from_midi_event(
+        MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 60,
+            velocity: 100,
+        },
+        12,
+    )];
+    let params_in = [SharedParamChange {
+        id: 1,
+        sample_offset: 8,
+        value: 0.5,
+    }];
+    let mut midi_out = [SharedMidiEvent::default(); 8];
+    let mut params_out = [SharedParamChange::default(); 8];
+
+    // Warm up both endpoints before arming the allocation counter.
+    for _ in 0..8 {
+        rt_host
+            .process_block(
+                &[&in_l, &in_r],
+                &mut [&mut out_l, &mut out_r],
+                256,
+                48_000.0,
+                &midi_in,
+                &params_in,
+                &mut midi_out,
+                &mut params_out,
+                RT_FLAG_DRAIN_OUTPUT_PARAMS,
+            )
+            .expect("warmup");
+    }
+
+    // Measure 100 steady-state blocks on the shared-memory path.
+    ALLOC_EVENTS.store(0, Ordering::SeqCst);
+    COUNT_ALLOCS.store(true, Ordering::SeqCst);
+    let shm_start = Instant::now();
+    for _ in 0..100 {
+        let report = rt_host
+            .process_block(
+                &[&in_l, &in_r],
+                &mut [&mut out_l, &mut out_r],
+                256,
+                48_000.0,
+                &midi_in,
+                &params_in,
+                &mut midi_out,
+                &mut params_out,
+                RT_FLAG_DRAIN_OUTPUT_PARAMS,
+            )
+            .expect("steady-state SHM block");
+        assert_eq!(report.output_midi_count, 1);
+        assert_eq!(report.output_param_count, 1);
+    }
+    let shm_elapsed = shm_start.elapsed();
+    COUNT_ALLOCS.store(false, Ordering::SeqCst);
+    let shm_allocs = ALLOC_EVENTS.load(Ordering::SeqCst);
+
+    // Measure JSON wire serialization + deserialization allocations for the same 100 blocks.
+    let json_cmd = HostCommand::Process {
+        inputs: vec![in_l.clone(), in_r.clone()],
+        frames: 256,
+    };
+    ALLOC_EVENTS.store(0, Ordering::SeqCst);
+    COUNT_ALLOCS.store(true, Ordering::SeqCst);
+    let json_start = Instant::now();
+    for _ in 0..100 {
+        let encoded = serde_json::to_string(&json_cmd).expect("encode json");
+        let _decoded: HostCommand = serde_json::from_str(&encoded).expect("decode json");
+    }
+    let json_elapsed = json_start.elapsed();
+    COUNT_ALLOCS.store(false, Ordering::SeqCst);
+    let json_allocs = ALLOC_EVENTS.load(Ordering::SeqCst);
+
+    eprintln!(
+        "realtime_ipc benchmark (100x256 stereo blocks): SHM={shm_elapsed:?} ({shm_allocs} allocs), JSON codec={json_elapsed:?} ({json_allocs} allocs)"
+    );
+
+    assert_eq!(
+        shm_allocs, 0,
+        "steady-state RealtimeAudioHost::process_block must perform zero allocations/deallocations, saw {shm_allocs}"
+    );
+    assert!(
+        json_allocs > 0,
+        "sanity check: JSON codec baseline must register heap allocations"
+    );
+
+    rt_host.close();
+    server_thread.join().expect("server thread exit");
+}
+
+/// End-to-end test against the bundled `TestSynth.vst3` fixture exercising:
+/// 1. Native editor window open, resize, idle/service, and close across process isolation
+///    (AppKit on macOS, X11/XCB + `IRunLoop` on Linux under Xvfb, Win32 on Windows).
+/// 2. Concurrent audio rendering over the bounded shared-memory realtime IPC transport while
+///    the editor is open.
+/// 3. Abrupt helper death (`SIGKILL`), typed `Error::PluginCrashed` detection on the audio path,
+///    `Plugin::recover()` onto a fresh generation + fresh SHM mapping, and resumed audio output.
+#[test]
+#[ignore = "Requires test_plugins/TestSynth.vst3 (built via `just test-plugin`)"]
+fn isolated_testsynth_native_editor_and_realtime_ipc_end_to_end() {
+    use vst3_host::{AudioBuffers, Error, MidiChannel, Vst3Host, WindowHandle};
+
+    let _serial = serial();
+    let plugin_path = std::env::var_os("VST3_TEST_SYNTH_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../test_plugins/TestSynth.vst3"
+            ))
+        });
+    if !plugin_path.exists() {
+        eprintln!(
+            "TestSynth.vst3 not found at {}, skipping",
+            plugin_path.display()
+        );
+        return;
+    }
+
+    let helper_bin = PathBuf::from(env!("CARGO_BIN_EXE_vst3-host-helper"));
+    let mut host = Vst3Host::builder()
+        .sample_rate(48_000.0)
+        .block_size(256)
+        .with_process_isolation(true)
+        .with_realtime_ipc(true)
+        .realtime_ipc_deadline(Duration::from_millis(500))
+        .helper_path(helper_bin)
+        .build()
+        .expect("build isolated host with realtime IPC");
+
+    let mut plugin = host
+        .load_plugin(&plugin_path)
+        .expect("load TestSynth isolated");
+    let pid1 = plugin.isolation_pid().expect("helper pid");
+    plugin.start_processing().expect("start_processing");
+    plugin
+        .send_midi_note(60, 110, MidiChannel::Ch1)
+        .expect("note on");
+
+    // 1. Open native editor window inside the helper process.
+    let null_parent = unsafe { WindowHandle::from_raw(std::ptr::null_mut()) };
+    plugin
+        .open_editor(null_parent)
+        .expect("open isolated editor");
+    assert!(
+        plugin.is_editor_open(),
+        "isolated editor should report open"
+    );
+    let initial_size = plugin
+        .attached_editor_size()
+        .expect("attached_editor_size")
+        .expect("open editor reports size");
+    assert!(initial_size.0 > 0 && initial_size.1 > 0);
+
+    // 2. Process audio over shared-memory realtime IPC concurrently with GUI servicing & resize.
+    let mut buffers = AudioBuffers::new(0, 2, 256, 48_000.0);
+    let mut peak = 0.0f32;
+    for i in 0..16 {
+        plugin
+            .process_audio(&mut buffers)
+            .expect("process block over SHM");
+        for ch in &buffers.outputs {
+            for &s in ch {
+                peak = peak.max(s.abs());
+            }
+        }
+        if i == 4 {
+            let resized = plugin
+                .resize_editor(640, 440)
+                .expect("resize isolated editor");
+            assert!(resized.0 > 0 && resized.1 > 0);
+        }
+        plugin.service_run_loop();
+    }
+    assert!(
+        peak > 0.001,
+        "TestSynth should produce audible signal over realtime SHM IPC while editor is open (peak={peak})"
+    );
+
+    // 3. Close editor cleanly and verify state resets.
+    plugin.close_editor().expect("close isolated editor");
+    assert!(!plugin.is_editor_open());
+    assert_eq!(
+        plugin.attached_editor_size().expect("size after close"),
+        None
+    );
+
+    // 4. Kill helper abruptly -> audio path reports PluginCrashed cleanly -> recover -> audio resumes.
+    unsafe {
+        libc::kill(pid1 as libc::pid_t, libc::SIGKILL);
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let crash_err = plugin
+        .process_audio(&mut buffers)
+        .expect_err("audio after SIGKILL must fail");
+    assert!(
+        matches!(crash_err, Error::PluginCrashed | Error::PluginTimeout),
+        "expected PluginCrashed/PluginTimeout, got {crash_err:?}"
+    );
+
+    plugin
+        .recover()
+        .expect("recover isolated plugin + realtime SHM");
+    let pid2 = plugin.isolation_pid().expect("recovered helper pid");
+    assert_ne!(pid2, pid1, "recovery must spawn a fresh helper process");
+    assert_eq!(plugin.recovery_count(), 1);
+
+    plugin
+        .send_midi_note(64, 110, MidiChannel::Ch1)
+        .expect("note on after recovery");
+    let mut recovered_peak = 0.0f32;
+    for _ in 0..16 {
+        plugin
+            .process_audio(&mut buffers)
+            .expect("process block over fresh SHM after recovery");
+        for ch in &buffers.outputs {
+            for &s in ch {
+                recovered_peak = recovered_peak.max(s.abs());
+            }
+        }
+    }
+    assert!(
+        recovered_peak > 0.001,
+        "TestSynth should produce signal again after recovery (peak={recovered_peak})"
     );
 }

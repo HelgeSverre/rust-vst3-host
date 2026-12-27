@@ -89,6 +89,15 @@ pub struct Vst3Host {
     pub(crate) connection_policy: ConnectionPolicy,
     /// Policy controlling whether speculative `createView` editor probing runs during load/discovery.
     pub(crate) editor_probe_policy: EditorProbePolicy,
+    /// Opt-in bounded shared-memory realtime audio transport for isolated plugins.
+    #[cfg(feature = "process-isolation")]
+    pub(crate) use_realtime_ipc: bool,
+    /// Optional explicit shared-memory realtime transport capacity configuration.
+    #[cfg(feature = "process-isolation")]
+    pub(crate) realtime_ipc_config: Option<crate::realtime_ipc::RealtimeTransportConfig>,
+    /// Per-block deadline for shared-memory realtime audio transport.
+    #[cfg(feature = "process-isolation")]
+    pub(crate) realtime_ipc_deadline: std::time::Duration,
 }
 
 impl Vst3Host {
@@ -462,7 +471,8 @@ impl Vst3Host {
         };
 
         // Create the isolated plugin implementation
-        let plugin_impl = crate::internal::isolated_plugin_impl::IsolatedPluginImpl::new(
+        #[allow(unused_mut)]
+        let mut plugin_impl = crate::internal::isolated_plugin_impl::IsolatedPluginImpl::new(
             process,
             loaded_info.clone(),
             self.config.sample_rate,
@@ -475,6 +485,18 @@ impl Vst3Host {
             self.auto_recover_plugins,
             self.auto_recover_max_retries,
         );
+
+        #[cfg(feature = "process-isolation")]
+        if self.use_realtime_ipc {
+            let rt_config = self.realtime_ipc_config.unwrap_or_else(|| {
+                crate::realtime_ipc::RealtimeTransportConfig::for_plugin(
+                    self.config.input_channels,
+                    output_channels,
+                    self.config.block_size,
+                )
+            });
+            let _ = plugin_impl.enable_realtime_ipc(rt_config, self.realtime_ipc_deadline)?;
+        }
 
         let plugin = Plugin {
             info: loaded_info,
@@ -529,6 +551,12 @@ impl Default for Vst3Host {
             probe_timeout: crate::discovery::DEFAULT_PROBE_TIMEOUT,
             connection_policy: ConnectionPolicy::Proxy,
             editor_probe_policy: EditorProbePolicy::ProbeOnLoad,
+            #[cfg(feature = "process-isolation")]
+            use_realtime_ipc: false,
+            #[cfg(feature = "process-isolation")]
+            realtime_ipc_config: None,
+            #[cfg(feature = "process-isolation")]
+            realtime_ipc_deadline: crate::realtime_ipc::DEFAULT_RT_BLOCK_DEADLINE,
         }
     }
 }
@@ -553,6 +581,12 @@ pub struct Vst3HostBuilder {
     probe_timeout: Option<std::time::Duration>,
     connection_policy: ConnectionPolicy,
     editor_probe_policy: EditorProbePolicy,
+    #[cfg(feature = "process-isolation")]
+    use_realtime_ipc: bool,
+    #[cfg(feature = "process-isolation")]
+    realtime_ipc_config: Option<crate::realtime_ipc::RealtimeTransportConfig>,
+    #[cfg(feature = "process-isolation")]
+    realtime_ipc_deadline: Option<std::time::Duration>,
 }
 
 impl Vst3HostBuilder {
@@ -606,6 +640,39 @@ impl Vst3HostBuilder {
     /// Enable or disable process isolation for plugin loading
     pub fn with_process_isolation(mut self, enabled: bool) -> Self {
         self.use_process_isolation = enabled;
+        self
+    }
+
+    /// Opt into the bounded shared-memory realtime audio transport for process-isolated
+    /// plugins (Unix and Windows; unsupported platforms or helpers automatically retain the
+    /// JSON control-pipe audio fallback).
+    ///
+    /// Requires the `process-isolation` feature.
+    #[cfg(feature = "process-isolation")]
+    pub fn with_realtime_ipc(mut self, enabled: bool) -> Self {
+        self.use_realtime_ipc = enabled;
+        self
+    }
+
+    /// Configure explicit fixed-shape capacity limits for the shared-memory realtime audio
+    /// transport and enable it for process-isolated plugin loads.
+    ///
+    /// Validated against the crate's hard ceilings in [`Self::build`].
+    #[cfg(feature = "process-isolation")]
+    pub fn realtime_ipc_config(
+        mut self,
+        config: crate::realtime_ipc::RealtimeTransportConfig,
+    ) -> Self {
+        self.use_realtime_ipc = true;
+        self.realtime_ipc_config = Some(config);
+        self
+    }
+
+    /// Override the per-block deadline for shared-memory realtime audio transport (defaults to
+    /// [`DEFAULT_RT_BLOCK_DEADLINE`](crate::DEFAULT_RT_BLOCK_DEADLINE)).
+    #[cfg(feature = "process-isolation")]
+    pub fn realtime_ipc_deadline(mut self, deadline: std::time::Duration) -> Self {
+        self.realtime_ipc_deadline = Some(deadline);
         self
     }
 
@@ -826,6 +893,12 @@ impl Vst3HostBuilder {
         let slow_command_timeout = self
             .slow_command_timeout
             .unwrap_or(crate::process_isolation::DEFAULT_SLOW_COMMAND_TIMEOUT);
+        #[cfg(feature = "process-isolation")]
+        if let Some(ref rt_cfg) = self.realtime_ipc_config {
+            rt_cfg
+                .validate()
+                .map_err(|e| Error::InvalidParameter(e.to_string()))?;
+        }
         Ok(Vst3Host {
             config: self.config,
             custom_paths: self.custom_paths,
@@ -843,6 +916,14 @@ impl Vst3HostBuilder {
                 .unwrap_or(crate::discovery::DEFAULT_PROBE_TIMEOUT),
             connection_policy: self.connection_policy,
             editor_probe_policy: self.editor_probe_policy,
+            #[cfg(feature = "process-isolation")]
+            use_realtime_ipc: self.use_realtime_ipc,
+            #[cfg(feature = "process-isolation")]
+            realtime_ipc_config: self.realtime_ipc_config,
+            #[cfg(feature = "process-isolation")]
+            realtime_ipc_deadline: self
+                .realtime_ipc_deadline
+                .unwrap_or(crate::realtime_ipc::DEFAULT_RT_BLOCK_DEADLINE),
         })
     }
 }

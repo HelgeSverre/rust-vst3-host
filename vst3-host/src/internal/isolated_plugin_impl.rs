@@ -59,17 +59,38 @@ pub struct IsolatedPluginImpl {
     is_processing: bool,
     /// Whether the plugin has an open editor (cleared automatically on helper replacement).
     has_open_editor: AtomicBool,
-    /// Editor size reported by the helper when the GUI was created (cleared on replacement).
+    /// Whether the user closed the helper-owned editor window via the OS close button.
+    editor_closed_by_user: AtomicBool,
+    /// Editor size reported by the helper when the GUI was created/resized (cleared on replacement).
     editor_size: Mutex<Option<(i32, i32)>>,
+    /// Whether the attached helper editor reports resize support (cleared on replacement).
+    editor_can_resize: Mutex<Option<bool>>,
     /// Total output audio channels (reported by the helper's introspection).
     output_channels: usize,
     /// MIDI the plugin has emitted across the boundary, buffered for the host to poll
-    /// (mirrors PluginImpl::output_midi). Capped to bound growth if never read, and cleared
-    /// whenever the helper is replaced so stale events cannot leak across recovery.
+    /// (mirrors PluginImpl::output_midi). Pre-allocated to [`MAX_OUTPUT_MIDI`] so pushing
+    /// inline events from the shared-memory realtime audio path performs zero allocations.
     output_events: Mutex<Vec<PluginEvent>>,
     /// Helper spawn configuration (launch mode, private args, timeouts, stderr mode) reused
     /// verbatim when respawning after a crash.
     helper_config: HelperProcessConfig,
+    /// Optional fixed-shape shared-memory realtime audio transport configuration (re-attached
+    /// on post-crash recovery when enabled).
+    #[cfg(feature = "process-isolation")]
+    realtime_ipc_config: Option<crate::realtime_ipc::RealtimeTransportConfig>,
+    /// Per-block deadline for shared-memory realtime audio transport.
+    #[cfg(feature = "process-isolation")]
+    realtime_ipc_deadline: Duration,
+    /// Active shared-memory realtime audio transport client, if negotiated with the helper.
+    #[cfg(feature = "process-isolation")]
+    realtime_host: Mutex<Option<crate::realtime_ipc::RealtimeAudioHost>>,
+    /// Pre-allocated scratch buffer for output MIDI events decoded from shared memory on the
+    /// audio callback hot path (zero allocations per block).
+    #[cfg(feature = "process-isolation")]
+    rt_output_midi_scratch: Vec<crate::realtime_ipc::SharedMidiEvent>,
+    /// Pre-allocated scratch buffer for output parameter changes decoded from shared memory.
+    #[cfg(feature = "process-isolation")]
+    rt_output_param_scratch: Vec<crate::realtime_ipc::SharedParamChange>,
     /// When true, a crashed/hung helper is transparently respawned+reloaded and the command
     /// retried (on the control plane only — never on the audio-thread `process()` path).
     auto_recover: bool,
@@ -136,10 +157,22 @@ impl IsolatedPluginImpl {
             deferred_panic_generation: Mutex::new(None),
             is_processing: false,
             has_open_editor: AtomicBool::new(false),
+            editor_closed_by_user: AtomicBool::new(false),
             editor_size: Mutex::new(None),
+            editor_can_resize: Mutex::new(None),
             output_channels,
-            output_events: Mutex::new(Vec::new()),
+            output_events: Mutex::new(Vec::with_capacity(MAX_OUTPUT_MIDI)),
             helper_config,
+            #[cfg(feature = "process-isolation")]
+            realtime_ipc_config: None,
+            #[cfg(feature = "process-isolation")]
+            realtime_ipc_deadline: crate::realtime_ipc::DEFAULT_RT_BLOCK_DEADLINE,
+            #[cfg(feature = "process-isolation")]
+            realtime_host: Mutex::new(None),
+            #[cfg(feature = "process-isolation")]
+            rt_output_midi_scratch: Vec::new(),
+            #[cfg(feature = "process-isolation")]
+            rt_output_param_scratch: Vec::new(),
             auto_recover,
             auto_recover_max_retries,
             recovery_count: AtomicU64::new(0),
@@ -153,6 +186,151 @@ impl IsolatedPluginImpl {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn generation(&self) -> HelperGeneration {
         HelperGeneration::from_raw(self.generation.load(Ordering::Acquire))
+    }
+
+    /// Enable and negotiate the bounded shared-memory realtime audio transport with the helper.
+    ///
+    /// Returns `Ok(true)` when shared-memory transport is active, or `Ok(false)` when the helper
+    /// or platform does not support it (cleanly retaining the JSON pipe fallback).
+    #[cfg(feature = "process-isolation")]
+    pub(crate) fn enable_realtime_ipc(
+        &mut self,
+        config: crate::realtime_ipc::RealtimeTransportConfig,
+        deadline: Duration,
+    ) -> Result<bool> {
+        let layout = config
+            .validate()
+            .map_err(|e| Error::InvalidParameter(e.to_string()))?;
+        self.realtime_ipc_config = Some(config);
+        self.realtime_ipc_deadline = deadline;
+        self.rt_output_midi_scratch
+            .resize(layout.config.max_output_midi as usize, Default::default());
+        self.rt_output_param_scratch
+            .resize(layout.config.max_output_params as usize, Default::default());
+
+        let mut process = self
+            .process
+            .lock()
+            .map_err(|e| Error::Other(format!("Failed to lock process: {e}")))?;
+        let attached = Self::negotiate_realtime_transport(&mut process, config, deadline);
+        drop(process);
+
+        let is_active = attached.is_some();
+        if let Ok(mut slot) = self.realtime_host.lock() {
+            *slot = attached;
+        }
+        Ok(is_active)
+    }
+
+    /// Returns `true` when the shared-memory realtime audio transport is currently attached and
+    /// healthy.
+    #[cfg(all(test, feature = "process-isolation"))]
+    pub(crate) fn is_realtime_ipc_active(&self) -> bool {
+        self.realtime_host
+            .lock()
+            .ok()
+            .is_some_and(|slot| slot.as_ref().is_some_and(|rt| !rt.is_faulted()))
+    }
+
+    #[cfg(feature = "process-isolation")]
+    fn negotiate_realtime_transport(
+        process: &mut PluginHostProcess,
+        config: crate::realtime_ipc::RealtimeTransportConfig,
+        deadline: Duration,
+    ) -> Option<crate::realtime_ipc::RealtimeAudioHost> {
+        if !crate::realtime_ipc::is_supported_platform() || !process.supports_realtime_ipc() {
+            log::debug!("isolation: realtime SHM IPC unavailable; keeping JSON audio transport");
+            return None;
+        }
+        let generation = process.generation().get();
+        let mut rt_host =
+            match crate::realtime_ipc::RealtimeAudioHost::create(config, generation, deadline) {
+                Ok(host) => host,
+                Err(err) => {
+                    log::warn!(
+                    "isolation: failed to initialize shared-memory realtime transport ({err}); \
+                     falling back to JSON audio transport"
+                );
+                    return None;
+                }
+            };
+        rt_host.set_helper_eof_flag(process.liveness_eof_flag());
+        let descriptor = rt_host.descriptor().clone();
+        match process.send_command_typed(HostCommand::AttachRealtimeTransport {
+            descriptor,
+            config,
+            generation,
+        }) {
+            Ok(HostResponse::RealtimeTransportAttached {
+                generation: ack_gen,
+            }) if ack_gen == generation => Some(rt_host),
+            Ok(other) => {
+                log::warn!(
+                    "isolation: helper declined realtime SHM transport ({other:?}); \
+                     falling back to JSON audio transport"
+                );
+                rt_host.close();
+                None
+            }
+            Err(err) => {
+                log::warn!(
+                    "isolation: realtime SHM transport attach failed ({err}); \
+                     falling back to JSON audio transport"
+                );
+                rt_host.close();
+                None
+            }
+        }
+    }
+
+    /// Map a hot-path [`RealtimeIpcError`](crate::realtime_ipc::RealtimeIpcError) into a
+    /// non-allocating [`Error`] variant.
+    #[cfg(feature = "process-isolation")]
+    fn map_realtime_ipc_error(&self, err: crate::realtime_ipc::RealtimeIpcError) -> Error {
+        use crate::realtime_ipc::RealtimeIpcError;
+        match err {
+            RealtimeIpcError::NotProcessing => Error::NotProcessing,
+            RealtimeIpcError::ProcessFailed(code) => Error::ProcessFailed(code),
+            RealtimeIpcError::DeadlineExceeded(_) => {
+                self.advance_generation_and_invalidate(None);
+                Error::PluginTimeout
+            }
+            RealtimeIpcError::HelperDisconnected
+            | RealtimeIpcError::TransportFaulted
+            | RealtimeIpcError::StaleGeneration { .. }
+            | RealtimeIpcError::StaleSequence { .. }
+            | RealtimeIpcError::HelperInternalError(_)
+            | RealtimeIpcError::InvalidLayout { .. }
+            | RealtimeIpcError::BoundsExceeded { .. }
+            | RealtimeIpcError::Io(_)
+            | RealtimeIpcError::UnsupportedPlatform => {
+                self.advance_generation_and_invalidate(None);
+                Error::PluginCrashed
+            }
+        }
+    }
+
+    /// Push inline decoded MIDI events from the shared-memory scratch slice into the
+    /// pre-allocated `output_events` ring without performing any heap allocation.
+    #[cfg(feature = "process-isolation")]
+    fn record_rt_output_midi(
+        output_events: &Mutex<Vec<PluginEvent>>,
+        scratch: &[crate::realtime_ipc::SharedMidiEvent],
+        count: usize,
+    ) {
+        if count == 0 {
+            return;
+        }
+        if let Ok(mut buf) = output_events.lock() {
+            for shared in scratch.iter().take(count) {
+                if let Some(ev) = shared.to_plugin_event() {
+                    if buf.len() >= MAX_OUTPUT_MIDI {
+                        buf.drain(0..1);
+                    }
+                    buf.push(ev);
+                }
+            }
+        }
     }
 
     /// Advance the fault/instance generation and invalidate any deferred operations bound to
@@ -678,6 +856,34 @@ impl PluginInternal for IsolatedPluginImpl {
     }
 
     fn process(&mut self, buffers: &mut AudioBuffers) -> Result<()> {
+        #[cfg(feature = "process-isolation")]
+        {
+            if let Ok(slot) = self.realtime_host.get_mut() {
+                if let Some(rt) = slot.as_mut() {
+                    match rt.process_audio_buffers(
+                        buffers,
+                        &[],
+                        &[],
+                        &mut self.rt_output_midi_scratch,
+                        &mut self.rt_output_param_scratch,
+                        0,
+                    ) {
+                        Ok(report) => {
+                            Self::record_rt_output_midi(
+                                &self.output_events,
+                                &self.rt_output_midi_scratch,
+                                report.output_midi_count,
+                            );
+                            return Ok(());
+                        }
+                        // Block shape exceeds the fixed SHM capacity: fall back cleanly to JSON.
+                        Err(crate::realtime_ipc::RealtimeIpcError::BoundsExceeded { .. }) => {}
+                        Err(err) => return Err(self.map_realtime_ipc_error(err)),
+                    }
+                }
+            }
+        }
+
         let frames = buffers
             .outputs
             .first()
@@ -740,6 +946,33 @@ impl PluginInternal for IsolatedPluginImpl {
     }
 
     fn process_buses(&mut self, buffers: &mut BusAudioBuffers) -> Result<()> {
+        #[cfg(feature = "process-isolation")]
+        {
+            if let Ok(slot) = self.realtime_host.get_mut() {
+                if let Some(rt) = slot.as_mut() {
+                    match rt.process_bus_audio_buffers(
+                        buffers,
+                        &[],
+                        &[],
+                        &mut self.rt_output_midi_scratch,
+                        &mut self.rt_output_param_scratch,
+                        0,
+                    ) {
+                        Ok(report) => {
+                            Self::record_rt_output_midi(
+                                &self.output_events,
+                                &self.rt_output_midi_scratch,
+                                report.output_midi_count,
+                            );
+                            return Ok(());
+                        }
+                        Err(crate::realtime_ipc::RealtimeIpcError::BoundsExceeded { .. }) => {}
+                        Err(err) => return Err(self.map_realtime_ipc_error(err)),
+                    }
+                }
+            }
+        }
+
         let frames = buffers
             .outputs
             .iter()
@@ -1308,11 +1541,13 @@ impl PluginInternal for IsolatedPluginImpl {
                 if let Ok(mut size) = self.editor_size.lock() {
                     *size = Some((width, height));
                 }
-                self.has_open_editor.store(true, Ordering::Relaxed);
+                self.editor_closed_by_user.store(false, Ordering::Release);
+                self.has_open_editor.store(true, Ordering::Release);
                 Ok(())
             }
             HostResponse::Success { .. } => {
-                self.has_open_editor.store(true, Ordering::Relaxed);
+                self.editor_closed_by_user.store(false, Ordering::Release);
+                self.has_open_editor.store(true, Ordering::Release);
                 Ok(())
             }
             HostResponse::Error { message } => {
@@ -1325,7 +1560,7 @@ impl PluginInternal for IsolatedPluginImpl {
     }
 
     fn close_editor(&mut self) -> Result<()> {
-        if !self.has_open_editor.load(Ordering::Relaxed) {
+        if !self.has_open_editor.load(Ordering::Acquire) {
             return Ok(());
         }
 
@@ -1333,7 +1568,14 @@ impl PluginInternal for IsolatedPluginImpl {
 
         match response {
             HostResponse::Success { .. } => {
-                self.has_open_editor.store(false, Ordering::Relaxed);
+                self.has_open_editor.store(false, Ordering::Release);
+                self.editor_closed_by_user.store(false, Ordering::Release);
+                if let Ok(mut size) = self.editor_size.lock() {
+                    *size = None;
+                }
+                if let Ok(mut can) = self.editor_can_resize.lock() {
+                    *can = None;
+                }
                 Ok(())
             }
             HostResponse::Error { message } => {
@@ -1346,10 +1588,66 @@ impl PluginInternal for IsolatedPluginImpl {
     }
 
     fn get_editor_size(&self) -> Result<(i32, i32)> {
-        // The real size is learned when the helper creates the editor (GuiCreated);
+        // The real size is learned when the helper creates or resizes the editor;
         // fall back to a sensible default before the GUI has been opened.
         let size = self.editor_size.lock().ok().and_then(|s| *s);
         Ok(size.unwrap_or((800, 600)))
+    }
+
+    fn is_editor_open(&self) -> bool {
+        if !self.has_open_editor.load(Ordering::Acquire) {
+            return false;
+        }
+        self.sync_gui_state(HostCommand::QueryGuiState)
+            .map(|(is_open, _, _, _)| is_open)
+            .unwrap_or_else(|| self.has_open_editor.load(Ordering::Acquire))
+    }
+
+    fn attached_editor_size(&self) -> Result<Option<(i32, i32)>> {
+        if !self.has_open_editor.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if let Some((is_open, width, height, _)) = self.sync_gui_state(HostCommand::QueryGuiState) {
+            return Ok(is_open.then_some((width, height)));
+        }
+        Ok(self.editor_size.lock().ok().and_then(|s| *s))
+    }
+
+    fn attached_editor_can_resize(&self) -> Option<bool> {
+        if !self.has_open_editor.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some((is_open, _, _, can_resize)) = self.sync_gui_state(HostCommand::QueryGuiState) {
+            return is_open.then_some(can_resize);
+        }
+        self.editor_can_resize.lock().ok().and_then(|c| *c)
+    }
+
+    fn resize_editor(&mut self, width: i32, height: i32) -> Result<(i32, i32)> {
+        if width <= 0 || height <= 0 {
+            return Err(Error::InvalidParameter(
+                "editor dimensions must be greater than zero".to_string(),
+            ));
+        }
+        if !self.has_open_editor.load(Ordering::Acquire) {
+            return Err(Error::Other("Plugin editor is not open".to_string()));
+        }
+        match self.send_command(HostCommand::ResizeGui { width, height })? {
+            HostResponse::GuiResized { width, height } => {
+                if let Ok(mut size) = self.editor_size.lock() {
+                    *size = Some((width, height));
+                }
+                Ok((width, height))
+            }
+            HostResponse::Error { message } => Err(Error::Other(format!("ResizeGui: {message}"))),
+            _ => Err(Error::Other("ResizeGui: unexpected response".to_string())),
+        }
+    }
+
+    fn service_run_loop(&mut self) {
+        if self.has_open_editor.load(Ordering::Acquire) {
+            let _ = self.sync_gui_state(HostCommand::ServiceGui);
+        }
     }
 
     fn get_parameter_changes(&self) -> Vec<(u32, f64)> {
@@ -1496,6 +1794,43 @@ impl PluginInternal for IsolatedPluginImpl {
 }
 
 impl IsolatedPluginImpl {
+    /// Query or service the helper's GUI state and synchronize local cached editor fields
+    /// (including user-initiated close via `WM_CLOSE` / `WM_DELETE_WINDOW` / macOS close).
+    fn sync_gui_state(&self, command: HostCommand) -> Option<(bool, i32, i32, bool)> {
+        match self.send_command_once(command) {
+            Ok(HostResponse::GuiState {
+                is_open,
+                closed_by_user,
+                width,
+                height,
+                can_resize,
+            }) => {
+                self.has_open_editor.store(is_open, Ordering::Release);
+                self.editor_closed_by_user
+                    .store(closed_by_user, Ordering::Release);
+                if let Ok(mut size) = self.editor_size.lock() {
+                    *size = is_open.then_some((width, height));
+                }
+                if let Ok(mut can) = self.editor_can_resize.lock() {
+                    *can = is_open.then_some(can_resize);
+                }
+                Some((is_open, width, height, can_resize))
+            }
+            Err(Error::PluginCrashed | Error::PluginTimeout) => {
+                self.has_open_editor.store(false, Ordering::Release);
+                self.editor_closed_by_user.store(false, Ordering::Release);
+                if let Ok(mut size) = self.editor_size.lock() {
+                    *size = None;
+                }
+                if let Ok(mut can) = self.editor_can_resize.lock() {
+                    *can = None;
+                }
+                Some((false, 0, 0, false))
+            }
+            _ => None,
+        }
+    }
+
     /// Respawn the helper and reload the plugin. Takes `&self` (it locks `self.process`
     /// internally and only reads immutable fields), so the auto-recover retry path in
     /// `send_command` — which has only `&self` — can call it too.
@@ -1508,6 +1843,14 @@ impl IsolatedPluginImpl {
             .process
             .lock()
             .map_err(|e| Error::Other(format!("Failed to lock process: {}", e)))?;
+
+        // Tear down any previous shared-memory realtime mapping before replacing the helper.
+        #[cfg(feature = "process-isolation")]
+        if let Ok(mut rt_slot) = self.realtime_host.lock() {
+            if let Some(mut old_rt) = rt_slot.take() {
+                old_rt.close();
+            }
+        }
 
         // Spawn a fresh helper with the exact same launch/timeout/stderr configuration and
         // reload the plugin from the original path + settings.
@@ -1559,8 +1902,20 @@ impl IsolatedPluginImpl {
             let _ = fresh.send_command_typed(HostCommand::StartProcessing);
         }
 
+        // Re-establish shared-memory realtime audio transport bound to the new generation when
+        // it was configured on the host.
+        #[cfg(feature = "process-isolation")]
+        let fresh_rt = self.realtime_ipc_config.and_then(|cfg| {
+            Self::negotiate_realtime_transport(&mut fresh, cfg, self.realtime_ipc_deadline)
+        });
+
         let fresh_generation = fresh.generation();
         *process = fresh;
+
+        #[cfg(feature = "process-isolation")]
+        if let Ok(mut rt_slot) = self.realtime_host.lock() {
+            *rt_slot = fresh_rt;
+        }
 
         // Advance generation strictly past both the previous fault generation and the fresh
         // helper's generation, invalidating every deferred operation (including deferred MIDI
@@ -1575,9 +1930,13 @@ impl IsolatedPluginImpl {
         if let Ok(mut events) = self.output_events.lock() {
             events.clear();
         }
-        self.has_open_editor.store(false, Ordering::Relaxed);
+        self.has_open_editor.store(false, Ordering::Release);
+        self.editor_closed_by_user.store(false, Ordering::Release);
         if let Ok(mut size) = self.editor_size.lock() {
             *size = None;
+        }
+        if let Ok(mut can) = self.editor_can_resize.lock() {
+            *can = None;
         }
 
         self.recovery_count.fetch_add(1, Ordering::Relaxed);
@@ -2103,5 +2462,89 @@ mod tests {
             err.to_string().contains("parameter change queue full"),
             "unexpected error: {err}"
         );
+    }
+
+    /// Isolated editor lifecycle: open, resize, attached size/can_resize queries, service_run_loop,
+    /// and user-initiated window close signaling (`WM_CLOSE` / `WM_DELETE_WINDOW`).
+    #[test]
+    fn isolated_editor_lifecycle_resize_and_user_close_signaling() {
+        let dir = std::env::temp_dir().join(format!(
+            "vst3_iso_gui_state_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let closed_marker = dir.join("user_closed");
+
+        let extra = format!(
+            concat!(
+                "    *CreateGui*) rm -f '{marker}'; printf '%s\\n' '{{\"GuiCreated\":{{\"width\":640,\"height\":480}}}}' ;;\n",
+                "    *ResizeGui*) printf '%s\\n' '{{\"GuiResized\":{{\"width\":900,\"height\":600}}}}' ;;\n",
+                "    *QueryGuiState*|*ServiceGui*)\n",
+                "      if [ -f '{marker}' ]; then\n",
+                "        printf '%s\\n' '{{\"GuiState\":{{\"is_open\":false,\"closed_by_user\":true,\"width\":0,\"height\":0,\"can_resize\":false}}}}'\n",
+                "      else\n",
+                "        printf '%s\\n' '{{\"GuiState\":{{\"is_open\":true,\"closed_by_user\":false,\"width\":900,\"height\":600,\"can_resize\":true}}}}'\n",
+                "      fi ;;\n",
+            ),
+            marker = closed_marker.display()
+        );
+        let fake = FakeHelper::with_extra_cases("gui_lifecycle", &extra);
+        let mut plugin = isolated(&fake);
+
+        assert!(!plugin.is_editor_open());
+        assert_eq!(plugin.attached_editor_size().unwrap(), None);
+        assert_eq!(plugin.attached_editor_can_resize(), None);
+
+        plugin
+            .open_editor(std::ptr::null_mut())
+            .expect("open_editor");
+        assert!(plugin.is_editor_open());
+        assert_eq!(plugin.attached_editor_can_resize(), Some(true));
+
+        let resized = plugin.resize_editor(900, 600).expect("resize_editor");
+        assert_eq!(resized, (900, 600));
+        assert_eq!(plugin.attached_editor_size().unwrap(), Some((900, 600)));
+
+        // Simulate the user clicking the OS close button (WM_CLOSE / WM_DELETE_WINDOW).
+        std::fs::write(&closed_marker, b"1").expect("mark closed");
+        plugin.service_run_loop();
+        assert!(
+            !plugin.is_editor_open(),
+            "user-closed editor must report is_editor_open() == false"
+        );
+        assert!(plugin.editor_closed_by_user.load(Ordering::Acquire));
+        assert_eq!(plugin.attached_editor_size().unwrap(), None);
+        assert_eq!(plugin.attached_editor_can_resize(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When the helper refuses `AttachRealtimeTransport`, `enable_realtime_ipc` returns `Ok(false)`
+    /// cleanly and audio processing falls back to the JSON pipe without error.
+    #[cfg(feature = "process-isolation")]
+    #[test]
+    fn realtime_ipc_falls_back_cleanly_when_helper_declines_attach() {
+        let fake = FakeHelper::with_extra_cases(
+            "rt_fallback",
+            concat!(
+                "    *AttachRealtimeTransport*) printf '%s\\n' '{\"UnsupportedCommand\":{\"command\":\"AttachRealtimeTransport\",\"message\":\"disabled\"}}' ;;\n",
+                "    *Process*) printf '%s\\n' '{\"AudioOutput\":{\"outputs\":[\"AACAPwAAgD8=\",\"AACAPwAAgD8=\"],\"output_events\":[]}}' ;;\n",
+            ),
+        );
+        let mut plugin = isolated(&fake);
+        let active = plugin
+            .enable_realtime_ipc(
+                crate::realtime_ipc::RealtimeTransportConfig::for_plugin(2, 2, 64),
+                Duration::from_millis(50),
+            )
+            .expect("enable_realtime_ipc should fall back, not error");
+        assert!(!active);
+        assert!(!plugin.is_realtime_ipc_active());
+
+        let mut buf = AudioBuffers::new(0, 2, 2, 48_000.0);
+        plugin.process(&mut buf).expect("JSON fallback succeeds");
+        assert_eq!(buf.outputs[0], vec![1.0, 1.0]);
     }
 }
