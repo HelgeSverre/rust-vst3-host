@@ -3,6 +3,7 @@
 
 use vst3_host::{
     midi::{MidiChannel, MidiEvent},
+    transport::{TimeSignature, TransportCycle, TransportState, TransportValidity},
     MidiSink, RealtimePluginRunner, RtControl,
 };
 
@@ -45,4 +46,22 @@ fn midi_sink_can_be_moved_to_another_thread() {
     // Compile-time coverage: no live sink exists without a device, so only the signature is
     // exercised here. `midi_sink_is_send` pins the bound itself.
     let _ = takes_sink;
+}
+
+#[test]
+fn transport_state_types_are_copy_send_and_sync_for_rt_rings() {
+    const fn assert_rt_payload<T: Copy + Send + Sync>() {}
+    assert_rt_payload::<TimeSignature>();
+    assert_rt_payload::<TransportCycle>();
+    assert_rt_payload::<TransportValidity>();
+    assert_rt_payload::<TransportState>();
+
+    let state = TransportState::new()
+        .with_recording(true)
+        .with_cycle_active(true)
+        .with_cycle(Some(TransportCycle::new(0.0, 4.0).unwrap()))
+        .with_time_signature(Some(TimeSignature::new(7, 32).unwrap()))
+        .with_bar_position_music(Some(0.0))
+        .with_validity(TransportValidity::all());
+    state.validate().unwrap();
 }

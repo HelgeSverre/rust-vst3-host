@@ -13,6 +13,7 @@ use crossbeam_queue::ArrayQueue;
 use std::sync::{Arc, Mutex};
 
 pub use crate::internal::plugin_impl::{BuiltCaches, CacheRebuild, ReplacedCaches};
+pub use crate::transport::{TimeSignature, TransportCycle, TransportState, TransportValidity};
 
 /// A `Send` + `Sync` handle for draining the MIDI a plugin emits (arpeggiators, MPE, MIDI
 /// thru, …) without locking the audio thread.
@@ -835,41 +836,6 @@ impl RestartFlags {
     }
 }
 
-#[cfg(test)]
-mod restart_flag_tests {
-    use super::RestartFlags;
-    use vst3::Steinberg::Vst::RestartFlags_ as Flags;
-
-    #[test]
-    fn exposes_every_vst3_restart_flag() {
-        let bits = Flags::kReloadComponent
-            | Flags::kIoChanged
-            | Flags::kParamValuesChanged
-            | Flags::kLatencyChanged
-            | Flags::kParamTitlesChanged
-            | Flags::kMidiCCAssignmentChanged
-            | Flags::kNoteExpressionChanged
-            | Flags::kIoTitlesChanged
-            | Flags::kPrefetchableSupportChanged
-            | Flags::kRoutingInfoChanged
-            | Flags::kKeyswitchChanged
-            | Flags::kParamIDMappingChanged;
-        let flags = RestartFlags::from_bits(bits);
-        assert!(flags.reload_component());
-        assert!(flags.io_changed());
-        assert!(flags.param_values_changed());
-        assert!(flags.latency_changed());
-        assert!(flags.param_titles_changed());
-        assert!(flags.midi_cc_assignment_changed());
-        assert!(flags.note_expression_changed());
-        assert!(flags.io_titles_changed());
-        assert!(flags.prefetchable_support_changed());
-        assert!(flags.routing_info_changed());
-        assert!(flags.keyswitch_changed());
-        assert!(flags.param_id_mapping_changed());
-    }
-}
-
 /// How the plugin should run: real-time, read-ahead prefetch, or offline rendering.
 /// Maps to VST3 `kRealtime` / `kPrefetch` / `kOffline`; plugins may switch quality or
 /// look-ahead accordingly. Defaults to [`ProcessMode::Realtime`].
@@ -958,6 +924,32 @@ pub(crate) trait PluginInternal: Send {
     }
     fn transport_position(&self) -> Result<TransportPosition> {
         Ok(TransportPosition::default())
+    }
+    fn set_transport_state(&mut self, _state: TransportState) -> Result<()> {
+        Err(Error::Other(
+            "runtime transport mutation is not supported for this plugin".to_string(),
+        ))
+    }
+    fn transport_state(&self) -> Result<TransportState> {
+        Ok(TransportState::default())
+    }
+    fn continuous_time_samples(&self) -> Result<i64> {
+        Ok(0)
+    }
+    fn set_recording(&mut self, _recording: bool) -> Result<()> {
+        Err(Error::Other(
+            "runtime transport mutation is not supported for this plugin".to_string(),
+        ))
+    }
+    fn set_cycle(&mut self, _active: bool, _cycle: Option<TransportCycle>) -> Result<()> {
+        Err(Error::Other(
+            "runtime transport mutation is not supported for this plugin".to_string(),
+        ))
+    }
+    fn set_bar_position(&mut self, _bar_position_music: Option<f64>) -> Result<()> {
+        Err(Error::Other(
+            "runtime transport mutation is not supported for this plugin".to_string(),
+        ))
     }
 
     fn set_parameter(&mut self, id: u32, value: f64) -> Result<()>;
@@ -1070,6 +1062,19 @@ pub(crate) trait PluginInternal: Send {
     fn send_midi_event_at(&mut self, event: MidiEvent, _sample_offset: i32) -> Result<()> {
         self.send_midi_event(event)
     }
+    /// Send a key-based VST3 note-on carrying an explicit tuning offset in cents.
+    fn send_midi_note_tuned_at(
+        &mut self,
+        _note: u8,
+        _velocity: u8,
+        _channel: MidiChannel,
+        _tuning_cents: f32,
+        _sample_offset: i32,
+    ) -> Result<()> {
+        Err(Error::Other(
+            "tuned note-on events are not supported for this plugin".to_string(),
+        ))
+    }
     /// Send a fully owned VST3 event.
     fn send_plugin_event(&mut self, _event: PluginEvent) -> Result<()> {
         Err(Error::Other(
@@ -1142,6 +1147,23 @@ pub(crate) trait PluginInternal: Send {
             "per-note expression is not supported for this plugin".to_string(),
         ))
     }
+    /// Start a note with an explicit tuning offset in cents and return a per-voice [`NoteId`].
+    fn note_on_tuned(
+        &mut self,
+        channel: MidiChannel,
+        note: u8,
+        velocity: u8,
+        tuning_cents: f32,
+        sample_offset: i32,
+    ) -> Result<crate::midi::NoteId> {
+        if tuning_cents == 0.0 {
+            self.note_on(channel, note, velocity, sample_offset)
+        } else {
+            Err(Error::Other(
+                "tuned per-voice note-on is not supported for this plugin".to_string(),
+            ))
+        }
+    }
     /// Release a note started with [`Self::note_on`]. Default: unsupported.
     fn note_off(&mut self, _id: crate::midi::NoteId, _sample_offset: i32) -> Result<()> {
         Err(Error::Other(
@@ -1171,6 +1193,17 @@ pub(crate) trait PluginInternal: Send {
     }
     fn start_processing(&mut self) -> Result<()>;
     fn stop_processing(&mut self) -> Result<()>;
+    /// Reset DSP processing (`setProcessing(0)` then `setProcessing(1)`) and clear tracked note
+    /// obligations without calling control-thread-only `IComponent::setActive`.
+    fn reset_processing(&mut self) -> Result<()> {
+        Err(Error::Other(
+            "DSP reset is not supported for this plugin".to_string(),
+        ))
+    }
+    /// Number of deferred note-off obligations currently waiting for event-queue capacity.
+    fn pending_note_releases(&self) -> usize {
+        0
+    }
     fn has_editor(&self) -> bool;
     fn open_editor(&mut self, parent: *mut std::ffi::c_void) -> Result<()>;
     fn close_editor(&mut self) -> Result<()>;
@@ -1698,6 +1731,79 @@ impl Plugin {
             .transport_position()
     }
 
+    /// Supply the complete host-owned VST3 `ProcessContext` transport state for the next block.
+    ///
+    /// Covers bar position, time signature (including `1/32`), cycle/loop bounds,
+    /// playing/recording/cycle-active flags, negative preroll positions, and explicit `k*Valid`
+    /// flags, while keeping `continousTimeSamples` strictly monotonic across seeks, reverse
+    /// jumps, preroll, loop wraps, and split chunks.
+    ///
+    /// Allocation-free in-process and marshalled (including post-crash recovery replay) across
+    /// process isolation.
+    pub fn set_transport_state(&mut self, state: TransportState) -> Result<()> {
+        state.validate()?;
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".into()))?
+            .set_transport_state(state)
+    }
+
+    /// Read the host transport state scheduled for the next processing block.
+    pub fn transport_state(&self) -> Result<TransportState> {
+        self.internal
+            .as_ref()
+            .ok_or_else(|| Error::Other("Plugin not initialized".into()))?
+            .transport_state()
+    }
+
+    /// Monotonic `continousTimeSamples` counter advertised in the host `ProcessContext`.
+    ///
+    /// Advances by processed frames on every block/chunk regardless of playing state, seeks,
+    /// reverse/preroll positions, or loop wraps.
+    pub fn continuous_time_samples(&self) -> Result<i64> {
+        self.internal
+            .as_ref()
+            .ok_or_else(|| Error::Other("Plugin not initialized".into()))?
+            .continuous_time_samples()
+    }
+
+    /// Toggle the transport recording state (`kRecording`) in the host `ProcessContext` for the
+    /// next block. Works both in-process and across process isolation.
+    pub fn set_recording(&mut self, recording: bool) -> Result<()> {
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".into()))?
+            .set_recording(recording)
+    }
+
+    /// Configure the transport cycle/loop state (`kCycleActive`) and optional loop bounds
+    /// (`cycleStartMusic`..`cycleEndMusic`, `kCycleValid`) for the next block.
+    pub fn set_cycle(&mut self, active: bool, cycle: Option<TransportCycle>) -> Result<()> {
+        if let Some(cycle) = cycle {
+            cycle.validate()?;
+        }
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".into()))?
+            .set_cycle(active, cycle)
+    }
+
+    /// Set or clear the host-supplied bar start position (`barPositionMusic`, `kBarPositionValid`)
+    /// in quarter notes for the next block.
+    pub fn set_bar_position(&mut self, bar_position_music: Option<f64>) -> Result<()> {
+        if let Some(bar) = bar_position_music {
+            if !bar.is_finite() {
+                return Err(Error::InvalidParameter(
+                    "transport bar position must be finite".into(),
+                ));
+            }
+        }
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".into()))?
+            .set_bar_position(bar_position_music)
+    }
+
     /// Set a parameter value at a specific sample offset within the next process block.
     ///
     /// This is the sample-accurate building block for automation: call it once per
@@ -1762,27 +1868,18 @@ impl Plugin {
     }
 
     /// Change the transport time signature advertised to the plugin in the host
-    /// `ProcessContext` (`numerator`/`denominator`, e.g. `7, 8`), taking effect on the
+    /// `ProcessContext` (`numerator`/`denominator`, e.g. `7, 8` or `5, 32`), taking effect on the
     /// **next** processed block — even while the plugin is actively processing.
     ///
     /// `numerator` must be greater than `0` and `denominator` must be a power of two between
-    /// `1` and `16` (`1`, `2`, `4`, `8`, or `16`) — the standard note values a time signature
-    /// can denominate. Works both in-process and across process isolation.
+    /// `1` and `32` (`1`, `2`, `4`, `8`, `16`, or `32`) — the standard note values a VST3 time
+    /// signature can denominate. Works both in-process and across process isolation.
     pub fn set_time_signature(&mut self, numerator: i32, denominator: i32) -> Result<()> {
-        if numerator <= 0 {
-            return Err(Error::InvalidParameter(format!(
-                "time signature numerator must be positive, got {numerator}"
-            )));
-        }
-        if !matches!(denominator, 1 | 2 | 4 | 8 | 16) {
-            return Err(Error::InvalidParameter(format!(
-                "time signature denominator must be one of 1, 2, 4, 8, 16, got {denominator}"
-            )));
-        }
+        let ts = TimeSignature::new(numerator, denominator)?;
         self.internal
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
-            .set_time_signature(numerator, denominator)
+            .set_time_signature(ts.numerator, ts.denominator)
     }
 
     /// Toggle the transport playing state advertised to the plugin in the host
@@ -2064,6 +2161,45 @@ impl Plugin {
         self.send_midi_event(event)
     }
 
+    /// Send a key-based VST3 note-on carrying an explicit microtonal tuning offset in cents
+    /// (`NoteOnEvent::tuning`, where `1.0` = +1 cent, `-1.0` = -1 cent).
+    ///
+    /// Retains ordinary key-based (`noteId = -1`) release semantics: pair with
+    /// [`send_midi_note_off`](Self::send_midi_note_off) (or [`MidiEvent::NoteOff`]), and
+    /// overlapping tuned notes on the same key are each accounted for until released or cleared by
+    /// [`midi_panic`](Self::midi_panic). For per-voice note IDs with independent releases, use
+    /// [`note_on_tuned`](Self::note_on_tuned).
+    ///
+    /// Works both in-process and across process isolation.
+    pub fn send_midi_note_tuned(
+        &mut self,
+        note: u8,
+        velocity: u8,
+        channel: MidiChannel,
+        tuning_cents: f32,
+    ) -> Result<()> {
+        self.send_midi_note_tuned_at(note, velocity, channel, tuning_cents, 0)
+    }
+
+    /// [`send_midi_note_tuned`](Self::send_midi_note_tuned) scheduled at a sample offset within
+    /// the next block.
+    pub fn send_midi_note_tuned_at(
+        &mut self,
+        note: u8,
+        velocity: u8,
+        channel: MidiChannel,
+        tuning_cents: f32,
+        sample_offset: i32,
+    ) -> Result<()> {
+        validate_note(note)?;
+        validate_velocity(velocity)?;
+        let tuning_cents = crate::midi::validate_note_tuning_cents(tuning_cents)?;
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .send_midi_note_tuned_at(note, velocity, channel, tuning_cents, sample_offset)
+    }
+
     /// Send a MIDI note off event
     pub fn send_midi_note_off(&mut self, note: u8, channel: MidiChannel) -> Result<()> {
         validate_note(note)?;
@@ -2290,12 +2426,42 @@ impl Plugin {
         velocity: u8,
         sample_offset: i32,
     ) -> Result<crate::midi::NoteId> {
+        self.note_on_tuned_at(channel, note, velocity, 0.0, sample_offset)
+    }
+
+    /// Start a per-voice note with an explicit VST3 `NoteOnEvent::tuning` offset in cents and
+    /// return its unique [`NoteId`](crate::midi::NoteId).
+    ///
+    /// Overlapping tuned notes on the same MIDI key receive distinct `NoteId`s and retain exact
+    /// release obligations (carrying channel, pitch, note id, and tuning on `NoteOffEvent`) for
+    /// both [`note_off`](Self::note_off) and [`midi_panic`](Self::midi_panic). Works both
+    /// in-process and across process isolation.
+    pub fn note_on_tuned(
+        &mut self,
+        channel: MidiChannel,
+        note: u8,
+        velocity: u8,
+        tuning_cents: f32,
+    ) -> Result<crate::midi::NoteId> {
+        self.note_on_tuned_at(channel, note, velocity, tuning_cents, 0)
+    }
+
+    /// [`note_on_tuned`](Self::note_on_tuned) scheduled at a sample offset within the next block.
+    pub fn note_on_tuned_at(
+        &mut self,
+        channel: MidiChannel,
+        note: u8,
+        velocity: u8,
+        tuning_cents: f32,
+        sample_offset: i32,
+    ) -> Result<crate::midi::NoteId> {
         validate_note(note)?;
         validate_velocity(velocity)?;
+        let tuning_cents = crate::midi::validate_note_tuning_cents(tuning_cents)?;
         self.internal
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
-            .note_on(channel, note, velocity, sample_offset)
+            .note_on_tuned(channel, note, velocity, tuning_cents, sample_offset)
     }
 
     /// Release a note started with [`note_on`](Self::note_on).
@@ -2381,6 +2547,34 @@ impl Plugin {
 
         self.is_processing = false;
         Ok(())
+    }
+
+    /// Reset DSP processing (`setProcessing(0)` followed by `setProcessing(1)` when running) and
+    /// clear all tracked note-release obligations and queued input events, **without** calling
+    /// control-thread-only `IComponent::setActive`.
+    ///
+    /// Safe to invoke on the audio thread as a hard voice/tail reset when a panic or transport
+    /// cut needs to clear internal DSP state cleanly. Works both in-process and across process
+    /// isolation.
+    pub fn reset_processing(&mut self) -> Result<()> {
+        let result = self
+            .internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .reset_processing();
+        if result.is_err() && self.is_processing {
+            self.is_processing = false;
+        }
+        result
+    }
+
+    /// Number of deferred note-off obligations currently waiting to flush into the plugin's
+    /// bounded input event list. Zero in steady state; nonzero only while a saturated input
+    /// event queue is draining deferred releases across blocks.
+    pub fn pending_note_releases(&self) -> usize {
+        self.internal
+            .as_ref()
+            .map_or(0, |internal| internal.pending_note_releases())
     }
 
     /// Process audio buffers.
@@ -3211,9 +3405,10 @@ fn validate_plugin_event(event: &PluginEvent) -> Result<()> {
             validate_channel(*channel)?;
             validate_pitch(*pitch)?;
             validate_normalized("note velocity", f64::from(*velocity))?;
-            if !tuning.is_finite() || *length < 0 {
+            crate::midi::validate_note_tuning_cents(*tuning)?;
+            if *length < 0 {
                 return Err(Error::MidiError(
-                    "note tuning must be finite and length non-negative".to_string(),
+                    "note length must be non-negative".to_string(),
                 ));
             }
             Ok(())
@@ -3228,11 +3423,7 @@ fn validate_plugin_event(event: &PluginEvent) -> Result<()> {
             validate_channel(*channel)?;
             validate_pitch(*pitch)?;
             validate_normalized("note-off velocity", f64::from(*velocity))?;
-            if !tuning.is_finite() {
-                return Err(Error::MidiError(
-                    "note-off tuning must be finite".to_string(),
-                ));
-            }
+            crate::midi::validate_note_tuning_cents(*tuning)?;
             Ok(())
         }
         PluginEventData::Data { data_type, bytes } => {
@@ -3951,5 +4142,40 @@ mod vstpreset_tests {
         let mut bytes = encode_state_snapshot(&snapshot).expect("encode");
         bytes[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_state_snapshot(&bytes).is_err());
+    }
+}
+
+#[cfg(test)]
+mod restart_flag_tests {
+    use super::RestartFlags;
+    use vst3::Steinberg::Vst::RestartFlags_ as Flags;
+
+    #[test]
+    fn exposes_every_vst3_restart_flag() {
+        let bits = Flags::kReloadComponent
+            | Flags::kIoChanged
+            | Flags::kParamValuesChanged
+            | Flags::kLatencyChanged
+            | Flags::kParamTitlesChanged
+            | Flags::kMidiCCAssignmentChanged
+            | Flags::kNoteExpressionChanged
+            | Flags::kIoTitlesChanged
+            | Flags::kPrefetchableSupportChanged
+            | Flags::kRoutingInfoChanged
+            | Flags::kKeyswitchChanged
+            | Flags::kParamIDMappingChanged;
+        let flags = RestartFlags::from_bits(bits);
+        assert!(flags.reload_component());
+        assert!(flags.io_changed());
+        assert!(flags.param_values_changed());
+        assert!(flags.latency_changed());
+        assert!(flags.param_titles_changed());
+        assert!(flags.midi_cc_assignment_changed());
+        assert!(flags.note_expression_changed());
+        assert!(flags.io_titles_changed());
+        assert!(flags.prefetchable_support_changed());
+        assert!(flags.routing_info_changed());
+        assert!(flags.keyswitch_changed());
+        assert!(flags.param_id_mapping_changed());
     }
 }

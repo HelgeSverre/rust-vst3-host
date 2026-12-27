@@ -39,6 +39,19 @@ pub struct IsolatedPluginImpl {
     /// loaded plugin starts out playing (the in-process default), so only a stopped transport
     /// needs replaying after a crash.
     is_playing: bool,
+    /// Full host-owned transport mirror so recovery replays bar position, cycle bounds,
+    /// recording/cycle flags, validity flags, and 1/32 time signatures faithfully.
+    transport_state: crate::transport::TransportState,
+    /// Whether the caller configured any extended `TransportState` field beyond the legacy
+    /// `(tempo, time_sig, is_playing)` triple (controls whether `SetTransportState` is replayed
+    /// on post-crash reload).
+    has_explicit_transport_state: bool,
+    /// Helper instance generation for invalidating stale deferred MIDI panic obligations across
+    /// recovery.
+    midi_generation: std::sync::atomic::AtomicU64,
+    /// Generation on which a `MidiPanic` reported `MidiQueueFull`, cleared once panic succeeds or
+    /// the helper recovers into a fresh generation.
+    deferred_panic_generation: Mutex<Option<u64>>,
     /// Whether the plugin is currently processing
     is_processing: bool,
     /// Whether the plugin has an open editor
@@ -102,6 +115,15 @@ impl IsolatedPluginImpl {
             time_sig_numerator,
             time_sig_denominator,
             is_playing: true,
+            transport_state: crate::transport::TransportState::default()
+                .with_tempo(Some(tempo))
+                .with_time_signature(Some(crate::transport::TimeSignature {
+                    numerator: time_sig_numerator,
+                    denominator: time_sig_denominator,
+                })),
+            has_explicit_transport_state: false,
+            midi_generation: std::sync::atomic::AtomicU64::new(1),
+            deferred_panic_generation: Mutex::new(None),
             is_processing: false,
             has_open_editor: false,
             editor_size: None,
@@ -214,6 +236,7 @@ impl IsolatedPluginImpl {
     fn expect_success(&self, command: HostCommand, what: &str) -> Result<()> {
         match self.send_command(command)? {
             HostResponse::Success { .. } => Ok(()),
+            HostResponse::MidiQueueFull => Err(Error::MidiQueueFull),
             HostResponse::Error { message } => Err(Error::Other(format!("{what}: {message}"))),
             _ => Err(Error::Other(format!("{what}: unexpected response"))),
         }
@@ -333,7 +356,10 @@ impl PluginInternal for IsolatedPluginImpl {
         self.expect_success(
             HostCommand::SetTransportPosition { position },
             "SetTransportPosition",
-        )
+        )?;
+        self.transport_state.set_position(position);
+        self.has_explicit_transport_state = true;
+        Ok(())
     }
     fn transport_position(&self) -> Result<crate::plugin::TransportPosition> {
         self.poll(
@@ -345,6 +371,73 @@ impl PluginInternal for IsolatedPluginImpl {
             },
         )
         .ok_or_else(|| Error::Other("TransportPosition: unavailable".into()))
+    }
+    fn set_transport_state(&mut self, state: crate::transport::TransportState) -> Result<()> {
+        self.expect_success(
+            HostCommand::SetTransportState { state },
+            "SetTransportState",
+        )?;
+        self.transport_state = state;
+        self.has_explicit_transport_state = true;
+        if let Some(tempo) = state.tempo {
+            self.tempo = tempo;
+        }
+        if let Some(ts) = state.time_signature {
+            self.time_sig_numerator = ts.numerator;
+            self.time_sig_denominator = ts.denominator;
+        }
+        self.is_playing = state.playing;
+        Ok(())
+    }
+    fn transport_state(&self) -> Result<crate::transport::TransportState> {
+        match self.send_command(HostCommand::TransportState)? {
+            HostResponse::TransportState { state } => Ok(state),
+            HostResponse::Error { message } => {
+                Err(Error::Other(format!("TransportState: {message}")))
+            }
+            _ => Err(Error::Other(
+                "TransportState: unexpected response".to_string(),
+            )),
+        }
+    }
+    fn continuous_time_samples(&self) -> Result<i64> {
+        match self.send_command(HostCommand::ContinuousTimeSamples)? {
+            HostResponse::ContinuousTimeSamples { samples } => Ok(samples),
+            HostResponse::Error { message } => {
+                Err(Error::Other(format!("ContinuousTimeSamples: {message}")))
+            }
+            _ => Err(Error::Other(
+                "ContinuousTimeSamples: unexpected response".to_string(),
+            )),
+        }
+    }
+    fn set_recording(&mut self, recording: bool) -> Result<()> {
+        self.expect_success(HostCommand::SetRecording { recording }, "SetRecording")?;
+        self.transport_state.recording = recording;
+        self.has_explicit_transport_state = true;
+        Ok(())
+    }
+    fn set_cycle(
+        &mut self,
+        active: bool,
+        cycle: Option<crate::transport::TransportCycle>,
+    ) -> Result<()> {
+        self.expect_success(HostCommand::SetCycle { active, cycle }, "SetCycle")?;
+        self.transport_state.cycle_active = active;
+        self.transport_state.cycle = cycle;
+        self.transport_state.validity.cycle = cycle.is_some();
+        self.has_explicit_transport_state = true;
+        Ok(())
+    }
+    fn set_bar_position(&mut self, bar_position_music: Option<f64>) -> Result<()> {
+        self.expect_success(
+            HostCommand::SetBarPosition { bar_position_music },
+            "SetBarPosition",
+        )?;
+        self.transport_state.bar_position_music = bar_position_music;
+        self.transport_state.validity.bar_position = bar_position_music.is_some();
+        self.has_explicit_transport_state = true;
+        Ok(())
     }
 
     fn set_parameter(&mut self, id: u32, value: f64) -> Result<()> {
@@ -367,6 +460,8 @@ impl PluginInternal for IsolatedPluginImpl {
         // Track the accepted transport state so a post-crash reload replays it instead of the
         // load-time settings. Only on success, so a rejected change can't desync the copy.
         self.tempo = bpm;
+        self.transport_state.tempo = Some(bpm);
+        self.transport_state.validity.tempo = true;
         Ok(())
     }
 
@@ -380,12 +475,18 @@ impl PluginInternal for IsolatedPluginImpl {
         )?;
         self.time_sig_numerator = numerator;
         self.time_sig_denominator = denominator;
+        self.transport_state.time_signature = Some(crate::transport::TimeSignature {
+            numerator,
+            denominator,
+        });
+        self.transport_state.validity.time_signature = true;
         Ok(())
     }
 
     fn set_playing(&mut self, playing: bool) -> Result<()> {
         self.expect_success(HostCommand::SetPlaying { playing }, "SetPlaying")?;
         self.is_playing = playing;
+        self.transport_state.playing = playing;
         Ok(())
     }
 
@@ -564,12 +665,49 @@ impl PluginInternal for IsolatedPluginImpl {
         )
     }
 
+    fn send_midi_note_tuned_at(
+        &mut self,
+        note: u8,
+        velocity: u8,
+        channel: crate::midi::MidiChannel,
+        tuning_cents: f32,
+        sample_offset: i32,
+    ) -> Result<()> {
+        self.expect_success(
+            HostCommand::SendMidiNoteTunedAt {
+                channel: channel.as_index(),
+                note,
+                velocity,
+                tuning_cents,
+                sample_offset,
+            },
+            "SendMidiNoteTunedAt",
+        )
+    }
+
     fn send_plugin_event(&mut self, event: PluginEvent) -> Result<()> {
         self.expect_success(HostCommand::SendPluginEvent { event }, "SendPluginEvent")
     }
 
     fn midi_panic(&mut self) -> Result<()> {
-        self.expect_success(HostCommand::MidiPanic, "MidiPanic")
+        let generation = self
+            .midi_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        match self.expect_success(HostCommand::MidiPanic, "MidiPanic") {
+            Ok(()) => {
+                if let Ok(mut pending) = self.deferred_panic_generation.lock() {
+                    *pending = None;
+                }
+                Ok(())
+            }
+            Err(Error::MidiQueueFull) => {
+                if let Ok(mut pending) = self.deferred_panic_generation.lock() {
+                    *pending = Some(generation);
+                }
+                Err(Error::MidiQueueFull)
+            }
+            Err(other) => Err(other),
+        }
     }
 
     fn set_bus_active(
@@ -633,14 +771,27 @@ impl PluginInternal for IsolatedPluginImpl {
         velocity: u8,
         sample_offset: i32,
     ) -> Result<crate::midi::NoteId> {
+        self.note_on_tuned(channel, note, velocity, 0.0, sample_offset)
+    }
+
+    fn note_on_tuned(
+        &mut self,
+        channel: crate::midi::MidiChannel,
+        note: u8,
+        velocity: u8,
+        tuning_cents: f32,
+        sample_offset: i32,
+    ) -> Result<crate::midi::NoteId> {
         // The helper owns the real plugin, so it allocates the NoteId; we wrap the raw id back.
         match self.send_command(HostCommand::NoteOn {
             channel: channel.as_index(),
             note,
             velocity,
             sample_offset,
+            tuning_cents,
         })? {
             HostResponse::NoteStarted { note_id } => Ok(crate::midi::NoteId(note_id)),
+            HostResponse::MidiQueueFull => Err(Error::MidiQueueFull),
             HostResponse::Error { message } => Err(Error::Other(format!("NoteOn: {message}"))),
             _ => Err(Error::Other("NoteOn: unexpected response".to_string())),
         }
@@ -889,6 +1040,17 @@ impl PluginInternal for IsolatedPluginImpl {
     fn stop_processing(&mut self) -> Result<()> {
         self.expect_success(HostCommand::StopProcessing, "StopProcessing")?;
         self.is_processing = false;
+        if let Ok(mut pending) = self.deferred_panic_generation.lock() {
+            *pending = None;
+        }
+        Ok(())
+    }
+
+    fn reset_processing(&mut self) -> Result<()> {
+        self.expect_success(HostCommand::ResetProcessing, "ResetProcessing")?;
+        if let Ok(mut pending) = self.deferred_panic_generation.lock() {
+            *pending = None;
+        }
         Ok(())
     }
 
@@ -1160,12 +1322,30 @@ impl IsolatedPluginImpl {
             let _ = fresh.send_command(HostCommand::SetPlaying { playing: false });
         }
 
+        // Replay full host-owned transport state (bar position, cycle bounds, recording/cycle
+        // flags, explicit validity mask, negative preroll positions) when configured.
+        if self.has_explicit_transport_state {
+            let _ = fresh.send_command(HostCommand::SetTransportState {
+                state: self.transport_state,
+            });
+        }
+
         // Restore processing state (parameter values are NOT replayed; see Plugin::recover).
         if self.is_processing {
             let _ = fresh.send_command(HostCommand::StartProcessing);
         }
 
         *process = fresh;
+        // Advance MIDI generation and invalidate stale deferred panic / output-event state from
+        // the crashed helper instance so nothing bleeds across helper generations.
+        self.midi_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if let Ok(mut pending) = self.deferred_panic_generation.lock() {
+            *pending = None;
+        }
+        if let Ok(mut output_events) = self.output_events.lock() {
+            output_events.clear();
+        }
         self.recovery_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
@@ -1378,5 +1558,163 @@ mod tests {
             load.contains(r#""context":"Project""#),
             "load_state must default to a project restore, got {load}"
         );
+    }
+
+    #[test]
+    fn recovery_replays_full_host_owned_transport_state_and_1_32_time_signature() {
+        let fake = FakeHelper::new("full_transport");
+        let mut plugin = isolated(&fake);
+
+        let state = crate::transport::TransportState::new()
+            .with_playing(true)
+            .with_recording(true)
+            .with_cycle_active(true)
+            .with_project_time_samples(-1024)
+            .with_project_time_music(Some(-0.5))
+            .with_bar_position_music(Some(-4.0))
+            .with_cycle(Some(
+                crate::transport::TransportCycle::new(0.0, 8.0).unwrap(),
+            ))
+            .with_tempo(Some(138.0))
+            .with_time_signature(Some(crate::transport::TimeSignature::new(7, 32).unwrap()));
+
+        plugin
+            .set_transport_state(state)
+            .expect("set_transport_state");
+        plugin.recover().expect("recover");
+
+        let requests = fake.requests();
+        let load_index = requests
+            .iter()
+            .rposition(|r| r.contains("LoadPlugin"))
+            .expect("reload LoadPlugin");
+        assert!(
+            requests[load_index].contains("\"time_sig_numerator\":7")
+                && requests[load_index].contains("\"time_sig_denominator\":32"),
+            "LoadPlugin must preserve 7/32 time signature, got {}",
+            requests[load_index]
+        );
+        let replayed = requests[load_index + 1..]
+            .iter()
+            .find(|r| r.contains("SetTransportState"))
+            .expect("recovery must replay SetTransportState");
+        assert!(
+            replayed.contains("\"recording\":true")
+                && replayed.contains("\"cycle_active\":true")
+                && replayed.contains("\"bar_position_music\":-4.0")
+                && replayed.contains("\"project_time_samples\":-1024"),
+            "replayed SetTransportState missing host-owned fields: {replayed}"
+        );
+    }
+
+    #[test]
+    fn tuned_notes_and_reset_processing_marshal_across_isolation() {
+        let fake = FakeHelper::new("tuned_and_reset");
+        let mut plugin = isolated(&fake);
+
+        plugin
+            .send_midi_note_tuned_at(60, 100, crate::midi::MidiChannel::Ch3, -37.5, 24)
+            .expect("send_midi_note_tuned_at");
+        plugin.reset_processing().expect("reset_processing");
+
+        let requests = fake.requests();
+        let tuned = requests
+            .iter()
+            .find(|r| r.contains("SendMidiNoteTunedAt"))
+            .expect("SendMidiNoteTunedAt crossed wire");
+        assert!(
+            tuned.contains("\"channel\":2")
+                && tuned.contains("\"note\":60")
+                && tuned.contains("\"velocity\":100")
+                && tuned.contains("\"tuning_cents\":-37.5")
+                && tuned.contains("\"sample_offset\":24"),
+            "unexpected tuned note payload: {tuned}"
+        );
+        assert!(
+            requests.iter().any(|r| r.contains("ResetProcessing")),
+            "ResetProcessing must cross wire: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn midi_queue_full_and_generation_invalidation_across_helper_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "vst3_iso_full_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let script = dir.join("fake-helper");
+        let mut f = std::fs::File::create(&script).expect("script");
+        write!(
+            f,
+            concat!(
+                "#!/bin/sh\n",
+                "while IFS= read -r line; do\n",
+                "  case \"$line\" in\n",
+                "    *LoadPlugin*) printf '%s\\n' '{{\"PluginInfo\":{{\"vendor\":\"v\",\"name\":\"n\",\"version\":\"1\",\"category\":\"\",\"uid\":\"u\",\"has_gui\":false,\"audio_inputs\":0,\"audio_outputs\":1,\"output_channels\":2,\"has_midi_input\":true,\"has_midi_output\":false}}}}' ;;\n",
+                "    *MidiPanic*) printf '%s\\n' '\"MidiQueueFull\"' ;;\n",
+                "    *NoteOn*) printf '%s\\n' '\"MidiQueueFull\"' ;;\n",
+                "    *) printf '%s\\n' '{{\"Success\":{{\"message\":\"ok\"}}}}' ;;\n",
+                "  esac\n",
+                "done\n"
+            ),
+        )
+        .expect("write script");
+        drop(f);
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let process = PluginHostProcess::new(Some(script.clone()), FAKE_HELPER_TIMEOUT)
+            .expect("spawn fake helper");
+        let info = PluginInfo {
+            path: PathBuf::from("/tmp/fake.vst3"),
+            name: "n".to_string(),
+            vendor: "v".to_string(),
+            version: "1".to_string(),
+            category: String::new(),
+            uid: "u".to_string(),
+            audio_inputs: 0,
+            audio_outputs: 1,
+            has_midi_input: true,
+            has_midi_output: false,
+            has_gui: false,
+        };
+        let mut plugin = IsolatedPluginImpl::new(
+            process,
+            info,
+            44100.0,
+            512,
+            120.0,
+            4,
+            4,
+            2,
+            Some(script),
+            FAKE_HELPER_TIMEOUT,
+            false,
+            0,
+        );
+
+        let gen_before = plugin
+            .midi_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        assert!(matches!(plugin.midi_panic(), Err(Error::MidiQueueFull)));
+        assert_eq!(
+            *plugin.deferred_panic_generation.lock().unwrap(),
+            Some(gen_before)
+        );
+        assert!(matches!(
+            plugin.note_on_tuned(crate::midi::MidiChannel::Ch1, 60, 100, 12.5, 0),
+            Err(Error::MidiQueueFull)
+        ));
+
+        // Helper recovery advances generation and clears stale deferred panic obligations.
+        plugin.recover().expect("recover");
+        let gen_after = plugin
+            .midi_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        assert_eq!(gen_after, gen_before + 1);
+        assert_eq!(*plugin.deferred_panic_generation.lock().unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
