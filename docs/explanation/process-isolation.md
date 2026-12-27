@@ -27,10 +27,13 @@ a second VST3 implementation that could drift out of sync. The command and respo
 [`HostResponse`](https://docs.rs/vst3-host/latest/vst3_host/process_isolation/enum.HostResponse.html))
 live in the library and are shared by both sides.
 
-On macOS, the main AppKit thread handles loading, controller calls, lifecycle changes,
-and native editor callbacks. The stdin worker executes audio processing and forwards
-other requests to that main loop. On other platforms commands run on the main stdin
-thread and native editor windows remain unsupported.
+On macOS, Windows, and Linux, the helper separates control/GUI ownership from audio
+processing: the OS main thread owns the platform UI loop (AppKit `NSApplication` on macOS,
+STA COM/OLE + Win32 message pump on Windows, and lazy X11/XCB + VST3 `IRunLoop` servicing
+on Linux), `Plugin` lifecycle, `ControlLink`, and standalone `PluginWindow` editors. The
+stdin worker executes JSON audio blocks directly without waiting on the UI thread and
+forwards control/GUI commands to the main loop. On other platforms commands run on the main
+stdin thread and native editor windows remain unsupported.
 
 ## Crash and hang containment
 
@@ -125,6 +128,50 @@ Every freshly spawned helper must complete a mandatory `HostCommand::Hello` /
   a terminal failure or is replaced by recovery, its generation advances and any deferred
   operations captured for older generations (as well as stale output events and editor state)
   are invalidated so they can never replay into the newly recovered helper.
+- Optional capability bits in `Hello` negotiate platform features without breaking protocol v2
+  compatibility: `PROCESS_ISOLATION_CAP_REALTIME_IPC` advertises bounded shared-memory
+  realtime audio transport and `PROCESS_ISOLATION_CAP_NATIVE_GUI` advertises helper-owned
+  native editor window support.
+
+### Bounded shared-memory realtime audio transport
+
+For lower IPC overhead and zero host-side heap allocations on the audio callback, opt into
+the bounded shared-memory data plane (`vst3_host::realtime_ipc`, requires the
+`process-isolation` feature):
+
+```rust
+use std::time::Duration;
+use vst3_host::{RealtimeTransportConfig, Vst3Host};
+
+let host = Vst3Host::builder()
+    .with_process_isolation(true)
+    .with_realtime_ipc(true)
+    .realtime_ipc_config(RealtimeTransportConfig::for_plugin(2, 2, 512))
+    .realtime_ipc_deadline(Duration::from_millis(50))
+    .build()?;
+```
+
+- **Fixed-shape, versioned layout**: bus counts, channel counts, frame counts, timestamped
+  MIDI slots, and sample-accurate parameter slots are capped by explicit compile-time
+  ceilings (`MAX_RT_BUSES`, `MAX_RT_CHANNELS`, `MAX_RT_FRAMES`, `MAX_RT_INPUT_MIDI`,
+  `MAX_RT_OUTPUT_MIDI`, `MAX_RT_INPUT_PARAMS`, `MAX_RT_OUTPUT_PARAMS`) and verified by both
+  host and helper on attachment.
+- **Independent control transport**: control, state, and GUI commands continue over the
+  existing JSON stdin/stdout pipe while a dedicated helper audio worker services shared-memory
+  audio blocks.
+- **Zero-allocation hot path & clean failure semantics**: the host audio callback performs no
+  heap allocations — including on deadline timeouts (`Error::PluginTimeout`), helper crashes
+  detected via stdout EOF or closed mapping state (`Error::PluginCrashed`), or stale
+  sequence/generation replies. On `Plugin::recover()`, the host tears down the old mapping and
+  attaches a fresh mapping bound to the new `HelperGeneration`.
+- **Supported platforms & automatic fallback**: supported on Unix (macOS and Linux via `0600`
+  temp-file-backed `MAP_SHARED` `mmap`) and Windows (named pagefile-backed `CreateFileMappingW`
+  with auto-reset Win32 events). Unsupported platforms, helpers that do not advertise
+  `PROCESS_ISOLATION_CAP_REALTIME_IPC`, or individual blocks exceeding the fixed shared-memory
+  capacity fall back cleanly to the JSON pipe audio path.
+- **Scope of RT claims**: this removes host-side IPC allocations and JSON serialization
+  overhead, but cannot guarantee hard-realtime behavior inside third-party plugin DSP running
+  in the helper process.
 
 ## Why it's opt-in, not the default
 
@@ -155,13 +202,17 @@ plugin; it's explicit (not inline) so the expensive respawn stays off the audio 
 
 ## Current limits
 
-- **GUI across the boundary is macOS-only** — on macOS the helper process owns the editor
-  window (the helper runs its own UI run loop), so `open_editor` works and the editor stays
-  in the isolated process. On Windows and Linux it isn't implemented yet and returns an error.
+- **Cross-process editor embedding is not supported** — standalone native editor windows work
+  across the isolation boundary on macOS, Windows, and Linux (the helper owns a `PluginWindow`
+  on its UI thread and supports open, resize, focus, idle/run-loop servicing, user-close
+  signaling via `WM_CLOSE`/`WM_DELETE_WINDOW`, and clean teardown), but the window lives in the
+  helper process rather than parented inside your host window (`EmbeddedEditor` remains
+  in-process).
 - **Recovery loses live state** — `recover()` reloads from the default state; re-apply
   parameters/preset with `save_state`/`load_state` if you need them preserved.
-- **IPC overhead per audio block** — driving audio through isolation marshals each block
-  over the pipe. It works, but it's heavier than in-process and not aimed at the lowest
-  latency.
+- **IPC overhead per audio block** — the default isolation path marshals each block as JSON
+  over the pipe. Opt into `with_realtime_ipc(true)` for the bounded shared-memory data plane
+  when lower latency and zero host callback allocations matter; third-party plugin DSP in the
+  helper still runs outside hard-RT guarantees.
 
 See [Isolate plugin crashes](../how-to/isolate-plugin-crashes.md) for the how-to.

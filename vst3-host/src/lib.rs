@@ -76,6 +76,9 @@ pub mod backends;
 
 pub mod process_isolation;
 
+#[cfg(feature = "process-isolation")]
+pub mod realtime_ipc;
+
 #[cfg(feature = "midi-input")]
 pub mod midi_input;
 
@@ -128,9 +131,16 @@ pub use process_isolation::{
     maybe_run_helper_from_args, maybe_run_helper_with_args, run_helper_process,
     should_run_helper_for_args, HelperGeneration, HelperLaunchMode, HelperProcessConfig,
     HelperStderrMode, DEFAULT_DIAGNOSTIC_STDERR_BYTES, DEFAULT_SELF_HOSTED_HELPER_ARG,
-    DEFAULT_SLOW_COMMAND_TIMEOUT,
+    DEFAULT_SLOW_COMMAND_TIMEOUT, PROCESS_ISOLATION_CAP_NATIVE_GUI,
+    PROCESS_ISOLATION_CAP_REALTIME_IPC,
 };
 pub use realtime::{RealtimePluginRunner, RtControl};
+#[cfg(feature = "process-isolation")]
+pub use realtime_ipc::{
+    RealtimeBlockReport, RealtimeIpcError, RealtimeLayout, RealtimeTransportConfig,
+    RealtimeTransportDescriptor, SharedBusDesc, SharedMidiEvent, SharedParamChange,
+    DEFAULT_RT_BLOCK_DEADLINE,
+};
 pub use transport::{AutomationLane, BlockEvents, MidiClip, Timeline};
 pub use window::PluginWindow;
 
