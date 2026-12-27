@@ -733,8 +733,10 @@ fn clamped_bus_count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, 
 ///
 /// This enum is the single source of truth for the isolation IPC protocol — the
 /// helper binary imports it from here rather than redefining it, so the two halves
-/// can never drift apart.
+/// can never drift apart. Marked `#[non_exhaustive]` so new protocol commands can be
+/// added without breaking downstream match arms.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum HostCommand {
     /// Negotiate the helper protocol version and capabilities before any plugin command.
     ///
@@ -1208,8 +1210,12 @@ pub enum HostCommand {
     Shutdown,
 }
 
-/// Responses from the isolated plugin process
+/// Responses from the isolated plugin process.
+///
+/// Marked `#[non_exhaustive]` so new protocol responses can be added without breaking
+/// downstream match arms.
 #[derive(Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum HostResponse {
     /// Successful reply to [`HostCommand::Hello`].
     Hello {
@@ -2644,8 +2650,12 @@ impl DeferredCommandQueue {
 /// Result type for process isolation operations
 pub type IsolationResult<T> = std::result::Result<T, IsolationError>;
 
-/// Errors that can occur during process isolation
+/// Errors that can occur during process isolation.
+///
+/// Marked `#[non_exhaustive]` so new error variants can be added without breaking
+/// downstream match arms.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum IsolationError {
     /// IO error
     #[error("IO error: {0}")]
@@ -2823,7 +2833,65 @@ mod helper_runtime {
     /// optional shared-memory realtime audio worker.
     type SharedPlugin = Arc<Mutex<Option<ActivePlugin>>>;
 
+    /// Opt out of Windows 11 EcoQoS background power throttling for the helper process.
+    ///
+    /// A windowless helper running DSP in isolation can otherwise be parked on efficiency cores
+    /// by the Windows scheduler, causing audio dropouts. Best-effort and safe on older Windows
+    /// versions where `SetProcessInformation` is absent.
+    #[cfg(target_os = "windows")]
+    fn disable_windows_eco_qos() {
+        use std::ffi::c_void;
+        use winapi::shared::minwindef::{BOOL, DWORD, FARPROC};
+        use winapi::um::libloaderapi::{GetModuleHandleW, GetProcAddress};
+        use winapi::um::processthreadsapi::GetCurrentProcess;
+        use winapi::um::winnt::HANDLE;
+
+        const PROCESS_POWER_THROTTLING: u32 = 4;
+        const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+        const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 1;
+
+        #[repr(C)]
+        struct ProcessPowerThrottlingState {
+            version: u32,
+            control_mask: u32,
+            state_mask: u32,
+        }
+
+        type SetProcessInformationFn =
+            unsafe extern "system" fn(HANDLE, u32, *mut c_void, DWORD) -> BOOL;
+
+        // SAFETY: Dynamically resolves the standard kernel32 export with matching ABI and passes
+        // a valid `ProcessPowerThrottlingState` pointer for the current process pseudo-handle.
+        unsafe {
+            let kernel32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+            let module = GetModuleHandleW(kernel32.as_ptr());
+            if module.is_null() {
+                return;
+            }
+            let sym = GetProcAddress(module, c"SetProcessInformation".as_ptr());
+            if sym.is_null() {
+                return;
+            }
+            let set_process_info: SetProcessInformationFn =
+                std::mem::transmute::<FARPROC, SetProcessInformationFn>(sym);
+            let mut state = ProcessPowerThrottlingState {
+                version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                state_mask: 0,
+            };
+            let _ = set_process_info(
+                GetCurrentProcess(),
+                PROCESS_POWER_THROTTLING,
+                &mut state as *mut _ as *mut c_void,
+                std::mem::size_of::<ProcessPowerThrottlingState>() as DWORD,
+            );
+        }
+    }
+
     pub(super) fn run() {
+        #[cfg(target_os = "windows")]
+        disable_windows_eco_qos();
+
         // Before anything else — certainly before a plugin binary is loaded and can run its own
         // code — take the protocol channel away from stdout. A hosted plugin shares this
         // process's descriptors and third-party plugins do print; on the shared stdout a single

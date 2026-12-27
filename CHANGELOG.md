@@ -46,6 +46,11 @@ All notable changes to `vst3-host` are documented here. The format is based on
 
 ### Fixed
 
+- **Empty main-bus speaker arrangement negotiation & Windows platform hardening**:
+  - Proposed stereo (`SpeakerArrangement::STEREO`) during default `setBusArrangements` negotiation when a plugin advertises an empty (`0`) main-bus arrangement, fell back from zero-channel `getBusInfo` to `getBusArrangement`, and allocated stereo fallback buffers for active zero-channel buses so plugins cannot dereference a null channel-pointer array on `process()`.
+  - Opted the Windows process-isolation helper (`run_helper_process`) out of Windows 11 EcoQoS background power throttling via `SetProcessInformation(ProcessPowerThrottling)`.
+  - Attached and cleanly detached cross-thread input (`AttachThreadInput`) for Windows `EmbeddedEditor` child `HWND`s when the host parent window belongs to a different UI thread.
+  - Marked `HostCommand`, `HostResponse`, and `IsolationError` `#[non_exhaustive]` alongside `Error` so future `0.13.x` protocol and error additions stay SemVer-compatible.
 - **Self-referencing `Compatibility` class IDs** ([#68]):
   - Skip only the self-referencing `Old` ID (with a warning) when a plugin's `moduleinfo.json` or runtime `IPluginCompatibility` JSON lists a class's own UID in `Old`, preserving all sibling valid predecessor IDs instead of rejecting the plugin or discarding the entire compatibility entry.
 - **Concurrency, COM, focus, and isolation lifecycle hardening**:

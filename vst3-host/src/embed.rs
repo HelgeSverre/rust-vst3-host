@@ -997,12 +997,49 @@ mod windows {
     use winapi::shared::minwindef::{FARPROC, UINT};
     use winapi::shared::windef::HWND;
     use winapi::um::libloaderapi::{GetModuleHandleW, GetProcAddress};
+    use winapi::um::processthreadsapi::GetCurrentThreadId;
     use winapi::um::winuser::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetFocus, IsChild, IsWindowVisible,
-        RegisterClassExW, SetFocus, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOP,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WNDCLASSEXW,
-        WS_CHILD, WS_VISIBLE,
+        AttachThreadInput, CreateWindowExW, DefWindowProcW, DestroyWindow, GetFocus,
+        GetWindowThreadProcessId, IsChild, IsWindowVisible, RegisterClassExW, SetFocus,
+        SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WNDCLASSEXW, WS_CHILD, WS_VISIBLE,
     };
+
+    /// RAII guard for cross-thread `AttachThreadInput` when a host parent `HWND` lives on a
+    /// different UI thread than the embedded child window. Ensures focus, mouse capture, and IME
+    /// behave like a same-thread child and always detaches on error or drop.
+    struct AttachedThreadInput {
+        owner_thread: u32,
+        parent_thread: u32,
+        attached: bool,
+    }
+
+    impl AttachedThreadInput {
+        unsafe fn attach(parent_hwnd: HWND) -> Self {
+            let owner_thread = GetCurrentThreadId();
+            let parent_thread = GetWindowThreadProcessId(parent_hwnd, std::ptr::null_mut());
+            let attached = owner_thread != 0
+                && parent_thread != 0
+                && owner_thread != parent_thread
+                && AttachThreadInput(owner_thread, parent_thread, 1) != 0;
+            Self {
+                owner_thread,
+                parent_thread,
+                attached,
+            }
+        }
+    }
+
+    impl Drop for AttachedThreadInput {
+        fn drop(&mut self) {
+            if self.attached {
+                // SAFETY: `owner_thread` and `parent_thread` were attached by `Self::attach`.
+                unsafe {
+                    AttachThreadInput(self.owner_thread, self.parent_thread, 0);
+                }
+            }
+        }
+    }
 
     type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> UINT;
 
@@ -1035,6 +1072,8 @@ mod windows {
     pub struct WinEmbed {
         parent: HWND,
         child: HWND,
+        // Dropped automatically after `WinEmbed::drop` destroys `child`.
+        _thread_input: AttachedThreadInput,
     }
 
     impl WinEmbed {
@@ -1050,6 +1089,7 @@ mod windows {
             };
             unsafe {
                 let parent_hwnd = h.hwnd.get() as HWND;
+                let thread_input = AttachedThreadInput::attach(parent_hwnd);
                 let hinstance = GetModuleHandleW(std::ptr::null());
 
                 // Register a child window class (idempotent across calls).
@@ -1103,6 +1143,7 @@ mod windows {
                 Ok(Self {
                     parent: parent_hwnd,
                     child,
+                    _thread_input: thread_input,
                 })
             }
         }
