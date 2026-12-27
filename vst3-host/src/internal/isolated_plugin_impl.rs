@@ -594,6 +594,18 @@ impl PluginInternal for IsolatedPluginImpl {
         )
     }
 
+    fn set_parameter_batch(
+        &mut self,
+        changes: &[crate::parameters::ParameterChange],
+    ) -> Result<()> {
+        self.expect_success(
+            HostCommand::SetParameterBatch {
+                changes: changes.to_vec(),
+            },
+            "SetParameterBatch",
+        )
+    }
+
     fn set_tempo(&mut self, bpm: f64) -> Result<()> {
         self.expect_success(HostCommand::SetTempo { bpm }, "SetTempo")?;
         // Track the accepted transport state so a post-crash reload replays it instead of the
@@ -2045,5 +2057,51 @@ mod tests {
         plugin
             .set_tempo(110.0)
             .expect("helper stays alive after unsupported/malformed errors");
+    }
+
+    #[test]
+    fn set_parameter_batch_marshals_in_single_ipc_roundtrip_and_propagates_errors() {
+        use crate::parameters::ParameterChange;
+
+        let fake = FakeHelper::with_extra_cases(
+            "param_batch_roundtrip",
+            "    *SetParameterBatch*999*) printf '%s\\n' '{\"Error\":{\"message\":\"parameter change queue full\"}}' ;;\n",
+        );
+        let mut plugin = isolated_with_recovery(&fake, false, 0);
+
+        let batch = [
+            ParameterChange::new(1, 0.25, 0),
+            ParameterChange::new(2, 0.75, 16),
+            ParameterChange::new(3, 1.0, 64),
+        ];
+        plugin
+            .set_parameter_batch(&batch)
+            .expect("batch IPC roundtrip");
+
+        let batch_reqs: Vec<String> = fake
+            .requests()
+            .into_iter()
+            .filter(|req| req.contains("SetParameterBatch"))
+            .collect();
+        assert_eq!(
+            batch_reqs.len(),
+            1,
+            "batch must cross the IPC boundary in a single request: {batch_reqs:?}"
+        );
+        match serde_json::from_str::<HostCommand>(&batch_reqs[0])
+            .expect("decode recorded SetParameterBatch")
+        {
+            HostCommand::SetParameterBatch { changes } => assert_eq!(changes, batch),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Helper overflow/rejection error propagates cleanly.
+        let err = plugin
+            .set_parameter_batch(&[ParameterChange::new(999, 0.5, 0)])
+            .expect_err("helper error must propagate");
+        assert!(
+            err.to_string().contains("parameter change queue full"),
+            "unexpected error: {err}"
+        );
     }
 }

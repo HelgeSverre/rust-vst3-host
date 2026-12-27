@@ -217,3 +217,87 @@ fn a_learn_the_link_takes_is_rebuilt_and_routed_without_the_plugin() {
     );
     assert_eq!(plugin.get_units().expect("units")[0].name, "Learned Root");
 }
+
+/// Text formatting/parsing and state capture through `ControlLink` succeed on the control thread
+/// while another thread holds the `Plugin` mutex, and state saved via the link round-trips back
+/// through `Plugin::load_state`.
+#[test]
+#[ignore = "needs test_plugins/Dexed.vst3"]
+fn control_link_reads_and_state_save_work_while_plugin_mutex_is_held() {
+    use std::sync::{mpsc, Arc, Mutex};
+
+    let Some(plugin) = load() else { return };
+    let link = plugin
+        .control_link()
+        .expect("an in-process plugin has a link");
+    let params = link.get_parameters().expect("get_parameters via link");
+    assert!(!params.is_empty());
+    let first = &params[0];
+
+    let plugin = Arc::new(Mutex::new(plugin));
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+
+    let (formatted, saved_state) = std::thread::scope(|s| {
+        let plugin_ref = Arc::clone(&plugin);
+        s.spawn(move || {
+            let _guard = plugin_ref.lock().expect("lock plugin");
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let formatted = link
+            .format_parameter(first.id, first.value)
+            .expect("format_parameter via link while Plugin is locked");
+        let saved_state = link
+            .save_state()
+            .expect("save_state via link while Plugin is stopped and locked");
+        release_tx.send(()).unwrap();
+        (formatted, saved_state)
+    });
+
+    assert!(!formatted.is_empty());
+    assert!(!saved_state.is_empty());
+    plugin
+        .lock()
+        .expect("re-lock plugin")
+        .load_state(&saved_state)
+        .expect("round-trip load_state from link snapshot");
+}
+
+/// Bounded batch parameter changes round-trip across the process-isolation helper boundary.
+#[cfg(feature = "process-isolation")]
+#[test]
+#[ignore = "needs test_plugins/TestSynth.vst3 and helper binary"]
+fn isolated_parameter_batch_round_trips_through_helper() {
+    if !std::path::Path::new(TEST_SYNTH).exists() {
+        println!("Test plugin not found at {TEST_SYNTH}, skipping");
+        return;
+    }
+    let mut host = Vst3Host::builder()
+        .sample_rate(48_000.0)
+        .block_size(512)
+        .with_process_isolation(true)
+        .build()
+        .expect("build isolated host");
+    let mut plugin = host.load_plugin(TEST_SYNTH).expect("load isolated plugin");
+    let params = plugin.get_parameters().expect("get_parameters");
+    assert!(!params.is_empty());
+    let id = params[0].id;
+
+    plugin.start_processing().expect("start processing");
+    plugin
+        .set_parameter_batch(&[
+            vst3_host::ParameterChange::new(id, 0.25, 0),
+            vst3_host::ParameterChange::new(id, 0.75, 64),
+        ])
+        .expect("set_parameter_batch over IPC");
+    let mut buffers = AudioBuffers::new(0, 2, 128, 48_000.0);
+    plugin.process_audio(&mut buffers).expect("process");
+    let got = plugin.get_parameter(id).expect("get_parameter");
+    assert!(
+        (got - 0.75).abs() < 1e-6,
+        "expected final batch value 0.75, got {got}"
+    );
+}
