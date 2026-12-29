@@ -6,6 +6,17 @@ All notable changes to `vst3-host` are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-29
+
+### Fixed
+
+- Fixed a hang when loading or inspecting plugins such as TICK 0.6.0 on Linux
+  ([#69](https://github.com/HelgeSverre/rust-vst3-host/issues/69)). For bundles without
+  `moduleinfo.json`, default loads, loads by current class ID, and detailed discovery now
+  initialize the audio component before querying runtime compatibility. If the optional
+  query fails, these operations continue without mappings. Restoring a retired class ID
+  still checks compatibility before selecting the replacement component.
+
 ## [0.13.0] - 2026-12-27
 
 ### Breaking Changes / Upgrade Notes
@@ -1051,7 +1062,8 @@ offline audio I/O, richer process isolation, metering, and a much more capable i
 - Initial release: safe VST3 hosting — discover, load, parameters, MIDI, audio playback, state
   save/restore, and process isolation.
 
-[Unreleased]: https://github.com/HelgeSverre/rust-vst3-host/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/HelgeSverre/rust-vst3-host/compare/v0.13.1...HEAD
+[0.13.1]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.13.1
 [0.13.0]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.13.0
 [0.12.0]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.12.0
 [0.11.3]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.3

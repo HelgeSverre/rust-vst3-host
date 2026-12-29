@@ -4,6 +4,99 @@ All notable changes to `vst3-host` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project aims to follow
 [Semantic Versioning](https://semver.org/) (pre-1.0: new features bump the minor version).
 
+## [Unreleased]
+
+## [0.13.1] - 2026-12-29
+
+### Fixed
+
+- Fixed a hang when loading or inspecting plugins such as TICK 0.6.0 on Linux
+  ([#69](https://github.com/HelgeSverre/rust-vst3-host/issues/69)). For bundles without
+  `moduleinfo.json`, default loads, loads by current class ID, and detailed discovery now
+  initialize the audio component before querying runtime compatibility. If the optional
+  query fails, these operations continue without mappings. Restoring a retired class ID
+  still checks compatibility before selecting the replacement component.
+
+## [0.13.0] - 2026-12-27
+
+### Breaking Changes / Upgrade Notes
+
+- **Process isolation protocol v2:** `vst3-host` now performs a mandatory `Hello` version/capability handshake on helper startup. Downstream apps using `process-isolation` must rebuild/ship a matching `0.13.0` `vst3-host-helper` binary (or adopt the new self-hosted re-exec mode via `Vst3HostBuilder::self_hosted_helper()`).
+- **Struct/enum additions:** `Parameter` gained `pub is_list: bool`; `HostCommand::NoteOn` gained `tuning_cents: f32`; `HostCommand`, `HostResponse`, and `IsolationError` are now marked `#[non_exhaustive]` alongside `Error`.
+
+### Added
+
+- **Linux/X11 XEmbed 0.5 & host-context `IRunLoop`** ([#26], [#34], [#35]):
+  - `PluginWindow` implements the XEmbed 0.5 embedder handshake on Linux (`_XEMBED` / `_XEMBED_INFO`), adopting child windows created or reparented asynchronously after `attached()`, tracking `XEMBED_MAPPED`, forwarding focus transitions, and using checked XCB requests so transient child windows cannot disrupt event polling. Added `x11_child_probe` example and live Xvfb XEmbed assertions in `editor_smoke`.
+  - `HostApplication` exposes `Steinberg::Linux::IRunLoop`, sharing an ownership-tagged registry with `HostPlugFrame` serviced through `Plugin::service_run_loop` / `ControlLink::service_run_loop`.
+  - X11 connection file descriptors are classified at registration and serviced once per tick even when `poll()` reports no unread socket bytes (draining userspace-buffered XCB/VSTGUI events) without spinning non-X11 descriptors.
+- **Decoupled native editor embedding & focus ownership** ([#36]):
+  - Added the MSRV-1.85-compatible `native-embed` feature (`raw-window-handle` without `egui`), with `egui-widgets` enabling `native-embed` for backwards compatibility and adding `egui::Rect` <-> `EditorRect` conversions.
+  - Added `EditorFocusController` (`EditorFocusPolicy`, `KeyboardOwner`, `EditorKeyEvent`, `KeyRoute`, `KeyRelease`) and scoped native focus, visibility, bring-to-front, and key-routing hooks on `EmbeddedEditor` across macOS, Windows, and Linux/X11.
+- **Cross-platform isolated editors, protocol v2, self-reexec, and shared-memory RT IPC** ([#37], [#41], [#42], [#50]):
+  - Added native standalone editor windows in process-isolated Windows and Linux helpers alongside macOS, with separated UI/control thread ownership, user close signaling, and resize/focus/service IPC commands.
+  - Added bounded, zero-allocation shared-memory realtime audio transport (`vst3_host::realtime_ipc`, opt-in via `Vst3HostBuilder::with_realtime_ipc(true)`) with 64-byte-aligned fixed-shape layouts, capability negotiation, deadlines, stale-generation rejection, crash recovery, and automatic JSON fallback.
+  - Added mandatory protocol v2 `Hello` version/capability negotiation, monotonic `HelperGeneration` tracking, typed `IsolationError` (separating `TransientOverload` from terminal failures), and generation-invalidated `DeferredCommandQueue`.
+  - Added opt-in self-hosted executable re-exec helper mode (`Vst3HostBuilder::self_hosted_helper`, `maybe_run_helper_from_args`, `run_helper_process`), configurable slow-command timeout, and bounded helper `stderr` capture (`HelperStderrMode`).
+- **Full host-owned `ProcessContext`, tuned note-on, and bounded MIDI release guarantees** ([#38], [#39], [#40]):
+  - Added `TimeSignature` (up to `1/32`), `TransportCycle`, `TransportValidity`, `TransportState`, monotonic `continuous_time_samples`, `set_transport_state`, `set_recording`, `set_cycle`, and `set_bar_position` across `Plugin`, `RtControl`, `AudioHandle`, and process isolation.
+  - Added validated note-on tuning in cents (`note_on_tuned`, `send_midi_note_tuned`) with exact release semantics and isolation parity.
+  - Added `Error::MidiQueueFull`, `Plugin::reset_processing()`, and bounded `NoteReleaseTracker` guaranteeing release capacity accounting before accepting notes and preserving FIFO panic/release retries under queue saturation.
+- **Live bus topology, borrowed planar/in-place audio, and lazy editor probing** ([#46], [#47], [#48]):
+  - Added `BusType`, `AudioBusInfo`, `EventBusInfo`, `EventBusLayout`, `PluginBusTopology`, `HostingMode`, `ControllerArchitecture`, `SamplePrecision`, `PluginCapabilities`, `PluginMetadata`, and `Plugin::refresh_metadata()`.
+  - Added borrowed planar and safe zero-copy in-place bus processing (`PlanarAudioBuffers`, `PlanarInPlaceBuffers`, `Plugin::process_planar`, `Plugin::process_planar_in_place`, `Plugin::supports_in_place_processing`).
+  - Added opt-in `EditorProbePolicy::Lazy` (`Vst3HostBuilder::probe_editor_on_load(false)`, `DiscoveryOptions`, `EditorCapability`) to avoid speculative `createView` calls during discovery and plugin load.
+- **Parameter feedback, `ControlLink` text/state handles, parameter mirror, and list/batch API** ([#31], [#43], [#51], [#55]):
+  - Delivered processor `outputParameterChanges` to the plugin's edit controller on the control thread while keeping host observers and editor gestures independent.
+  - Extended `ControlLink` with lock-free-of-`Plugin` `format_parameter`, `parse_parameter`, `get_parameter`, `get_parameters`, `capture_state`, `save_state`, and `capture_controller_state` (with single-component processing safety).
+  - Separated bounded sample-accurate parameter point queues (with same-offset coalescing and `reserve_input_parameters` / `input_parameter_refusals`) from a lock-free latest-value `ParameterMirror` with restore-revision ordering.
+  - Exposed `Parameter::is_list` (`kIsList`) and added atomic bounded batch parameter updates (`ParameterChange`, `Plugin::set_parameter_batch`, `RtControl::set_parameter_batch`, single-roundtrip `HostCommand::SetParameterBatch`).
+- **Opt-in direct `IConnectionPoint` policy for yabridge** ([#49]):
+  - Added `Vst3HostBuilder::connection_policy(ConnectionPolicy::Direct)` while keeping safe `ConnectionPolicy::Proxy` as the default.
+
+### Changed
+
+- **Hot-path audio, parameter, and IPC performance**:
+  - Made `Plugin::process_planar` and `Plugin::process_planar_in_place` strictly zero-allocation in steady state by validating borrowed bus layouts directly against active `AudioBusBuffers` instead of allocating temporary `AudioBusLayout` vectors per block (verified by `alloc_tests`).
+  - Replaced per-chunk full-table `ParameterMirror` atomic scans with a lane-level `dirty_consumers` gate and compact per-consumer `AtomicU64` dirty bitsets (with 64-byte aligned slots), reducing idle audio-thread drains to a single atomic load.
+  - Fused `AudioLevels` peak + RMS computation into a single 4-way unrolled pass, switched `Plugin::process_*` level updates to non-blocking `try_lock` when no audio callback is registered, switched `ParameterAutomation::value_at_time` to `O(log N)` binary search (`partition_point`), added atomic fast paths to `HostEventList`/`ParameterChanges`, added a single-chunk event clamping fast path, frame-scoped `clear_outputs(frames)`, O(1) `MidiMappingCache` lookup, `swap_remove` in `NoteReleaseTracker::note_off`, 64-byte cache-line separation in `realtime_ipc::SharedHeader`, coalesced `DataExchangeState` worker wakeups, and single-pass module inspection in `get_detailed_plugin_info_with_options`.
+  - Added a zero-dependency micro-benchmark suite (`vst3-host/benches/hot_paths.rs`), extracted `internal::parameter_mirror` from `plugin_impl.rs`, and added `just clean` to `justfile`.
+
+### Fixed
+
+- **Empty main-bus speaker arrangement negotiation & Windows platform hardening**:
+  - Proposed stereo (`SpeakerArrangement::STEREO`) during default `setBusArrangements` negotiation when a plugin advertises an empty (`0`) main-bus arrangement, fell back from zero-channel `getBusInfo` to `getBusArrangement`, and allocated stereo fallback buffers for active zero-channel buses so plugins cannot dereference a null channel-pointer array on `process()`.
+  - Opted the Windows process-isolation helper (`run_helper_process`) out of Windows 11 EcoQoS background power throttling via `SetProcessInformation(ProcessPowerThrottling)`.
+  - Attached and cleanly detached cross-thread input (`AttachThreadInput`) for Windows `EmbeddedEditor` child `HWND`s when the host parent window belongs to a different UI thread.
+  - Marked `HostCommand`, `HostResponse`, and `IsolationError` `#[non_exhaustive]` alongside `Error` so future `0.13.x` protocol and error additions stay SemVer-compatible.
+- **Self-referencing `Compatibility` class IDs** ([#68]):
+  - Skip only the self-referencing `Old` ID (with a warning) when a plugin's `moduleinfo.json` or runtime `IPluginCompatibility` JSON lists a class's own UID in `Old`, preserving all sibling valid predecessor IDs instead of rejecting the plugin or discarding the entire compatibility entry.
+- **Concurrency, COM, focus, and isolation lifecycle hardening**:
+  - Gated concurrent `ControlLink` COM calls and `CacheRebuild::build` behind an in-flight `ControlCallGate` drained by `PluginImpl::drop` before `terminate_component()` and module unload, eliminating a use-after-terminate / use-after-unload race.
+  - Guarded `HostAttributeList::getString` against `size_in_bytes < 2` (preventing an out-of-bounds UTF-16 NUL write).
+  - Filtered Linux XEmbed `FocusIn`/`FocusOut` events for `NotifyDetail::Inferior` and `NotifyMode::Grab`/`Ungrab`, prevented transient secondary child windows from clobbering the tracked XEmbed client, and cleared stale Windows `HWND` close/DPI entries and orphaned macOS `NSView` subviews on editor-open errors.
+  - Suppressed OS `is_repeat` key-downs in `EditorFocusController::on_key_down` after synthetic focus-change/hide/teardown releases so repeats cannot re-arm stuck keys.
+  - Kept `IsolatedPluginImpl::generation()` synchronized with `PluginHostProcess::generation()` across recovery, checked recovery replay errors (including `StartProcessing`), replayed `SetBusArrangements` and `SetBusActive` overrides on recovery, and wired shared-memory realtime transport faults into `kill_for_fault()` so `auto_recover` recovers cleanly instead of stranding `process()`.
+  - Checked `set_component_active(false)` failures across all lifecycle transitions, prevented duplicate `controller.setState` on single-component plugins in `load_state_with_context`, closed the delayed host-input vs preset-refresh race in `ParameterMirror`, fixed `ConnectionProxy` close-race drop double-counting and rollback cleanup, released pending `IContextMenuTarget` refs before `terminate()`, validated `self.is_valid()` in `TimeSignature::bar_start_music`, and added missing `required-features = ["cpal-backend"]` for `parameter_automation` and `trance_timeline_gui` examples.
+- **Plugin factory lifetime through teardown** ([#28], contributed by [SaadAttieh]):
+  - Kept the `IPluginFactory` COM reference alive on `PluginImpl` until after component/controller teardown and release, immediately before the module is unloaded. Closing a Waves plugin (`WaveShell1-VST3 14.19` on Windows) previously often crashed with an access violation when `terminate()` touched the already-released factory.
+- **Linux unload segfaults & shared module leases** ([#27], [#29]):
+  - Kept loaded Linux `.so` modules mapped across unload after `ModuleExit` so plugin background threads outliving `ModuleExit` never fault on unmapped code, and joined the `vst3-data-exchange` worker inside `DataExchangeState::shutdown()` before module drop.
+  - Shared VST3 module leases per canonical binary path with a retained module-scoped `ModuleHostContext` across instances so scans/probes or secondary classes cannot unload active code or drop factory host context prematurely.
+- **Safe foreground VST3 Data Exchange servicing** ([#32]):
+  - Added bounded, zero-copy foreground Data Exchange pumping during `service_host_requests` / `ControlLink::service` without holding lifecycle locks across vendor callbacks.
+- **Bounded off-thread `IConnectionPoint` snapshots & `IBStream::read` EOF verification** ([#33], [#44]):
+  - Bounded off-thread `ConnectionProxy::notify` by total payload bytes and count using a lock-free `ArrayQueue` + non-waiting `try_lock` + flat arena buffer recycling + overflow stats.
+  - Verified and pinned Steinberg-compliant `MemoryStream::read` EOF semantics (`kResultOk` with 0 bytes read) with zero-copy direct reads and comprehensive boundary tests.
+- **Windows per-monitor DPI chrome sizing & bounded `WM_TIMER` servicing** ([#45]):
+  - Dynamically resolved `AdjustWindowRectExForDpi` (falling back to `AdjustWindowRectEx`) in `PluginWindow::open` and `resize_native_window`, and drained a bounded batch of `WM_TIMER` messages during `service_platform_events` to prevent timer starvation under continuous host repaint.
+- **Discovery & `moduleinfo.json` hardening** ([#30], [#52], [#53]):
+  - Treated empty or ASCII-whitespace-only `moduleinfo.json` as absent (falling back to factory discovery).
+  - Dropped invalid optional `Compatibility` entries with warning diagnostics while keeping core factory/`Classes` validation strict and bounded.
+  - Made Windows/Linux bundle binary selection deterministic and added bounded Windows PE ABI inspection (`x86`, `x64`, `ARM64`, `ARM64EC`, `ARM64X`).
+- **Test helper `ETXTBSY` hardening** ([#54]):
+  - Synchronized fake helper/probe executable script creation in unit and integration tests behind explicit write/serialization guards.
+
 ## [0.12.0] - 2026-12-10
 
 Fixes and additions ported from community forks, reviewed and adapted to the current code. Thanks
@@ -86,7 +179,6 @@ history.
   `ClassInfo::{sub_categories, vendor, sdk_version}` are new public fields. Code that builds
   these structs with struct literals must add the fields, or end the literal with
   `..Default::default()`. This release is therefore a minor one.
-
 
 ## [0.11.3] - 2026-12-09
 
@@ -970,7 +1062,9 @@ offline audio I/O, richer process isolation, metering, and a much more capable i
 - Initial release: safe VST3 hosting — discover, load, parameters, MIDI, audio playback, state
   save/restore, and process isolation.
 
-[Unreleased]: https://github.com/HelgeSverre/rust-vst3-host/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/HelgeSverre/rust-vst3-host/compare/v0.13.1...HEAD
+[0.13.1]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.13.1
+[0.13.0]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.13.0
 [0.12.0]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.12.0
 [0.11.3]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.3
 [0.11.2]: https://github.com/HelgeSverre/rust-vst3-host/releases/tag/v0.11.2
@@ -1005,8 +1099,40 @@ offline audio I/O, richer process isolation, metering, and a much more capable i
 [#21]: https://github.com/HelgeSverre/rust-vst3-host/pull/21
 [#24]: https://github.com/HelgeSverre/rust-vst3-host/pull/24
 [#25]: https://github.com/HelgeSverre/rust-vst3-host/issues/25
+[#26]: https://github.com/HelgeSverre/rust-vst3-host/issues/26
+[#27]: https://github.com/HelgeSverre/rust-vst3-host/issues/27
+[#28]: https://github.com/HelgeSverre/rust-vst3-host/pull/28
+[#29]: https://github.com/HelgeSverre/rust-vst3-host/issues/29
+[#30]: https://github.com/HelgeSverre/rust-vst3-host/issues/30
+[#31]: https://github.com/HelgeSverre/rust-vst3-host/issues/31
+[#32]: https://github.com/HelgeSverre/rust-vst3-host/issues/32
+[#33]: https://github.com/HelgeSverre/rust-vst3-host/issues/33
+[#34]: https://github.com/HelgeSverre/rust-vst3-host/issues/34
+[#35]: https://github.com/HelgeSverre/rust-vst3-host/issues/35
+[#36]: https://github.com/HelgeSverre/rust-vst3-host/issues/36
+[#37]: https://github.com/HelgeSverre/rust-vst3-host/issues/37
+[#38]: https://github.com/HelgeSverre/rust-vst3-host/issues/38
+[#39]: https://github.com/HelgeSverre/rust-vst3-host/issues/39
+[#40]: https://github.com/HelgeSverre/rust-vst3-host/issues/40
+[#41]: https://github.com/HelgeSverre/rust-vst3-host/issues/41
+[#42]: https://github.com/HelgeSverre/rust-vst3-host/issues/42
+[#43]: https://github.com/HelgeSverre/rust-vst3-host/issues/43
+[#44]: https://github.com/HelgeSverre/rust-vst3-host/issues/44
+[#45]: https://github.com/HelgeSverre/rust-vst3-host/issues/45
+[#46]: https://github.com/HelgeSverre/rust-vst3-host/issues/46
+[#47]: https://github.com/HelgeSverre/rust-vst3-host/issues/47
+[#48]: https://github.com/HelgeSverre/rust-vst3-host/issues/48
+[#49]: https://github.com/HelgeSverre/rust-vst3-host/issues/49
+[#50]: https://github.com/HelgeSverre/rust-vst3-host/issues/50
+[#51]: https://github.com/HelgeSverre/rust-vst3-host/issues/51
+[#52]: https://github.com/HelgeSverre/rust-vst3-host/issues/52
+[#53]: https://github.com/HelgeSverre/rust-vst3-host/issues/53
+[#54]: https://github.com/HelgeSverre/rust-vst3-host/issues/54
+[#55]: https://github.com/HelgeSverre/rust-vst3-host/issues/55
+[#68]: https://github.com/HelgeSverre/rust-vst3-host/issues/68
 [jasonstaczek]: https://github.com/jasonstaczek
 [TY17-write]: https://github.com/TY17-write
 [pchdev]: https://github.com/pchdev
 [Rodvader8]: https://github.com/Rodvader8
 [mikerodd]: https://github.com/mikerodd
+[SaadAttieh]: https://github.com/SaadAttieh
