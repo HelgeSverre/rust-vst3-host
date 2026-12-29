@@ -256,20 +256,34 @@ pub(crate) fn discover_snapshots(
     Ok(snapshots)
 }
 
+pub(crate) fn factory_class_count(factory: &ComPtr<IPluginFactory>) -> Result<i32> {
+    let count = unsafe { factory.countClasses() };
+    if count < 0 || count as usize > MAX_CLASSES {
+        return invalid(format!(
+            "factory class count {count} is outside 0..={MAX_CLASSES}"
+        ));
+    }
+    Ok(count)
+}
+
+/// Once a component has been selected, compatibility is advisory. Keep the
+/// parser's bounds, but discard invalid metadata instead of failing the load.
+pub(crate) fn optional_factory_compatibility(
+    factory: &ComPtr<IPluginFactory>,
+) -> Vec<ClassCompatibility> {
+    read_factory_compatibility(factory).unwrap_or_else(|error| {
+        log::warn!("Ignoring runtime compatibility mappings: {error}");
+        Vec::new()
+    })
+}
+
 pub(crate) fn read_factory_compatibility(
     factory: &ComPtr<IPluginFactory>,
 ) -> Result<Vec<ClassCompatibility>> {
     unsafe {
-        let class_count = factory.countClasses();
-        if class_count < 0 || class_count as usize > MAX_CLASSES {
-            return invalid(format!(
-                "factory class count {class_count} is outside 0..={MAX_CLASSES}"
-            ));
-        }
-
         let mut audio_class_ids = HashSet::new();
         let mut compatibility_class_id = None;
-        for index in 0..class_count {
+        for index in 0..factory_class_count(factory)? {
             let mut class_info: PClassInfo = std::mem::zeroed();
             let result = factory.getClassInfo(index, &mut class_info);
             if result != kResultOk && result != kResultTrue {
@@ -368,21 +382,15 @@ fn parse_runtime_compatibility(
     validate_compatibility_value("runtime compatibility JSON", value, valid_new_class_ids)
 }
 
+/// Return the selected class and any mappings needed to resolve it. Never
+/// instantiate the compatibility class just to select a current audio class.
 pub(crate) fn resolve_factory_audio_class_id(
     factory: &ComPtr<IPluginFactory>,
-    compatibility: &[ClassCompatibility],
     requested_class_id: &str,
-) -> Result<String> {
+) -> Result<(String, Option<Vec<ClassCompatibility>>)> {
     let requested = normalize_uid("requested class id", requested_class_id)?;
     unsafe {
-        let class_count = factory.countClasses();
-        if class_count < 0 || class_count as usize > MAX_CLASSES {
-            return invalid(format!(
-                "factory class count {class_count} is outside 0..={MAX_CLASSES}"
-            ));
-        }
-        let mut audio_class_ids = HashSet::new();
-        for index in 0..class_count {
+        for index in 0..factory_class_count(factory)? {
             let mut class_info: PClassInfo = std::mem::zeroed();
             let result = factory.getClassInfo(index, &mut class_info);
             if result != kResultOk && result != kResultTrue {
@@ -392,26 +400,31 @@ pub(crate) fn resolve_factory_audio_class_id(
             }
             let category = crate::internal::utils::c_str_to_string(&class_info.category);
             if category.contains("Audio Module Class") {
-                audio_class_ids.insert(crate::internal::utils::format_class_uid(&class_info.cid));
+                let id = crate::internal::utils::format_class_uid(&class_info.cid);
+                if crate::internal::utils::class_uid_matches(&id, &requested) {
+                    return Ok((id, None));
+                }
             }
         }
-        if audio_class_ids.contains(&requested) {
-            return Ok(requested);
-        }
-        if let Some(mapping) = compatibility.iter().find(|mapping| {
+    }
+
+    // Only a retired id needs mappings up front. The reader already validates
+    // every replacement against the factory's exported audio classes.
+    let compatibility = read_factory_compatibility(factory)?;
+    let mapping = compatibility
+        .iter()
+        .find(|mapping| {
             mapping
                 .old_class_ids
                 .iter()
                 .any(|old| crate::internal::utils::class_uid_matches(old, &requested))
-        }) {
-            if audio_class_ids.contains(&mapping.new_class_id) {
-                return Ok(mapping.new_class_id.clone());
-            }
-        }
-        Err(Error::PluginLoadFailed(format!(
-            "audio component class {requested} was not found in plugin"
-        )))
-    }
+        })
+        .ok_or_else(|| {
+            Error::PluginLoadFailed(format!(
+                "audio component class {requested} was not found in plugin"
+            ))
+        })?;
+    Ok((mapping.new_class_id.clone(), Some(compatibility)))
 }
 
 fn validate(raw: RawModuleInfo, source: PathBuf) -> Result<Option<ModuleInfo>> {

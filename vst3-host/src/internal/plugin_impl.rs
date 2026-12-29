@@ -2633,14 +2633,12 @@ impl PluginImpl {
                 .as_ref()
                 .map(|p| p.as_ptr() as *mut FUnknown)
                 .unwrap_or(ptr::null_mut());
-            let compatibility = match module_info {
-                Some(module_info) => module_info.compatibility.clone(),
-                None => crate::internal::module_info::read_factory_compatibility(&factory)?,
-            };
-            let target_class_id = match requested_class_id {
-                Some(requested) if module_info.is_some() => Some(
-                    module_info
-                        .and_then(|module_info| module_info.resolve_class_id(requested))
+            // Some(empty) is authoritative too. Only None needs a runtime
+            // query after initialization, including when no class was requested.
+            let mut compatibility = module_info.map(|info| info.compatibility.clone());
+            let target_class_id = match (requested_class_id, module_info) {
+                (Some(requested), Some(info)) => Some(
+                    info.resolve_class_id(requested)
                         .ok_or_else(|| {
                             Error::PluginLoadFailed(format!(
                                 "class id {requested} is not declared by {}",
@@ -2649,14 +2647,13 @@ impl PluginImpl {
                         })?
                         .to_string(),
                 ),
-                Some(requested) => Some(
-                    crate::internal::module_info::resolve_factory_audio_class_id(
-                        &factory,
-                        &compatibility,
-                        requested,
-                    )?,
-                ),
-                None => None,
+                (Some(requested), None) => {
+                    let (target, mappings) =
+                        super::module_info::resolve_factory_audio_class_id(&factory, requested)?;
+                    compatibility = mappings;
+                    Some(target)
+                }
+                (None, _) => None,
             };
 
             // Find and create the audio component
@@ -2688,6 +2685,11 @@ impl PluginImpl {
                 InitializedComponent::new(component.clone(), Arc::clone(&run_loop));
             #[cfg(not(target_os = "linux"))]
             let mut initialized = InitializedComponent::new(component.clone());
+
+            // Some JUCE plugins construct a processor in getCompatibilityJSON
+            // and hang without the live component's runtime (#69).
+            let compatibility = compatibility
+                .unwrap_or_else(|| super::module_info::optional_factory_compatibility(&factory));
 
             // VST3 3.7 requires hosts to query this after initialize and before activation.
             // Older processors do not expose it; `None` selects the safe legacy context.
@@ -3152,7 +3154,7 @@ impl PluginImpl {
         factory: &ComPtr<IPluginFactory>,
         target_class_id: Option<&str>,
     ) -> Result<(ComPtr<IComponent>, i32)> {
-        let num_classes = factory.countClasses();
+        let num_classes = super::module_info::factory_class_count(factory)?;
 
         for i in 0..num_classes {
             let mut class_info = std::mem::zeroed();
@@ -15086,6 +15088,15 @@ mod audio_topology_fixture_tests {
 
     #[test]
     fn plugin_factory_outlives_terminate_and_drops_before_module() {
+        check_factory_lifecycle(None);
+    }
+
+    #[test]
+    fn current_class_defers_compatibility_until_after_initialize() {
+        check_factory_lifecycle(Some("28282828282828282828282828282828"));
+    }
+
+    fn check_factory_lifecycle(requested: Option<&str>) {
         struct FactoryLifetimeComponent {
             factory_alive: Arc<AtomicBool>,
             events: Arc<Mutex<Vec<&'static str>>>,
@@ -15107,6 +15118,7 @@ mod audio_topology_fixture_tests {
 
         impl IPluginBaseTrait for FactoryLifetimeComponent {
             unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+                self.events.lock().unwrap().push("component_initialize");
                 kResultOk
             }
 
@@ -15223,6 +15235,20 @@ mod audio_topology_fixture_tests {
             }
         }
 
+        struct Compatibility(Arc<Mutex<Vec<&'static str>>>);
+
+        impl Class for Compatibility {
+            type Interfaces = (IPluginCompatibility,);
+        }
+
+        impl IPluginCompatibilityTrait for Compatibility {
+            unsafe fn getCompatibilityJSON(&self, _stream: *mut IBStream) -> tresult {
+                // Record the order instead of hanging on an early call like TICK (#69).
+                self.0.lock().unwrap().push("compatibility_query");
+                kResultFalse
+            }
+        }
+
         struct FactoryLifetimeFactory {
             factory_alive: Arc<AtomicBool>,
             events: Arc<Mutex<Vec<&'static str>>>,
@@ -15253,18 +15279,24 @@ mod audio_topology_fixture_tests {
             }
 
             unsafe fn countClasses(&self) -> int32 {
-                1
+                2
             }
 
             unsafe fn getClassInfo(&self, index: int32, info: *mut PClassInfo) -> tresult {
-                if index != 0 || info.is_null() {
+                if !(0..2).contains(&index) || info.is_null() {
                     return kInvalidArgument;
                 }
                 let info = &mut *info;
                 *info = std::mem::zeroed();
-                info.cid = [0x28 as char8; 16];
+                let category = if index == 0 {
+                    info.cid = [0x28 as char8; 16];
+                    "Audio Module Class"
+                } else {
+                    info.cid = [0x29 as char8; 16];
+                    "Plugin Compatibility Class"
+                };
                 info.cardinality = PClassInfo_::ClassCardinality_::kManyInstances as int32;
-                for (dst, &byte) in info.category.iter_mut().zip(b"Audio Module Class\0") {
+                for (dst, byte) in info.category.iter_mut().zip(category.bytes()) {
                     *dst = byte as char8;
                 }
                 for (dst, &byte) in info.name.iter_mut().zip(b"FactoryLifetimeMock\0") {
@@ -15275,12 +15307,21 @@ mod audio_topology_fixture_tests {
 
             unsafe fn createInstance(
                 &self,
-                _cid: FIDString,
+                cid: FIDString,
                 _iid: FIDString,
                 obj: *mut *mut std::ffi::c_void,
             ) -> tresult {
-                if obj.is_null() {
+                if cid.is_null() || obj.is_null() {
                     return kInvalidArgument;
+                }
+                if *cid.cast::<TUID>() == [0x29 as char8; 16] {
+                    self.events.lock().unwrap().push("compatibility_create");
+                    *obj = ComWrapper::new(Compatibility(Arc::clone(&self.events)))
+                        .to_com_ptr::<IPluginCompatibility>()
+                        .unwrap()
+                        .into_raw()
+                        .cast();
+                    return kResultOk;
                 }
                 let component = ComWrapper::new(FactoryLifetimeComponent {
                     factory_alive: Arc::clone(&self.factory_alive),
@@ -15340,7 +15381,7 @@ mod audio_topology_fixture_tests {
         let plugin = PluginImpl::load_from_module(
             Path::new("/fake/factory-lifetime.vst3"),
             Box::new(module),
-            None,
+            requested,
             None,
             crate::host::ConnectionPolicy::Proxy,
             EditorProbePolicy::Lazy,
@@ -15361,6 +15402,9 @@ mod audio_topology_fixture_tests {
         assert_eq!(
             *events.lock().unwrap(),
             vec![
+                "component_initialize",
+                "compatibility_create",
+                "compatibility_query",
                 "component_terminate",
                 "component_drop",
                 "factory_drop",

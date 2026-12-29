@@ -514,14 +514,11 @@ fn inspect_plugin_bundle(
             email: crate::internal::utils::c_str_to_string(&factory_info_raw.email),
             flags: factory_info_raw.flags,
         });
-        let compatibility = if collect_details {
-            match module_info.as_ref() {
-                Some(module_info) => module_info.compatibility.clone(),
-                None => crate::internal::module_info::read_factory_compatibility(&factory)?,
-            }
-        } else {
-            Vec::new()
-        };
+        let mut compatibility = module_info
+            .as_ref()
+            .map(|info| info.compatibility.clone())
+            .unwrap_or_default();
+        let num_classes = crate::internal::module_info::factory_class_count(&factory)?;
         let classes = if collect_details {
             collect_classes(&factory)
         } else {
@@ -530,7 +527,6 @@ fn inspect_plugin_bundle(
         let mut buses = BusLayout::default();
 
         // Find audio component
-        let num_classes = factory.countClasses();
         let mut plugin_name = String::new();
         let mut category = String::new();
         let mut version = String::new();
@@ -601,7 +597,24 @@ fn inspect_plugin_bundle(
                             })?;
 
                         // Initialize with a host context (null crashes u-he/Waves plugins).
-                        component.initialize(context);
+                        let result = component.initialize(context);
+                        if result != kResultOk {
+                            // Keep the class metadata. A failed initialize must not
+                            // be paired with terminate or followed by bus queries.
+                            log::warn!(
+                                "IComponent::initialize failed during discovery: {result:#x}"
+                            );
+                            break;
+                        }
+
+                        // As in PluginImpl, keep the component alive during the
+                        // optional runtime query. Older JUCE plugins need it (#69).
+                        if collect_details && module_info.is_none() {
+                            compatibility =
+                                crate::internal::module_info::optional_factory_compatibility(
+                                    &factory,
+                                );
+                        }
 
                         // Get bus counts
                         audio_inputs = component.getBusCount(kAudio as i32, kInput as i32) as u32;
