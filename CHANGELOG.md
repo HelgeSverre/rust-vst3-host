@@ -6,6 +6,17 @@ All notable changes to `vst3-host` are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a segfault in `GetPluginFactory` when a JUCE plugin such as TICK 0.6.0 is loaded again
+  after its last instance was dropped
+  ([#70](https://github.com/HelgeSverre/rust-vst3-host/issues/70)). Each loaded module now
+  retains one factory reference. On Linux/Android and with the standard macOS CFBundle
+  loader, the initialized module, its factory, and its host context stay resident until
+  process exit instead of running `ModuleExit` / `bundleExit` when the last instance or
+  discovery probe drops. Use process isolation to reclaim them by exiting the helper. Windows
+  and the macOS private-namespace loader still unload on the last drop.
+
 ## [0.13.1] - 2026-12-29
 
 ### Fixed
