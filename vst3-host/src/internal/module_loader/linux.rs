@@ -12,11 +12,12 @@
 //! inside `ModuleExit` and return before those threads have exited. Unmapping the shared object
 //! via `dlclose` while those threads are still unwinding causes a host `SIGSEGV`.
 //!
-//! Therefore, [`LinuxModule::drop`] still calls `ModuleExit` (serialized on final active lease
-//! drop by the shared module registry), but intentionally skips `dlclose` so the `.so` stays
-//! mapped until process exit. Reloading the same path later reuses the existing mapping and
-//! calls `ModuleEntry` again. This vendor-thread safety policy is intentionally isolated here,
-//! separate from the cross-platform shared module lease registry in `module_loader/mod.rs`.
+//! The shared registry therefore keeps successfully loaded modules initialized until process
+//! exit, including a factory reference and the factory's host context. Keeping only the mapping
+//! while cycling `ModuleExit` / `ModuleEntry` can leave a JUCE singleton factory dangling on
+//! reload. A subsequent lease reuses the same initialized module without repeating `dlopen`.
+//! [`LinuxModule::drop`] still pairs entry with exit for modules used outside the registry,
+//! and skips `dlclose` to protect outstanding vendor threads.
 
 use super::{ModuleLoader, VstModule};
 use crate::error::{Error, Result};
@@ -164,6 +165,10 @@ impl LinuxModule {
 }
 
 impl VstModule for LinuxModule {
+    fn keep_loaded(&self) -> bool {
+        true
+    }
+
     fn get_factory(&self) -> Result<*mut IPluginFactory> {
         let factory = unsafe { (self.get_factory_fn)() };
         if factory.is_null() {

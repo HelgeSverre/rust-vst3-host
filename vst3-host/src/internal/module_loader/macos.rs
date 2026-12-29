@@ -5,6 +5,10 @@
 //! - Must call bundleEntry after CFBundleLoadExecutable and before GetPluginFactory
 //! - Must call bundleExit before unloading or on program termination
 //! - Host must reject plugins not exporting these functions
+//!
+//! The registry keeps successful CFBundle loads initialized until process exit, retaining the
+//! factory and its host context. CFBundle unloading can leave the executable mapped, so destroying
+//! its singleton factory and re-entering the image can crash in GetPluginFactory on a later load.
 
 use super::{ModuleLoader, VstModule};
 use crate::error::{Error, Result};
@@ -287,6 +291,12 @@ unsafe impl Send for MacOSModule {}
 unsafe impl Sync for MacOSModule {}
 
 impl VstModule for MacOSModule {
+    fn keep_loaded(&self) -> bool {
+        // CFBundleUnloadExecutable may leave JUCE's image mapped. Re-entering it after the
+        // singleton factory was released can call through a dangling pointer (TICK 0.6.0).
+        true
+    }
+
     fn get_factory(&self) -> Result<*mut IPluginFactory> {
         match self.get_factory_fn {
             Some(factory_fn) => {

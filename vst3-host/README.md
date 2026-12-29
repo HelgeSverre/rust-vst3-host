@@ -12,6 +12,12 @@ run them in a child process so a plugin crash cannot take your application down.
 The public API contains no `unsafe` and exposes no COM pointers. All VST3 COM interaction
 lives inside the crate.
 
+Dropping a plugin terminates its component and controller. On Linux/Android and with the
+standard macOS CFBundle loader, the initialized module, one factory reference, and its host
+context remain resident until process exit so JUCE plugins can be loaded again safely.
+Memory and module resources for each distinct loaded binary remain allocated for that process.
+Use process isolation when you need to reclaim them by exiting the helper.
+
 ```rust
 use vst3_host::{midi::MidiChannel, simple};
 

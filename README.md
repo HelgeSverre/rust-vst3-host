@@ -265,6 +265,12 @@ Guide: [Monitor audio levels](docs/how-to/monitor-audio-levels.md).
 The [architecture guide](docs/explanation/architecture.md) covers the layering, and the
 [VST3 primer](docs/explanation/vst3-primer.md) covers the plugin model if VST3 is new to you.
 
+Dropping a plugin terminates its component and controller. On Linux/Android and with the
+standard macOS CFBundle loader, the initialized module, one factory reference, and its host
+context remain resident until process exit so JUCE plugins can be loaded again safely.
+Memory and module resources for each distinct loaded binary remain allocated for that process.
+Use process isolation when you need to reclaim them by exiting the helper.
+
 ## Platform support
 
 | | macOS | Windows | Linux |
