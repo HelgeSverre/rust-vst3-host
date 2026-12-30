@@ -58,7 +58,8 @@ These are deliberately separate:
 
 - **Scanning** (`scan_plugin_paths`) just walks the filesystem — fast, safe, loads nothing.
 - **Inspecting** (`discover_plugins`, `get_detailed_plugin_info`) instantiates a plugin to
-  read its metadata.
+  read its metadata. `discover_plugins` does that in a `vst3-host-probe` child process when
+  the probe binary is available.
 - **Loading** (`load_plugin`) fully initializes a plugin for use.
 
 Keeping them apart lets a UI populate a plugin list instantly and only pay the loading cost

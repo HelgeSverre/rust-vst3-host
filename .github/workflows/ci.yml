@@ -34,8 +34,10 @@ jobs:
       # the whole handshake (attach, content scale, resizeView -> onSize) rather than just "it
       # didn't crash". Only TestSynth, because it is built from source here — Dexed is not in the
       # repository (`*.vst3` is gitignored), so its half of `editor_open_tests` skips itself.
-      - name: Editor smoke (TestSynth)
-        run: cargo run -p vst3-host --example editor_smoke -- test_plugins/TestSynth.vst3
+      - name: Reload and editor smoke (TestSynth)
+        run: |
+          cargo test -p vst3-host --all-features --test module_reload_tests -- --ignored --nocapture
+          cargo run -p vst3-host --example editor_smoke -- test_plugins/TestSynth.vst3
       - name: Editor + resize regression tests
         run: |
           cargo test -p vst3-host --all-features --test editor_open_tests -- --ignored --nocapture
@@ -64,8 +66,10 @@ jobs:
       # The X11/XCB editor path only ever got compiled here. `xvfb-run` gives it a display so it
       # is actually exercised: window creation, X11EmbedWindowID attach, and the host's
       # ConfigureWindow answer to the plugin's resize request.
-      - name: Editor smoke (TestSynth, under Xvfb)
-        run: xvfb-run -a cargo run -p vst3-host --example editor_smoke -- test_plugins/TestSynth.vst3
+      - name: Reload and editor smoke (TestSynth, under Xvfb)
+        run: |
+          cargo test -p vst3-host --all-features --test module_reload_tests -- --ignored --nocapture
+          xvfb-run -a cargo run -p vst3-host --example editor_smoke -- test_plugins/TestSynth.vst3
       - name: Editor + resize regression tests (under Xvfb)
         run: |
           xvfb-run -a cargo test -p vst3-host --all-features --test editor_open_tests -- --ignored --nocapture
@@ -126,8 +130,10 @@ jobs:
       # windows-latest runs the job in an interactive desktop session, so the HWND editor path
       # (CreateWindowExW, GetDpiForWindow, the plugin's resizeView answered with SetWindowPos)
       # runs for real rather than only compiling.
-      - name: Editor smoke (TestSynth)
-        run: cargo run -p vst3-host --example editor_smoke -- test_plugins/TestSynth.vst3
+      - name: Reload and editor smoke (TestSynth)
+        run: |
+          cargo test -p vst3-host --all-features --test module_reload_tests -- --ignored --nocapture
+          cargo run -p vst3-host --example editor_smoke -- test_plugins/TestSynth.vst3
       - name: Editor + resize regression tests
         run: |
           cargo test -p vst3-host --all-features --test editor_open_tests -- --ignored --nocapture

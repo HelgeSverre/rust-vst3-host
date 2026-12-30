@@ -58,6 +58,34 @@ pub enum ConnectionPolicy {
     Direct,
 }
 
+/// Unload every plugin module that is loaded in this process but no longer in use.
+///
+/// On Linux and macOS a module stays initialized after its last [`Plugin`] or
+/// in-process discovery scan drops it, because some plugins crash when their module is
+/// exited and entered again. This releases those modules: the factory first, then
+/// `ModuleExit` / `bundleExit`, then the module's host context. Modules that a live plugin
+/// still uses are left alone. Returns the number of modules unloaded.
+///
+/// Call it once at shutdown, after dropping every plugin and before `main` returns, so each
+/// module gets its exit call ahead of process teardown. Loading a plugin again after this
+/// call enters its module a second time, which is the sequence that crashes plugins such as
+/// TICK 0.6.0.
+///
+/// Process-isolated plugins live in the helper process and are not affected.
+///
+/// ```no_run
+/// # fn main() -> vst3_host::Result<()> {
+/// let plugin = vst3_host::simple::load_plugin("/path/to/plugin.vst3")?;
+/// // ... use the plugin ...
+/// drop(plugin);
+/// vst3_host::unload_idle_modules();
+/// # Ok(())
+/// # }
+/// ```
+pub fn unload_idle_modules() -> usize {
+    crate::internal::module_loader::unload_idle_modules()
+}
+
 /// VST3 host instance
 pub struct Vst3Host {
     /// Audio configuration
@@ -85,6 +113,8 @@ pub struct Vst3Host {
     pub(crate) auto_recover_max_retries: u32,
     /// Per-plugin timeout for the crash-resistant discovery probe ([`Self::discover_plugins_safe`]).
     pub(crate) probe_timeout: std::time::Duration,
+    /// Whether [`Self::discover_plugins`] introspects in this process even when the probe exists.
+    pub(crate) in_process_discovery: bool,
     /// How dual-component plugins connect their processor and controller over `IConnectionPoint`.
     pub(crate) connection_policy: ConnectionPolicy,
     /// Policy controlling whether speculative `createView` editor probing runs during load/discovery.
@@ -131,17 +161,22 @@ impl Vst3Host {
 
     /// Discover VST3 plugins in configured scan paths.
     ///
-    /// # This can take your process down
+    /// When the `vst3-host-probe` binary can be located (beside the executable, or through
+    /// `VST3_HOST_PROBE_PATH`), each candidate is introspected in a short-lived child process:
+    /// a plugin that crashes or hangs is skipped with a warning, and no scanned module stays
+    /// loaded in this process. [`Self::discover_plugins_safe`] does the same and also reports
+    /// which plugins were skipped and why.
     ///
-    /// Every candidate is instantiated **in this process** to read its metadata, so a plugin that
+    /// # Without the probe this can take your process down
+    ///
+    /// When the probe is missing, or [`Vst3HostBuilder::in_process_discovery`] is set, every
+    /// candidate is instantiated **in this process** to read its metadata, so a plugin that
     /// aborts, segfaults, or throws a C++ exception through the Rust frames during its own
     /// initialisation kills the host — there is nothing this function can catch. That is not
     /// hypothetical: a licensed Waves plugin in a normal `/Library/Audio/Plug-Ins/VST3` aborts
-    /// with "Rust cannot catch foreign exceptions" during its license check.
-    ///
-    /// Prefer [`Self::discover_plugins_safe`], which introspects each plugin in a short-lived
-    /// child process and reports the casualties as skips instead of dying. Use this one only when
-    /// you control which plugins are present.
+    /// with "Rust cannot catch foreign exceptions" during its license check. On Linux and macOS
+    /// each module scanned this way also stays loaded until [`unload_idle_modules`] or process
+    /// exit.
     pub fn discover_plugins(&mut self) -> Result<Vec<PluginInfo>> {
         let mut all_paths = self.custom_paths.clone();
 
@@ -154,11 +189,10 @@ impl Vst3Host {
         let plugin_paths = crate::discovery::scan_directories(&all_paths)?;
 
         // Get plugin info for each found plugin
-        let discovery_options =
-            DiscoveryOptions::default().with_editor_probe_policy(self.editor_probe_policy);
+        let probe = self.discovery_probe();
         let mut plugins = Vec::new();
         for path in plugin_paths {
-            match crate::discovery::get_plugin_info_with_options(&path, discovery_options) {
+            match self.scan_plugin_info(probe.as_deref(), &path) {
                 Ok(info) => plugins.push(info),
                 Err(e) => {
                     log::warn!("Failed to get info for plugin {}: {}", path.display(), e);
@@ -188,7 +222,8 @@ impl Vst3Host {
     ///
     /// The callback receives [`DiscoveryProgress`] events: one `Started` at the
     /// beginning, a `Found` or `Error` per candidate, and a final `Completed`.
-    /// Returns the successfully-inspected plugins, same as [`Self::discover_plugins`].
+    /// Returns the successfully-inspected plugins, same as [`Self::discover_plugins`], and
+    /// chooses between the probe and in-process introspection the same way.
     pub fn discover_plugins_with_callback<F>(
         &mut self,
         mut on_progress: F,
@@ -209,11 +244,10 @@ impl Vst3Host {
             total_plugins: total,
         });
 
-        let discovery_options =
-            DiscoveryOptions::default().with_editor_probe_policy(self.editor_probe_policy);
+        let probe = self.discovery_probe();
         let mut plugins = Vec::new();
         for (index, path) in plugin_paths.into_iter().enumerate() {
-            match crate::discovery::get_plugin_info_with_options(&path, discovery_options) {
+            match self.scan_plugin_info(probe.as_deref(), &path) {
                 Ok(info) => {
                     on_progress(DiscoveryProgress::Found {
                         plugin: info.clone(),
@@ -239,19 +273,47 @@ impl Vst3Host {
         Ok(plugins)
     }
 
+    /// The probe binary scans should use, or `None` to introspect in this process.
+    fn discovery_probe(&self) -> Option<std::path::PathBuf> {
+        if self.in_process_discovery {
+            return None;
+        }
+        let probe = crate::discovery::locate_probe_binary();
+        if probe.is_none() {
+            log::debug!("vst3-host-probe not found; discovering plugins in-process");
+        }
+        probe
+    }
+
+    /// Introspect one scan candidate through `probe`, or in this process without one.
+    fn scan_plugin_info(
+        &self,
+        probe: Option<&std::path::Path>,
+        path: &std::path::Path,
+    ) -> Result<PluginInfo> {
+        let Some(probe) = probe else {
+            let options =
+                DiscoveryOptions::default().with_editor_probe_policy(self.editor_probe_policy);
+            return crate::discovery::get_plugin_info_with_options(path, options);
+        };
+        let mut info =
+            crate::discovery::probe_plugin_info_with(probe, path, self.probe_timeout)?.info;
+        // The probe reports controller presence; `Lazy` never treats that as proof of a GUI.
+        if self.editor_probe_policy == EditorProbePolicy::Lazy {
+            info.has_gui = false;
+        }
+        Ok(info)
+    }
+
     /// Crash-resistantly discover plugins in the configured scan paths.
     ///
-    /// Unlike [`Self::discover_plugins`] — which instantiates each plugin **in-process**
-    /// to read its metadata, so a single plugin that `abort()`s or makes a pure-virtual
-    /// call during init takes down the whole host — this introspects every plugin in a
-    /// throwaway child process (`vst3-host-probe`). A plugin that crashes kills only that
-    /// child; the scan completes and returns the plugins it could introspect, recording
-    /// the skipped ones (and why) in the returned
-    /// [`SafeDiscoveryReport`](crate::discovery::SafeDiscoveryReport).
+    /// Introspects every plugin in a throwaway child process (`vst3-host-probe`). A plugin
+    /// that `abort()`s or makes a pure-virtual call during init kills only that child; the
+    /// scan completes and returns the plugins it could introspect, recording the skipped ones
+    /// (and why) in the returned [`SafeDiscoveryReport`](crate::discovery::SafeDiscoveryReport).
     ///
-    /// Trade-off: this spawns one probe process per plugin, so it is slower than the
-    /// in-process path. Use it to safely scan an untrusted folder; keep
-    /// [`Self::discover_plugins`] for speed when you trust the plugins.
+    /// Unlike [`Self::discover_plugins`], this never falls back to in-process introspection
+    /// and it records every skipped plugin with the reason.
     ///
     /// The probe timeout per plugin defaults to
     /// [`DEFAULT_PROBE_TIMEOUT`](crate::discovery::DEFAULT_PROBE_TIMEOUT); override it with
@@ -549,6 +611,7 @@ impl Default for Vst3Host {
             auto_recover_plugins: false,
             auto_recover_max_retries: 1,
             probe_timeout: crate::discovery::DEFAULT_PROBE_TIMEOUT,
+            in_process_discovery: false,
             connection_policy: ConnectionPolicy::Proxy,
             editor_probe_policy: EditorProbePolicy::ProbeOnLoad,
             #[cfg(feature = "process-isolation")]
@@ -579,6 +642,7 @@ pub struct Vst3HostBuilder {
     auto_recover_plugins: bool,
     auto_recover_max_retries: Option<u32>,
     probe_timeout: Option<std::time::Duration>,
+    in_process_discovery: bool,
     connection_policy: ConnectionPolicy,
     editor_probe_policy: EditorProbePolicy,
     #[cfg(feature = "process-isolation")]
@@ -801,6 +865,18 @@ impl Vst3HostBuilder {
         self
     }
 
+    /// Make [`Vst3Host::discover_plugins`] and [`Vst3Host::discover_plugins_with_callback`]
+    /// introspect every plugin in this process, even when the `vst3-host-probe` binary is
+    /// available (default `false`).
+    ///
+    /// In-process scanning is faster, but a plugin that crashes during introspection takes the
+    /// host down, and on Linux and macOS every scanned module stays loaded until
+    /// [`unload_idle_modules`] or process exit.
+    pub fn in_process_discovery(mut self, enabled: bool) -> Self {
+        self.in_process_discovery = enabled;
+        self
+    }
+
     /// Configure how dual-component plugins connect their processor and edit controller over
     /// `IConnectionPoint` for in-process loads.
     ///
@@ -914,6 +990,7 @@ impl Vst3HostBuilder {
             probe_timeout: self
                 .probe_timeout
                 .unwrap_or(crate::discovery::DEFAULT_PROBE_TIMEOUT),
+            in_process_discovery: self.in_process_discovery,
             connection_policy: self.connection_policy,
             editor_probe_policy: self.editor_probe_policy,
             #[cfg(feature = "process-isolation")]

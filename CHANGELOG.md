@@ -6,6 +6,32 @@ All notable changes to `vst3-host` are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a segfault in `GetPluginFactory` when a JUCE plugin such as TICK 0.6.0 is loaded again
+  after its last instance was dropped
+  ([#70](https://github.com/HelgeSverre/rust-vst3-host/issues/70)). Each loaded module now
+  retains one factory reference. On Linux/Android and with the standard macOS CFBundle
+  loader, the initialized module, its factory, and its host context stay resident until
+  process exit instead of running `ModuleExit` / `bundleExit` when the last instance or
+  discovery probe drops. Windows and the macOS private-namespace loader still unload on the
+  last drop.
+
+### Added
+
+- `unload_idle_modules()` unloads every module that stayed resident and is no longer in use,
+  releasing its factory and running `ModuleExit` / `bundleExit`. Call it at shutdown after
+  dropping every plugin.
+- `Vst3HostBuilder::in_process_discovery` forces `discover_plugins` to introspect in-process.
+
+### Changed
+
+- `Vst3Host::discover_plugins`, `discover_plugins_with_callback`, and
+  `simple::discover_plugins` now introspect each plugin through the `vst3-host-probe` child
+  process when that binary can be located. A plugin that crashes or hangs is skipped, and no
+  scanned module stays loaded in the host. Without the probe they introspect in-process as
+  before.
+
 ## [0.13.1] - 2026-12-29
 
 ### Fixed

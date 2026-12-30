@@ -1,6 +1,6 @@
 //! Platform-specific VST3 module loading implementations and shared module lease registry.
 //!
-//! Each unique VST3 module binary (keyed by canonical path) is initialized once while active and
+//! Each unique VST3 module binary (keyed by canonical path) is initialized once while loaded and
 //! shared across all concurrent plugin instances and discovery probes via [`ModuleLease`]:
 //! - `ModuleEntry` / `bundleEntry` / `InitDll` runs once when the first active lease is acquired.
 //! - A module-scoped [`ModuleHostContext`] is bound via `IPluginFactory3::setHostContext` and
@@ -8,9 +8,10 @@
 //!   second instance closing out of order can never unload active code or leave `gPluginContext`
 //!   dangling.
 //! - Final unload and subsequent reloads on the same canonical path are strictly serialized.
-//! - Platform-specific policies for vendor modules whose background threads outlive `ModuleExit`
-//!   (such as keeping Linux `.so` mappings resident) live in the platform loader (`linux.rs`),
-//!   separate from lease refcounting here.
+//! - Each loaded module retains a factory reference so singleton factories survive gaps between
+//!   clients. It is released before module teardown.
+//! - Linux/Android and macOS CFBundle modules remain initialized, with their factory and host
+//!   context, until process exit. Other loaders tear down the module when the final lease drops.
 
 use crate::error::{Error, Result};
 use crate::internal::com_implementations::HostApplication;
@@ -38,6 +39,11 @@ pub trait VstModule: Send + Sync {
     /// Get the plugin factory from the module
     fn get_factory(&self) -> Result<*mut IPluginFactory>;
 
+    /// Keep this initialized module in the registry between active leases.
+    fn keep_loaded(&self) -> bool {
+        false
+    }
+
     /// Get the path to the module (diagnostics / config record)
     #[allow(dead_code)]
     fn path(&self) -> &Path;
@@ -46,6 +52,10 @@ pub trait VstModule: Send + Sync {
 impl VstModule for Box<dyn VstModule> {
     fn get_factory(&self) -> Result<*mut IPluginFactory> {
         (**self).get_factory()
+    }
+
+    fn keep_loaded(&self) -> bool {
+        (**self).keep_loaded()
     }
 
     fn path(&self) -> &Path {
@@ -103,14 +113,15 @@ impl FactoryHostContext for ModuleHostContext {
 }
 
 struct SharedModule<M, C> {
+    /// Serializes factory access and retains one COM reference, including between clients.
+    /// Declared first so the reference releases before module teardown and host context drop.
+    factory: Mutex<Option<ComPtr<IPluginFactory>>>,
     /// Underlying platform module (`ModuleExit` / `bundleExit` / `ExitDll` runs on drop).
-    /// Declared FIRST so Rust drops it BEFORE `host_context`.
+    /// Declared before `host_context` so the context outlives module teardown.
     module: M,
     /// Module-scoped host context; outlives `module` so `gPluginContext` stays valid during
     /// final module exit and static destructors.
     host_context: C,
-    /// Serializes `GetPluginFactory` + `IPluginFactory3::setHostContext` on this module.
-    factory_lock: Mutex<()>,
 }
 
 struct ActiveModule<M, C> {
@@ -166,9 +177,9 @@ impl<M: VstModule + 'static, C: FactoryHostContext + 'static> ModuleRegistry<M, 
             match load_fn(&canonical_key) {
                 Ok(module) => {
                     let shared = Arc::new(SharedModule {
+                        factory: Mutex::new(None),
                         module,
                         host_context,
-                        factory_lock: Mutex::new(()),
                     });
                     *state = Some(ActiveModule {
                         leases: 1,
@@ -193,6 +204,30 @@ impl<M: VstModule + 'static, C: FactoryHostContext + 'static> ModuleRegistry<M, 
             slot,
             shared: Some(shared),
         })
+    }
+
+    /// Tear down every resident module that has no active lease, returning how many were
+    /// torn down. Each teardown holds that slot's state lock, so it is serialized against a
+    /// racing acquire on the same path.
+    fn unload_idle(&self) -> usize {
+        let slots: Vec<_> = {
+            let slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+            slots
+                .iter()
+                .map(|(key, slot)| (key.clone(), Arc::clone(slot)))
+                .collect()
+        };
+        let mut unloaded = 0;
+        for (key, slot) in slots {
+            let mut state = slot.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.as_ref().is_some_and(|active| active.leases == 0) {
+                drop(state.take());
+                unloaded += 1;
+            }
+            drop(state);
+            self.prune_if_unused(&key, &slot);
+        }
+        unloaded
     }
 
     fn prune_if_unused(&self, key: &Path, slot: &Arc<ModuleSlot<M, C>>) {
@@ -225,10 +260,7 @@ impl<M: VstModule + 'static, C: FactoryHostContext + 'static> VstModule for Modu
         let shared = self.shared.as_ref().ok_or_else(|| {
             Error::PluginLoadFailed("VST3 module lease has already been released".to_string())
         })?;
-        let _guard = shared
-            .factory_lock
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut retained_factory = shared.factory.lock().unwrap_or_else(|p| p.into_inner());
         let factory_ptr = shared.module.get_factory()?;
         if factory_ptr.is_null() {
             return Err(Error::PluginLoadFailed(
@@ -242,6 +274,9 @@ impl<M: VstModule + 'static, C: FactoryHostContext + 'static> VstModule for Modu
         // only its own `QueryInterface` reference when `factory3` drops.
         unsafe {
             if let Some(factory_ref) = ComRef::<IPluginFactory>::from_raw(factory_ptr) {
+                // Preserve the caller's +1 and take exactly one additional reference for the
+                // module. Keeping only the binary mapped does not keep its singleton alive.
+                retained_factory.get_or_insert_with(|| factory_ref.to_com_ptr());
                 if let Some(factory3) = factory_ref.cast::<IPluginFactory3>() {
                     let context = shared.host_context.as_unknown_ptr();
                     let result = factory3.setHostContext(context);
@@ -267,7 +302,7 @@ impl<M: VstModule + 'static, C: FactoryHostContext + 'static> Drop for ModuleLea
         let mut final_module = None;
         if let Some(active) = state.as_mut() {
             active.leases = active.leases.saturating_sub(1);
-            if active.leases == 0 {
+            if active.leases == 0 && !active.shared.module.keep_loaded() {
                 final_module = state.take().map(|active| active.shared);
             }
         }
@@ -379,8 +414,10 @@ fn load_platform_module(original_path: &Path, canonical_path: &Path) -> Result<B
 ///
 /// Multiple active loads or discovery probes targeting the same canonical module binary share a
 /// single initialized platform module and module-scoped `IPluginFactory3` host context. Platform
-/// teardown (`ModuleExit` / `bundleExit` / `ExitDll`) runs once, serialized, when the final active
-/// lease drops.
+/// teardown runs once, serialized, when the final active lease drops for unloading loaders.
+/// Linux/Android and macOS CFBundle loaders keep the initialized module, factory, and host context
+/// resident until process exit to support plugins that cannot safely exit and re-enter a mapped
+/// module.
 pub fn load_module(path: &Path) -> Result<Box<dyn VstModule>> {
     let canonical_key = canonical_module_key(path)?;
     let lease = global_registry().acquire(
@@ -389,6 +426,14 @@ pub fn load_module(path: &Path) -> Result<Box<dyn VstModule>> {
         ModuleHostContext::new,
     )?;
     Ok(Box::new(lease))
+}
+
+/// Tear down every resident module that no plugin instance or discovery probe is using.
+///
+/// Releases the retained factory reference, runs `ModuleExit` / `bundleExit`, then drops the
+/// module host context. Returns the number of modules torn down.
+pub fn unload_idle_modules() -> usize {
+    global_registry().unload_idle()
 }
 
 /// Pure, platform-independent binary-header parsing for architecture-mismatch diagnostics.
@@ -663,6 +708,15 @@ mod tests {
     struct MockFactory {
         seen_contexts: Arc<Mutex<Vec<usize>>>,
         queried_host_names: Arc<Mutex<Vec<bool>>>,
+        on_drop: Option<Box<dyn Fn() + Send + Sync>>,
+    }
+
+    impl Drop for MockFactory {
+        fn drop(&mut self) {
+            if let Some(hook) = &self.on_drop {
+                hook();
+            }
+        }
     }
 
     impl Class for MockFactory {
@@ -749,6 +803,7 @@ mod tests {
                 factory: ComWrapper::new(MockFactory {
                     seen_contexts,
                     queried_host_names,
+                    on_drop: None,
                 }),
                 on_exit: None,
             }
@@ -779,6 +834,215 @@ mod tests {
             }
             self.log.record_exit();
         }
+    }
+
+    /// Models a singleton factory whose last Release destroys it while its module still
+    /// holds the address. Detect the stale pointer without deliberately invoking UB.
+    struct SingletonModule {
+        path: PathBuf,
+        first_factory: Mutex<Option<ComPtr<IPluginFactory>>>,
+        factory_ptr: usize,
+        factory_alive: Arc<AtomicBool>,
+        keep_loaded: bool,
+        log: Arc<LifecycleLog>,
+    }
+
+    impl SingletonModule {
+        fn new(
+            path: &Path,
+            log: &Arc<LifecycleLog>,
+            alive: &Arc<AtomicBool>,
+            keep_loaded: bool,
+        ) -> Self {
+            log.record_init();
+            let factory_alive = Arc::clone(alive);
+            let factory_log = Arc::clone(log);
+            let factory = ComWrapper::new(MockFactory {
+                seen_contexts: Arc::new(Mutex::new(Vec::new())),
+                queried_host_names: Arc::new(Mutex::new(Vec::new())),
+                on_drop: Some(Box::new(move || {
+                    factory_alive.store(false, Ordering::Release);
+                    factory_log.events.lock().unwrap().push("factory_drop");
+                })),
+            })
+            .to_com_ptr::<IPluginFactory>()
+            .unwrap();
+            Self {
+                path: path.to_path_buf(),
+                factory_ptr: factory.as_ptr() as usize,
+                first_factory: Mutex::new(Some(factory)),
+                factory_alive: Arc::clone(alive),
+                keep_loaded,
+                log: Arc::clone(log),
+            }
+        }
+    }
+
+    impl VstModule for SingletonModule {
+        fn get_factory(&self) -> Result<*mut IPluginFactory> {
+            if let Some(factory) = self.first_factory.lock().unwrap().take() {
+                return Ok(factory.into_raw());
+            }
+            if !self.factory_alive.load(Ordering::Acquire) {
+                return Err(Error::PluginLoadFailed(
+                    "singleton factory was destroyed".into(),
+                ));
+            }
+            // SAFETY: the test checks the factory is alive, and the registry serializes
+            // factory access. The returned pointer owns a fresh reference for the caller.
+            let factory = unsafe {
+                ComRef::<IPluginFactory>::from_raw(self.factory_ptr as *mut IPluginFactory)
+                    .unwrap()
+                    .to_com_ptr()
+            };
+            Ok(factory.into_raw())
+        }
+
+        fn keep_loaded(&self) -> bool {
+            self.keep_loaded
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for SingletonModule {
+        fn drop(&mut self) {
+            self.log.record_exit();
+        }
+    }
+
+    #[test]
+    fn singleton_factory_survives_gaps_between_factory_clients() {
+        let registry = Arc::new(ModuleRegistry::<SingletonModule, TrackedContext>::default());
+        let log = Arc::new(LifecycleLog::default());
+        let alive = Arc::new(AtomicBool::new(true));
+        let ctx_alive = Arc::new(AtomicBool::new(false));
+        let lease = registry
+            .acquire(
+                PathBuf::from("/virtual/singleton.vst3"),
+                |path| Ok(SingletonModule::new(path, &log, &alive, false)),
+                || TrackedContext::new(Arc::clone(&ctx_alive), Arc::clone(&log)),
+            )
+            .unwrap();
+        for _ in 0..3 {
+            // A discovery probe can release its factory while another lease keeps the
+            // module initialized. A later client must receive a live +1 reference.
+            let factory = unsafe { ComPtr::from_raw(lease.get_factory().unwrap()).unwrap() };
+            drop(factory);
+            assert!(
+                alive.load(Ordering::Acquire),
+                "module must retain its singleton factory"
+            );
+        }
+        drop(lease);
+        assert!(!alive.load(Ordering::Acquire));
+        assert_eq!(
+            log.events(),
+            vec!["init", "factory_drop", "exit", "context_drop"]
+        );
+    }
+
+    #[test]
+    fn resident_module_reuses_factory_and_context_after_last_lease() {
+        // Use the same boxed module type as the production registry so policy forwarding
+        // through Box<dyn VstModule> is covered too.
+        let registry = Arc::new(ModuleRegistry::<Box<dyn VstModule>, TrackedContext>::default());
+        let log = Arc::new(LifecycleLog::default());
+        let alive = Arc::new(AtomicBool::new(true));
+        let ctx_alive = Arc::new(AtomicBool::new(false));
+        let key = PathBuf::from("/virtual/resident.vst3");
+        let acquire = || {
+            registry
+                .acquire(
+                    key.clone(),
+                    |path| {
+                        Ok(Box::new(SingletonModule::new(path, &log, &alive, true))
+                            as Box<dyn VstModule>)
+                    },
+                    || TrackedContext::new(Arc::clone(&ctx_alive), Arc::clone(&log)),
+                )
+                .unwrap()
+        };
+        let mut original_factory = None;
+        let mut original_context = None;
+        for _ in 0..3 {
+            let first = acquire();
+            let second = acquire();
+            let context = first.shared.as_ref().unwrap().host_context.as_unknown_ptr();
+            assert_eq!(*original_context.get_or_insert(context), context);
+            let f1 = unsafe { ComPtr::from_raw(first.get_factory().unwrap()).unwrap() };
+            let f2 = unsafe { ComPtr::from_raw(second.get_factory().unwrap()).unwrap() };
+            assert_eq!(*original_factory.get_or_insert(f1.as_ptr()), f2.as_ptr());
+            drop(f1);
+            drop(first);
+            drop(f2);
+            drop(second);
+            assert!(
+                alive.load(Ordering::Acquire),
+                "factory must survive the final lease"
+            );
+            assert!(
+                ctx_alive.load(Ordering::Acquire),
+                "context must survive the final lease"
+            );
+            assert_eq!(
+                log.inits.load(Ordering::Acquire),
+                1,
+                "reload must not re-enter"
+            );
+            assert_eq!(
+                log.exits.load(Ordering::Acquire),
+                0,
+                "last lease must not exit"
+            );
+        }
+        // The process-wide production registry never drops. A scoped test registry still
+        // releases exactly its one retained factory reference before module/context teardown.
+        drop(registry);
+        assert!(!alive.load(Ordering::Acquire));
+        assert!(!ctx_alive.load(Ordering::Acquire));
+        assert_eq!(
+            log.events(),
+            vec!["init", "factory_drop", "exit", "context_drop"]
+        );
+    }
+
+    #[test]
+    fn unload_idle_tears_down_resident_modules_but_not_leased_ones() {
+        let registry = Arc::new(ModuleRegistry::<SingletonModule, TrackedContext>::default());
+        let idle_log = Arc::new(LifecycleLog::default());
+        let idle_alive = Arc::new(AtomicBool::new(true));
+        let busy_log = Arc::new(LifecycleLog::default());
+        let busy_alive = Arc::new(AtomicBool::new(true));
+        let acquire = |name: &str, log: &Arc<LifecycleLog>, alive: &Arc<AtomicBool>| {
+            let lease = registry
+                .acquire(
+                    PathBuf::from(name),
+                    |path| Ok(SingletonModule::new(path, log, alive, true)),
+                    || TrackedContext::new(Arc::new(AtomicBool::new(false)), Arc::clone(log)),
+                )
+                .unwrap();
+            drop(unsafe { ComPtr::from_raw(lease.get_factory().unwrap()).unwrap() });
+            lease
+        };
+        drop(acquire("/virtual/idle.vst3", &idle_log, &idle_alive));
+        let busy = acquire("/virtual/busy.vst3", &busy_log, &busy_alive);
+
+        assert_eq!(registry.unload_idle(), 1);
+        assert_eq!(
+            idle_log.events(),
+            vec!["init", "factory_drop", "exit", "context_drop"]
+        );
+        assert!(busy_alive.load(Ordering::Acquire));
+        assert_eq!(busy_log.exits.load(Ordering::Acquire), 0);
+        assert_eq!(registry.slots.lock().unwrap().len(), 1);
+
+        assert_eq!(registry.unload_idle(), 0);
+        drop(busy);
+        assert_eq!(registry.unload_idle(), 1);
+        assert!(registry.slots.lock().unwrap().is_empty());
     }
 
     #[test]

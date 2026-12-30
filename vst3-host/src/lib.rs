@@ -103,7 +103,7 @@ pub use embed::{
     EmbeddedEditor, KeyRelease, KeyRoute, KeyboardOwner,
 };
 pub use error::{Error, Result};
-pub use host::{DiscoveryProgress, ProbeResult, Vst3Host, Vst3HostBuilder};
+pub use host::{unload_idle_modules, DiscoveryProgress, ProbeResult, Vst3Host, Vst3HostBuilder};
 pub use midi::{
     cc, KeyswitchInfo, MidiChannel, MidiController, MidiControllerAssignment, MidiEvent,
     NoteExpressionInfo, NoteExpressionType, NoteId, OutputEvent, PluginEvent, PluginEventData,
