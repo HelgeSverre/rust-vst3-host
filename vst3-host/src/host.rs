@@ -60,7 +60,7 @@ pub enum ConnectionPolicy {
 
 /// Unload every plugin module that is loaded in this process but no longer in use.
 ///
-/// On Linux and macOS a module stays initialized after its last [`Plugin`](crate::Plugin) or
+/// On Linux and macOS a module stays initialized after its last [`Plugin`] or
 /// in-process discovery scan drops it, because some plugins crash when their module is
 /// exited and entered again. This releases those modules: the factory first, then
 /// `ModuleExit` / `bundleExit`, then the module's host context. Modules that a live plugin
