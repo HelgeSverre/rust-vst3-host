@@ -179,6 +179,62 @@ fn safe_discovery_that_runs_reports_no_error() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `Vst3Host::discover_plugins` introspects through the probe when one is available, so a scan
+/// leaves no plugin module loaded in the host, and stays in-process only when asked to.
+#[cfg(unix)]
+#[test]
+fn host_discovery_uses_the_probe_unless_in_process_discovery_is_set() {
+    let _env = probe_env_guard();
+    let dir = scratch_dir("probe-host-discovery");
+    let scan = dir.join("scan");
+    std::fs::create_dir_all(&scan).expect("mk scan dir");
+    let bundle = fake_bundle(&scan, "probed.vst3");
+
+    let reported = vst3_host::DetailedPluginInfo {
+        info: vst3_host::PluginInfo {
+            path: bundle,
+            name: "Reported By Probe".into(),
+            vendor: "Probe".into(),
+            version: "1.0.0".into(),
+            category: "Fx".into(),
+            uid: "00000000000000000000000000000001".into(),
+            audio_inputs: 1,
+            audio_outputs: 1,
+            has_midi_input: false,
+            has_midi_output: false,
+            has_gui: true,
+        },
+        factory: Default::default(),
+        classes: Vec::new(),
+        buses: Default::default(),
+        module_info: None,
+        compatibility: Vec::new(),
+    };
+    let json = serde_json::to_string(&reported).expect("serialize probe reply");
+    let script = format!("#!/bin/sh\ncat <<'JSON'\n{json}\nJSON\n");
+    let probe = write_fake_probe(&_env, &dir, &script);
+    std::env::set_var("VST3_HOST_PROBE_PATH", &probe);
+
+    let scan_with = |builder: vst3_host::Vst3HostBuilder| {
+        let mut host = builder.add_scan_path(&scan).build().expect("build host");
+        host.discover_plugins().expect("discover")
+    };
+    let probed = scan_with(vst3_host::Vst3Host::builder());
+    let lazy = scan_with(
+        vst3_host::Vst3Host::builder().editor_probe_policy(vst3_host::EditorProbePolicy::Lazy),
+    );
+    // The fake bundle is not loadable, so the in-process path finds nothing.
+    let in_process = scan_with(vst3_host::Vst3Host::builder().in_process_discovery(true));
+    std::env::remove_var("VST3_HOST_PROBE_PATH");
+
+    assert_eq!(probed, vec![reported.info.clone()]);
+    assert_eq!(lazy.len(), 1);
+    assert!(!lazy[0].has_gui, "Lazy must not report an unprobed GUI");
+    assert!(in_process.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `RestartFlags` is part of the same polling surface as `ParameterEdit`
 /// (`Plugin::take_restart_flags` returns it), so it has to be reachable from the crate root.
 #[test]

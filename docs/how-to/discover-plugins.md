@@ -3,9 +3,9 @@
 Find VST3 plugins on the system. There are two ways, depending on whether you need
 metadata.
 
-For user-supplied or otherwise untrusted locations, prefer crash-resistant discovery. The
-metadata path loads native plugin code, and an ordinary in-process scan cannot contain a
-crash or bound a hang.
+Reading metadata loads native plugin code. When the `vst3-host-probe` binary sits beside
+your executable (or `VST3_HOST_PROBE_PATH` names it), that happens in a child process.
+Without it the scan runs in-process, where it cannot contain a crash or bound a hang.
 
 ## List plugin paths (fast, no loading)
 
@@ -42,16 +42,38 @@ for info in host.discover_plugins()? {
 ```
 
 > `discover_plugins()` instantiates and initializes every plugin to read metadata, so it
-> is slower than `scan_plugin_paths()` and can be affected by a misbehaving plugin. For a
-> startup picker, prefer `scan_plugin_paths()` and load on demand.
+> is slower than `scan_plugin_paths()`. For a startup picker, prefer `scan_plugin_paths()`
+> and load on demand.
+
+`discover_plugins()` uses the `vst3-host-probe` binary when it can find it: each plugin is
+introspected in a child process, one that crashes or hangs is skipped with a warning, and
+nothing stays loaded in your process. When the probe is missing it falls back to
+introspecting in-process. To force the in-process path, which is faster, build the host
+with `in_process_discovery(true)`:
+
+```rust
+use vst3_host::Vst3Host;
+
+# fn main() -> vst3_host::Result<()> {
+let mut host = Vst3Host::builder()
+    .scan_default_paths()
+    .in_process_discovery(true)
+    .build()?;
+let plugins = host.discover_plugins()?;
+# let _ = plugins;
+# Ok(())
+# }
+```
+
+On Linux and macOS, every module scanned in-process stays loaded until you call
+`vst3_host::unload_idle_modules()` or the process exits.
 
 ## Crash-resistant discovery
 
-`discover_plugins()` instantiates every plugin **in-process**, so one that `abort()`s or
-makes a pure-virtual call during init takes the whole scan down with it.
-`discover_plugins_safe()` introspects each plugin in a throwaway child process
+`discover_plugins_safe()` always introspects each plugin in a throwaway child process
 (`vst3-host-probe`): a crashing plugin kills only its probe, and the scan completes anyway.
-It returns a [`SafeDiscoveryReport`](https://docs.rs/vst3-host/latest/vst3_host/struct.SafeDiscoveryReport.html)
+Unlike `discover_plugins()` it never falls back to in-process introspection, and it tells
+you what it skipped. It returns a [`SafeDiscoveryReport`](https://docs.rs/vst3-host/latest/vst3_host/struct.SafeDiscoveryReport.html)
 with the plugins that introspected cleanly (`plugins`) and a record of every one that was
 skipped and why (`skipped`).
 
@@ -78,8 +100,7 @@ for skip in &report.skipped {
 ```
 
 The trade-off is speed: one process spawn per plugin, so this is slower than the in-process
-path. Use it to scan an untrusted folder; keep `discover_plugins()` when you trust the
-plugins.
+path.
 
 Each probe has a timeout (default
 [`DEFAULT_PROBE_TIMEOUT`](https://docs.rs/vst3-host/latest/vst3_host/constant.DEFAULT_PROBE_TIMEOUT.html),

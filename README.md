@@ -269,7 +269,8 @@ Dropping a plugin terminates its component and controller. On Linux/Android and 
 standard macOS CFBundle loader, the initialized module, one factory reference, and its host
 context remain resident until process exit so JUCE plugins can be loaded again safely.
 Memory and module resources for each distinct loaded binary remain allocated for that process.
-Use process isolation when you need to reclaim them by exiting the helper.
+Call `vst3_host::unload_idle_modules()` at shutdown to release them and run each module's
+exit function, or use process isolation to reclaim them by exiting the helper.
 
 ## Platform support
 

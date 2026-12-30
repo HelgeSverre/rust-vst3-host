@@ -316,7 +316,9 @@ fn main() {
             .nth(1)
             .cloned()
             .unwrap_or_else(|| "test_plugins/Dexed.vst3".to_string());
-        std::process::exit(run_selftest(&path));
+        let code = run_selftest(&path);
+        vst3_host::unload_idle_modules();
+        std::process::exit(code);
     }
 
     println!("Starting VST3 Host...");
@@ -367,6 +369,9 @@ fn main() {
             Ok(Box::new(inspector))
         }),
     );
+
+    // The app and its plugins are gone; give each resident module its exit call.
+    vst3_host::unload_idle_modules();
 }
 
 #[derive(Debug, Clone)]

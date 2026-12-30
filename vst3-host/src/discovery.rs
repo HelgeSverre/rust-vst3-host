@@ -1229,7 +1229,21 @@ fn run_probe(probe: &Path, plugin: &Path, timeout: Duration) -> ProbeOutcome {
 /// [`discover_plugins_safe`] instead, which never returns an error for a single bad plugin.
 pub fn probe_plugin_info_isolated(path: &Path, timeout: Duration) -> Result<DetailedPluginInfo> {
     let probe = find_probe_binary().map_err(crate::Error::Other)?;
-    match run_probe(&probe, path, timeout) {
+    probe_plugin_info_with(&probe, path, timeout)
+}
+
+/// The probe binary for host scans, or `None` when it cannot be located.
+pub(crate) fn locate_probe_binary() -> Option<PathBuf> {
+    find_probe_binary().ok()
+}
+
+/// Introspect one plugin with an already-located probe binary.
+pub(crate) fn probe_plugin_info_with(
+    probe: &Path,
+    path: &Path,
+    timeout: Duration,
+) -> Result<DetailedPluginInfo> {
+    match run_probe(probe, path, timeout) {
         ProbeOutcome::Ok(info) => Ok(*info),
         ProbeOutcome::Crashed(detail) => Err(crate::Error::PluginLoadFailed(format!(
             "probe crashed introspecting {}: {detail}",

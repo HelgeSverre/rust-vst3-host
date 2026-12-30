@@ -206,6 +206,30 @@ impl<M: VstModule + 'static, C: FactoryHostContext + 'static> ModuleRegistry<M, 
         })
     }
 
+    /// Tear down every resident module that has no active lease, returning how many were
+    /// torn down. Each teardown holds that slot's state lock, so it is serialized against a
+    /// racing acquire on the same path.
+    fn unload_idle(&self) -> usize {
+        let slots: Vec<_> = {
+            let slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+            slots
+                .iter()
+                .map(|(key, slot)| (key.clone(), Arc::clone(slot)))
+                .collect()
+        };
+        let mut unloaded = 0;
+        for (key, slot) in slots {
+            let mut state = slot.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.as_ref().is_some_and(|active| active.leases == 0) {
+                drop(state.take());
+                unloaded += 1;
+            }
+            drop(state);
+            self.prune_if_unused(&key, &slot);
+        }
+        unloaded
+    }
+
     fn prune_if_unused(&self, key: &Path, slot: &Arc<ModuleSlot<M, C>>) {
         let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
         let should_remove = slots.get(key).is_some_and(|entry| {
@@ -402,6 +426,14 @@ pub fn load_module(path: &Path) -> Result<Box<dyn VstModule>> {
         ModuleHostContext::new,
     )?;
     Ok(Box::new(lease))
+}
+
+/// Tear down every resident module that no plugin instance or discovery probe is using.
+///
+/// Releases the retained factory reference, runs `ModuleExit` / `bundleExit`, then drops the
+/// module host context. Returns the number of modules torn down.
+pub fn unload_idle_modules() -> usize {
+    global_registry().unload_idle()
 }
 
 /// Pure, platform-independent binary-header parsing for architecture-mismatch diagnostics.
@@ -975,6 +1007,42 @@ mod tests {
             log.events(),
             vec!["init", "factory_drop", "exit", "context_drop"]
         );
+    }
+
+    #[test]
+    fn unload_idle_tears_down_resident_modules_but_not_leased_ones() {
+        let registry = Arc::new(ModuleRegistry::<SingletonModule, TrackedContext>::default());
+        let idle_log = Arc::new(LifecycleLog::default());
+        let idle_alive = Arc::new(AtomicBool::new(true));
+        let busy_log = Arc::new(LifecycleLog::default());
+        let busy_alive = Arc::new(AtomicBool::new(true));
+        let acquire = |name: &str, log: &Arc<LifecycleLog>, alive: &Arc<AtomicBool>| {
+            let lease = registry
+                .acquire(
+                    PathBuf::from(name),
+                    |path| Ok(SingletonModule::new(path, log, alive, true)),
+                    || TrackedContext::new(Arc::new(AtomicBool::new(false)), Arc::clone(log)),
+                )
+                .unwrap();
+            drop(unsafe { ComPtr::from_raw(lease.get_factory().unwrap()).unwrap() });
+            lease
+        };
+        drop(acquire("/virtual/idle.vst3", &idle_log, &idle_alive));
+        let busy = acquire("/virtual/busy.vst3", &busy_log, &busy_alive);
+
+        assert_eq!(registry.unload_idle(), 1);
+        assert_eq!(
+            idle_log.events(),
+            vec!["init", "factory_drop", "exit", "context_drop"]
+        );
+        assert!(busy_alive.load(Ordering::Acquire));
+        assert_eq!(busy_log.exits.load(Ordering::Acquire), 0);
+        assert_eq!(registry.slots.lock().unwrap().len(), 1);
+
+        assert_eq!(registry.unload_idle(), 0);
+        drop(busy);
+        assert_eq!(registry.unload_idle(), 1);
+        assert!(registry.slots.lock().unwrap().is_empty());
     }
 
     #[test]
